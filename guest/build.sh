@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Builds the three guest disk images for the milestone 0 spike:
+#
+#   out/system.erofs          the agent, and the mount points its boot needs
+#   out/rootfs.erofs          Alpine, straight from the minirootfs tarball
+#   out/upper-template.ext4   an empty, pre-formatted writable disk
+#
+# Needs cargo, curl, mkfs.erofs (erofs-utils) and mke2fs (e2fsprogs). Runs
+# without root on macOS and Linux. The guest architecture is the host's.
+
+set -euo pipefail
+
+ALPINE_VERSION=3.24.4
+ALPINE_SHA256_aarch64=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+ALPINE_SHA256_x86_64=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+
+# Size of the writable disk. It is sparse, so this is a ceiling, not a cost.
+UPPER_SIZE=1G
+
+# mkfs.erofs defaults to the build host's page size, which is 16K on Apple
+# Silicon. The guest kernel uses 4K pages and cannot mount a larger block, so
+# the block size is pinned and an image built anywhere boots anywhere.
+EROFS_BLOCK_SIZE=4096
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(dirname "$here")
+out=$here/out
+cache=$out/cache
+
+die() {
+    echo "guest/build.sh: $*" >&2
+    exit 1
+}
+
+case "$(uname -m)" in
+    arm64 | aarch64) arch=aarch64 ;;
+    x86_64 | amd64) arch=x86_64 ;;
+    *) die "unsupported host architecture $(uname -m)" ;;
+esac
+target=$arch-unknown-linux-musl
+
+# Homebrew keeps e2fsprogs out of PATH, and a different mke2fs may be in it.
+mke2fs=
+for candidate in /opt/homebrew/opt/e2fsprogs/sbin/mke2fs /usr/local/opt/e2fsprogs/sbin/mke2fs; do
+    if [ -x "$candidate" ]; then
+        mke2fs=$candidate
+        break
+    fi
+done
+if [ -z "$mke2fs" ]; then
+    mke2fs=$(PATH="$PATH:/usr/sbin:/sbin" command -v mke2fs) || die "mke2fs not found, install e2fsprogs"
+fi
+command -v mkfs.erofs >/dev/null || die "mkfs.erofs not found, install erofs-utils"
+command -v curl >/dev/null || die "curl not found"
+
+sha256() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
+mkdir -p "$out" "$cache"
+
+echo "==> agent ($target)"
+rustup target list --installed 2>/dev/null | grep -qx "$target" ||
+    die "Rust target missing, run: rustup target add $target"
+(cd "$repo" && cargo build --release -p enclo-agent --target "$target")
+agent=$repo/target/$target/release/enclo-agent
+
+echo "==> system.erofs"
+# libkrun's init mounts /dev, /proc and /sys on this image before it runs the
+# agent, and the agent mounts a tmpfs on /run. The image is read-only, so all
+# four directories have to exist in it.
+staging=$(mktemp -d)
+trap 'rm -rf "$staging"' EXIT
+mkdir "$staging/dev" "$staging/proc" "$staging/sys" "$staging/run"
+install -m 0755 "$agent" "$staging/enclo-agent"
+# Fixed timestamp and UUID, and root ownership whoever runs this, so the same
+# agent always produces the same image.
+mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" --all-root -T 0 \
+    -U 00000000-0000-0000-0000-000000000001 "$out/system.erofs.tmp" "$staging"
+mv "$out/system.erofs.tmp" "$out/system.erofs"
+
+echo "==> rootfs.erofs (Alpine $ALPINE_VERSION $arch)"
+tarball=alpine-minirootfs-$ALPINE_VERSION-$arch.tar.gz
+expected_var=ALPINE_SHA256_$arch
+expected=${!expected_var}
+if [ ! -f "$cache/$tarball" ] || [ "$(sha256 "$cache/$tarball")" != "$expected" ]; then
+    curl -fsSL -o "$cache/$tarball.tmp" \
+        "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/$arch/$tarball"
+    actual=$(sha256 "$cache/$tarball.tmp")
+    [ "$actual" = "$expected" ] || die "$tarball has sha256 $actual, expected $expected"
+    mv "$cache/$tarball.tmp" "$cache/$tarball"
+fi
+# Tar mode reads the archive directly, so ownership, modes and device nodes
+# come from the tar headers and nothing is unpacked on the host. The guest
+# kernel has LZ4 only, so that is the one compressor we can use.
+mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --ungzip -T 0 \
+    -U 00000000-0000-0000-0000-000000000002 "$out/rootfs.erofs.tmp" "$cache/$tarball"
+mv "$out/rootfs.erofs.tmp" "$out/rootfs.erofs"
+
+echo "==> upper-template.ext4 ($UPPER_SIZE, sparse)"
+rm -f "$out/upper-template.ext4.tmp"
+# root_owner: the filesystem root would otherwise belong to the user running
+# this script. The lazy options keep mkfs from writing the whole inode table.
+"$mke2fs" -q -F -t ext4 -m 0 -L enclo-upper \
+    -E root_owner=0:0,lazy_itable_init=1,lazy_journal_init=1 \
+    "$out/upper-template.ext4.tmp" "$UPPER_SIZE"
+mv "$out/upper-template.ext4.tmp" "$out/upper-template.ext4"
+
+echo "==> done"
+ls -lh "$out/system.erofs" "$out/rootfs.erofs" "$out/upper-template.ext4"
