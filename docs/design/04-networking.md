@@ -13,9 +13,18 @@ whose other end the shim holds. The shim runs a userspace TCP/IP stack built on
 smoltcp and acts as the guest's gateway, DNS server, and only neighbor.
 
 No guest packet reaches a host network interface. When the guest opens a TCP
-connection, the shim's stack completes the handshake itself, asks the policy
-engine for a verdict, and only then opens a real socket from the shim process
-to the destination. Bytes are copied between the two.
+connection, the policy engine first looks at the destination address. If no
+rule could ever allow it, the stack answers the SYN with a reset and the guest
+sees a refused connection. Otherwise the stack completes the handshake itself,
+gives the engine whatever else it needs for a verdict, such as the TLS server
+name, and only then opens a real socket from the shim process to the
+destination. Bytes are copied between the two.
+
+Answering the handshake before dialing has one visible effect. When the real
+destination refuses or times out, the guest sees a connection that opened and
+was then reset, not a refused one. smoltcp 0.14 can hold back its SYN-ACK,
+which would let the shim dial first for rules that need nothing but the
+address. That is an option for milestone 1, not something built.
 
 Consequences:
 
@@ -30,6 +39,55 @@ Consequences:
 The guest gets an IPv4 address from a private range that exists only inside the
 shim. IPv6 inside the guest is out of scope for version one. The shim can still
 dial IPv6 destinations on the guest's behalf when a name resolves to them.
+Because that range exists only inside the shim, the stack never dials an
+address in it, under any policy. The same numbers on the host's side would be
+some unrelated machine.
+
+### How the link works
+
+libkrun's socket-backed virtio-net speaks the framing passt uses. On a Unix
+stream socket, each Ethernet frame is preceded by its length as a big-endian
+32-bit number. The shim creates a socket pair, hands one end to libkrun, and
+reads frames from the other.
+
+The device is added with no offload features, so the guest computes and checks
+its own checksums and never sends a frame over 1514 bytes. The smoltcp
+interface runs in any-IP mode. It accepts packets for every destination and
+answers ARP for every address, which is how one interface stands in for the
+whole internet. smoltcp only accepts a connection on a socket that is already
+listening on that address and port, so the shim reads each incoming frame for a
+TCP SYN and creates the socket just before the stack sees the packet.
+
+Unix socket buffers default to 8 KiB on macOS. Left alone, every frame is a
+context switch. The shim raises them to 4 MiB on both ends before it gives one
+to libkrun. libkrun then asks for 16 MiB, which macOS refuses, and carries on
+with what the shim set.
+
+### Measured
+
+Milestone 0, macOS arm64 on an Apple M4 Max, from `scripts/m0-bench.py net`.
+The server runs on the host and is reached through the host's own address, so
+the path is guest, virtio-net, socket pair, smoltcp, shim, loopback.
+
+| Path | Rate |
+| --- | --- |
+| Host to host, no VM | 13.4 GB/s |
+| Guest download, 2 GiB | 1.4 GB/s, 11 Gbit/s |
+| Guest upload, 2 GiB | 1.4 GB/s, 11 Gbit/s |
+
+Over the internet, a 395 MB download in the guest ran at 70 MB/s against
+92 MB/s for `curl` on the host over the same line. Small HTTPS requests take
+the same time in the guest as on the host, about 0.1 s to a site 20 ms away.
+
+That is one connection at a time, with no policy rules, no inspection and no
+rate limit in the path. It answers whether the approach is viable. It does not
+predict throughput with TLS inspection on.
+
+What milestone 0 leaves out: ICMP echo gets no answer. UDP other than DNS to
+the gateway goes nowhere. DNS over TCP is not served. There are no rule lists,
+only the choice between `public` and `open`. Under `public`, a connection to a
+private or link-local address, the metadata address included, is refused at
+the SYN.
 
 ## Policy model
 
@@ -76,6 +134,12 @@ this box ever talks to my storage network".
 
 The shim is the guest's resolver. Port 53 to anywhere else is denied, as is
 DNS over TLS on 853.
+
+Milestone 0 forwards each query as it is to the first configured upstream and
+falls back to the next on a timeout or an error. It answers only queries sent
+to its own address. The interface accepts packets for every address, so a
+query aimed at any other resolver arrives too, and is dropped. None of the
+four steps below exists yet.
 
 For each query the gateway:
 

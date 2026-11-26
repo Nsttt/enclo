@@ -60,6 +60,17 @@ An attacker who breaks out of the guest lands in this process. They can open
 network sockets, which is the next layer's problem, and they can misuse the one
 sandbox they already owned.
 
+Milestone 0 could not produce the system call list, because that needs a Linux
+host. It did settle when the filter goes on. `krun_start_enter` never returns,
+so the filter has to be installed before the VM exists, and libkrun opens the
+disk images and the console log by path inside that call. The filter therefore
+has to admit VM setup as well as steady state. That means opening files under
+the Landlock set, memory mapping, thread creation, and the KVM ioctls that
+create a VM. It can still refuse `execve`, `ptrace`, `mount` and new namespaces
+from the first instruction. A second, tighter filter could go on once the
+agent has said hello, applied to every thread at once. Whether that is worth
+doing depends on how far the two lists differ, which the Linux run will show.
+
 One weakness to name. All shims run as the same user. Landlock and seccomp
 separate them. Per-sandbox user IDs through user namespaces would add a third
 separation, and it is planned once the basics hold.

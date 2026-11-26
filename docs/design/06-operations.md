@@ -14,7 +14,16 @@ commands an operator reaches for when something is wrong.
   generic CPU model hides it, and `/dev/kvm` will not exist.
 
 macOS on Apple Silicon is supported for development, since libkrun runs there
-through Hypervisor.framework. It is not a production target.
+through Hypervisor.framework. It is not a production target. Two things differ
+there, both found in milestone 0.
+
+- The shim binary must be code signed with the `com.apple.security.hypervisor`
+  entitlement, or Hypervisor.framework refuses to create the VM. An ad-hoc
+  signature is enough. Linking replaces the signature, so a build has to sign
+  the binary every time.
+- libkrun loads libkrunfw by bare file name. Homebrew's library directory is
+  not on the default search path, so the shim carries a runtime search path
+  for it, added at build time.
 
 ## Install
 
@@ -188,7 +197,10 @@ Rough numbers to start from, to be replaced with measurements.
 
 - Memory is the limit on most hosts. Budget the sum of sandbox memory limits
   divided by the memory overcommit ratio, plus about 30 MiB per sandbox for the
-  shim, plus the reserve.
+  shim, plus the reserve. The 30 MiB is still a guess. The one measurement so
+  far is a whole process, guest pages included: 96 MiB for an idle Alpine
+  guest configured with 1 GiB, on macOS arm64. Splitting that into guest and
+  shim needs the Linux run.
 - CPU overcommits well for agent workloads, which mostly wait on a model.
 - Disk is the image store limit plus the real usage of writable disks. Sparse
   files make the second number much smaller than the sum of virtual sizes.

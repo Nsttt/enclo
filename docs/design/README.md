@@ -1,7 +1,7 @@
 # Enclo design documents
 
-These documents describe a system that does not exist yet. They are written to
-be argued with. If a decision looks wrong, the
+These documents describe a system that mostly does not exist yet. They are
+written to be argued with. If a decision looks wrong, the
 [decision log](09-decisions.md) says what we weighed and what would change our
 minds.
 
@@ -70,7 +70,13 @@ security model, and the lack of a snapshot call.
 
 Statements about what Enclo does are intentions.
 
-Numbers, such as boot times and per-sandbox overhead, are targets or guesses.
-Each one says so where it appears. Milestone 0 in the
-[roadmap](08-roadmap.md) replaces the most important guesses with
-measurements.
+Numbers, such as boot times and per-sandbox overhead, are targets or guesses
+unless they say they were measured. Milestone 0 in the
+[roadmap](08-roadmap.md#status) replaced the most important guesses with
+measurements on macOS arm64. Each measured number names the machine it came
+from, and `scripts/m0-bench.py` reproduces it. The Linux measurements are
+still owed.
+
+A fourth kind arrived with milestone 0: statements about how libkrun behaves
+that we observed by running it, such as the boot path and what a shim's exit
+status means. Those are marked as milestone 0 findings where they appear.

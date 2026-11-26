@@ -46,6 +46,33 @@ attributes come from the tar headers. We bundle a pinned `erofs-utils` so the
 result does not depend on the host distribution. A Rust writer can replace it
 later behind the same interface.
 
+Milestone 0 builds its root image this way from the Alpine minirootfs tarball,
+as an unprivileged user on macOS, with `erofs-utils` 1.9. That is one layer
+with no whiteouts, so it shows the mode works and says nothing yet about layer
+quirks.
+
+Two settings are fixed for every image we build.
+
+- **Block size 4096.** `mkfs.erofs` defaults to the page size of the machine
+  it runs on. On Apple Silicon that is 16 KiB. The guest kernel uses 4 KiB
+  pages on both architectures and cannot mount a block larger than a page, so
+  an image built with the default on a Mac fails at boot with
+  `Invalid argument`. Pinning the block size also means an image built on one
+  host boots on any other.
+- **LZ4 or LZ4HC.** See the next section.
+
+### What the guest kernel supports
+
+The stock kernel in libkrunfw 5.5.0 is Linux 6.12 and has EROFS, overlayfs and
+ext4 built in, so Enclo does not need its own kernel build. This was read from
+`/proc/filesystems` in a running arm64 guest, which also listed XFS, Btrfs,
+squashfs and virtio-fs. The x86-64 kernel config of the same release enables
+the same options, and has not been booted by us yet.
+
+Its EROFS has compression support for LZ4 only. The config leaves out
+DEFLATE, LZMA and Zstandard, so an image compressed with any of those will
+build and then fail to read in the guest.
+
 Pulls and builds for the same digest are deduplicated. Ten create calls for an
 uncached image trigger one pull and wait on it.
 
@@ -60,9 +87,9 @@ We considered three ways to give a guest its root filesystem.
 | Read-only EROFS base plus a small writable disk, overlaid in the guest | Base shared by every sandbox, including page cache. Create cost independent of image size. No host filesystem requirement | Needs EROFS and overlayfs in the guest kernel |
 
 The third wins. A 2 GB image costs 2 GB once, whether one sandbox uses it or
-fifty. The dependency on guest kernel features is real. If libkrunfw's stock
-kernel lacks EROFS or overlayfs, we ship our own libkrunfw build, and
-[milestone 0](08-roadmap.md) checks this first.
+fifty. The dependency on guest kernel features is real, and
+[milestone 0](08-roadmap.md) checked it. The stock libkrunfw kernel has what
+this needs.
 
 ## Sandbox disks
 
@@ -74,6 +101,13 @@ a few hundred kilobytes.
 
 The agent mounts it and uses two directories on it, one for the overlay upper
 layer and one for overlay work files.
+
+In milestone 0 a 1 GiB template occupied 17 MB on disk after `mke2fs` with
+lazy inode table and journal initialization, and cloning it on APFS took
+2.7 ms. The template has to be made with `root_owner=0:0`.
+Otherwise the root directory of the filesystem belongs to whoever ran
+`mke2fs`, and that user ID means nothing in the guest. After a run that ends
+with the agent's power-off handshake, `e2fsck` finds nothing to repair.
 
 When a sandbox is removed, its directory is deleted. Nothing else references
 it.

@@ -21,7 +21,10 @@ server wrap the same API. Nothing else talks to the shim or the agent.
 `enclod` is the only long-lived process the operator manages. When a client
 creates a sandbox, the daemon spawns one `enclo-shim` and hands it a spec file.
 The shim loads libkrun, configures the VM, and enters the guest. From that
-moment the shim is the sandbox. Its exit is the sandbox's exit.
+moment the shim is the sandbox. Its exit is the sandbox's exit. Its exit
+status, though, says nothing about how the guest ended. The
+[runtime document](02-sandbox-runtime.md#what-the-shims-exit-tells-you)
+explains why, and what the daemon relies on instead.
 
 This is the containerd shim model, and we copy it for the same reasons.
 
@@ -138,12 +141,22 @@ sdk/
   python/
 guest/            system image build, kernel config
 packaging/        deb, rpm, container image, systemd units
+examples/         spec files
+scripts/          exit tests and benchmarks
 docs/
 ```
 
-`enclo-vmm` exposes a small trait: configure, boot, pause, resume, shut down.
-libkrun's C API changed shape between the 1.19 release and its main branch, and
-it will change again. One crate absorbs that.
+After milestone 0 the workspace holds `enclo-shim`, `enclo-vmm`, `enclo-net`,
+`enclo-proto`, and `enclo-agent`. The others arrive with the milestone that
+needs them. Each of the five says in its top-level comment what the spike
+left out.
+
+`enclo-vmm` is meant to expose a small trait: configure, boot, pause, resume,
+shut down. libkrun's C API changed shape between the 1.19 release and its main
+branch, and it will change again. One crate absorbs that. Today the crate is a
+configuration struct and one function, because there is one VMM and the
+release it targets cannot pause. No libkrun type leaves the crate, which is
+the property the trait was for.
 
 ## Technology choices
 
@@ -156,7 +169,7 @@ it will change again. One crate absorbs that.
 | Network stack | smoltcp | Userspace, no tap device, no root |
 | TLS | rustls | No OpenSSL in the shim |
 | Root images | EROFS | Read-only, compressed, shared between sandboxes |
-| Async runtime | tokio | The crates above assume it |
+| Async runtime | tokio | The crates above assume it. The milestone 0 network stack does not use it yet, see the [decision log](09-decisions.md) |
 
 ## What multi-host would change
 

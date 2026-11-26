@@ -32,6 +32,53 @@ URL, and exits cleanly, on Linux x86-64 and on macOS arm64.
 If the answers are bad, the fallback is in the [decision log](09-decisions.md):
 a different VMM behind the same `enclo-vmm` trait.
 
+### Status
+
+The exit test passes on macOS arm64. `make m0` runs it from a clean checkout,
+and the [repository README](../../README.md) lists the prerequisites. The
+Linux x86-64 half has not been run yet. Nothing found so far threatens the
+design, and the fallback VMM is not needed.
+
+Measured on an Apple M4 Max with macOS 26, libkrun 1.19.4, and libkrunfw 5.5.0,
+whose guest kernel is Linux 6.12.91, in a release build. `scripts/m0-bench.py`
+reproduces every number.
+
+| Question | Answer on macOS arm64 | Detail |
+| --- | --- | --- |
+| Does `krun_set_root_disk_remount` boot a block root with our init? | Yes. libkrun's own init still runs first, then execs ours as PID 1 | [Sandbox runtime](02-sandbox-runtime.md#boot-path) |
+| Does the stock libkrunfw kernel have EROFS, overlayfs, ext4? | Yes, all three built in, seen in the running arm64 guest. The x86-64 config of the same release enables the same options. No kernel build needed. EROFS has LZ4 only and needs 4 KiB blocks | [Storage](03-storage.md#what-the-guest-kernel-supports) |
+| Does virtio-net over a socket pair into smoltcp carry real traffic? | Yes. 1.4 GB/s each way to a server on the host, and about three quarters of the host's own rate on a 395 MB download over the internet | [Networking](04-networking.md#measured) |
+| How long from process start to the agent's hello? | 91 ms median, 101 ms at the 90th percentile, over 50 boots. Bare metal only | [Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) |
+| Does the same code boot on Apple Silicon? | Yes, once the binary is signed with the hypervisor entitlement | [Operations](06-operations.md#requirements) |
+| Which system calls does a running VMM need? | Not answered. This needs the Linux run. What we learned is when the filter has to go on | [Security](07-security.md#shim-confinement) |
+
+Three things came out differently from what these documents assumed. Each is
+recorded in the [decision log](09-decisions.md), entries D13 to D20.
+
+- The shim's exit status carries no information. libkrun ends the process with
+  status 0 when the guest stops, including when the guest died during boot.
+- `krun_get_shutdown_eventfd` only exists on macOS arm64 builds of libkrun.
+  A clean stop goes through the agent on every platform.
+- A destination the policy refuses by address can be refused at the SYN, so
+  the guest sees a connection refused, not one that opens and then resets.
+
+### What the Linux run still needs
+
+A Linux x86-64 machine with `/dev/kvm`, libkrun 1.19.x, libkrunfw 5.x,
+`erofs-utils`, `e2fsprogs`, `strace`, and a Rust toolchain with the
+`x86_64-unknown-linux-musl` target. Then:
+
+1. `make m0`. The exit test, unchanged.
+2. `scripts/m0-bench.py boot` and `scripts/m0-bench.py net`, for the Linux
+   columns in the tables these results came from. If the machine is itself a
+   VM, that boot number is the nested one, and a bare metal number is still
+   owed.
+3. `scripts/m0-bench.py syscalls`, for the seccomp question.
+
+All crates already compile for `x86_64-unknown-linux-gnu`, and the agent links
+for `x86_64-unknown-linux-musl`. None of that code has run on Linux yet. The
+`syscalls` subcommand was written on macOS and has never been executed.
+
 ## Milestone 1: one host, end to end
 
 The smallest thing that is useful to its author.
@@ -124,9 +171,9 @@ Ordered by how often people are likely to ask.
 
 | Risk | Likelihood | What we do |
 | --- | --- | --- |
-| libkrun cannot boot the layout we want | Medium | Milestone 0 exists to find out. The VMM sits behind one trait |
+| libkrun cannot boot the layout we want | Low. It boots on macOS arm64, and Linux x86-64 is untested | Finish milestone 0 on Linux. The VMM sits behind one crate |
 | libkrun's C API keeps changing | High. Main already differs from 1.19 | Pin a release. One crate touches it |
-| We end up maintaining a libkrunfw kernel fork | Medium | Accept it if needed. Keep the config small and rebase on upstream releases |
+| We end up maintaining a libkrunfw kernel fork | Low. The stock kernel has every filesystem we need | Accept it if a later feature needs one. Keep the config small and rebase on upstream releases |
 | TLS inspection breaks real tools | High | Inspection is per rule and off by default. The decision log says why a connection failed |
 | A VMM escape is found in libkrun | Low per year, high impact | Shim confinement and the fence. Fast patch releases. `--outdated` reporting |
 | Scope grows into a platform | High | The non-goals list. One host until 1.0 |
@@ -146,6 +193,12 @@ These need an answer before the milestone that depends on them.
    never restarts without its guest, so memory is enough. Milestone 3.
 5. Can warm pools be made safe when sandboxes differ in policy and secrets?
    Probably by applying those at claim time. Milestone 4.
+6. Does the network stack stay a plain thread around `poll(2)`, as in the
+   milestone 0 spike, or move onto tokio with the rest of the shim? The spike
+   is fast enough either way. Milestone 1.
+7. libkrun's init runs before ours and costs a virtual filesystem device. Is
+   it worth replacing with `krun_disable_implicit_init` and our own entry
+   point, to drop a step from the boot? Milestone 4, with warm pools.
 
 ## Project practices
 
