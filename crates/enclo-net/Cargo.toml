@@ -1,0 +1,13 @@
+[package]
+name = "enclo-net"
+description = "Userspace network stack that terminates guest traffic in the shim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+smoltcp.workspace = true
+socket2.workspace = true
