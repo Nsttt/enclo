@@ -1,0 +1,585 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "Enclo state store schema",
+    "locale": "en",
+    "output": ".archify/erd-state-store-20261125-162621/state-store.html",
+    "quality_profile": "standard"
+  },
+  "layout": {
+    "mode": "grid"
+  },
+  "entities": [
+    {
+      "id": "project",
+      "label": "project",
+      "tag": "tenancy",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "name",
+          "type": "TEXT",
+          "key": "uk"
+        },
+        {
+          "name": "quotas",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "sandbox_defaults",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "token",
+      "label": "token",
+      "tag": "tenancy",
+      "row": 1,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "role",
+          "type": "TEXT"
+        },
+        {
+          "name": "hash",
+          "type": "BLOB",
+          "key": "uk"
+        },
+        {
+          "name": "prefix",
+          "type": "TEXT"
+        },
+        {
+          "name": "expires_at",
+          "type": "INTEGER"
+        },
+        {
+          "name": "last_used_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "event",
+      "label": "event",
+      "tag": "tenancy",
+      "row": 2,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "actor_token_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "token.id"
+        },
+        {
+          "name": "type",
+          "type": "TEXT"
+        },
+        {
+          "name": "resource_id",
+          "type": "TEXT"
+        },
+        {
+          "name": "detail",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "node",
+      "label": "node",
+      "tag": "runtime",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "name",
+          "type": "TEXT",
+          "key": "uk"
+        },
+        {
+          "name": "version",
+          "type": "TEXT"
+        },
+        {
+          "name": "capacity",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "last_seen_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "sandbox",
+      "label": "sandbox",
+      "tag": "runtime",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "node_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "node.id"
+        },
+        {
+          "name": "image_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "image.id"
+        },
+        {
+          "name": "snapshot_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "snapshot.id"
+        },
+        {
+          "name": "policy_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "network_policy.id"
+        },
+        {
+          "name": "created_by",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "token.id"
+        },
+        {
+          "name": "name",
+          "type": "TEXT"
+        },
+        {
+          "name": "state",
+          "type": "TEXT"
+        },
+        {
+          "name": "state_reason",
+          "type": "TEXT"
+        },
+        {
+          "name": "spec",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "shim_version",
+          "type": "TEXT"
+        },
+        {
+          "name": "expires_at",
+          "type": "INTEGER"
+        },
+        {
+          "name": "last_active_at",
+          "type": "INTEGER"
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "exec",
+      "label": "exec",
+      "tag": "runtime",
+      "row": 2,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "sandbox_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "sandbox.id"
+        },
+        {
+          "name": "argv",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "state",
+          "type": "TEXT"
+        },
+        {
+          "name": "exit_code",
+          "type": "INTEGER"
+        },
+        {
+          "name": "started_at",
+          "type": "INTEGER"
+        },
+        {
+          "name": "finished_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "image",
+      "label": "image",
+      "tag": "storage",
+      "row": 0,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "digest",
+          "type": "TEXT",
+          "key": "uk"
+        },
+        {
+          "name": "reference",
+          "type": "TEXT"
+        },
+        {
+          "name": "arch",
+          "type": "TEXT"
+        },
+        {
+          "name": "size_bytes",
+          "type": "INTEGER"
+        },
+        {
+          "name": "last_used_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "snapshot",
+      "label": "snapshot",
+      "tag": "storage",
+      "row": 1,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "image_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "image.id"
+        },
+        {
+          "name": "name",
+          "type": "TEXT"
+        },
+        {
+          "name": "size_bytes",
+          "type": "INTEGER"
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "volume",
+      "tag": "storage",
+      "row": 2,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "attached_to",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "sandbox.id"
+        },
+        {
+          "name": "name",
+          "type": "TEXT"
+        },
+        {
+          "name": "size_bytes",
+          "type": "INTEGER"
+        },
+        {
+          "name": "created_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "network_policy",
+      "label": "network_policy",
+      "tag": "policy",
+      "row": 0,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "name",
+          "type": "TEXT"
+        },
+        {
+          "name": "default_action",
+          "type": "TEXT"
+        },
+        {
+          "name": "rules",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER"
+        }
+      ]
+    },
+    {
+      "id": "secret",
+      "label": "secret",
+      "tag": "policy",
+      "row": 1,
+      "col": 3,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "TEXT",
+          "key": "pk"
+        },
+        {
+          "name": "project_id",
+          "type": "TEXT",
+          "key": "fk",
+          "references": "project.id"
+        },
+        {
+          "name": "name",
+          "type": "TEXT"
+        },
+        {
+          "name": "ciphertext",
+          "type": "BLOB"
+        },
+        {
+          "name": "hosts",
+          "type": "TEXT JSON"
+        },
+        {
+          "name": "updated_at",
+          "type": "INTEGER"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "token_project",
+      "from": "token",
+      "to": "project",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "belongs to"
+    },
+    {
+      "id": "event_token",
+      "from": "event",
+      "to": "token",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "actor",
+      "toOptional": true,
+      "identifying": false,
+      "variant": "dashed"
+    },
+    {
+      "id": "sandbox_project",
+      "from": "sandbox",
+      "to": "project",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "owned by"
+    },
+    {
+      "id": "sandbox_node",
+      "from": "sandbox",
+      "to": "node",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "runs on"
+    },
+    {
+      "id": "exec_sandbox",
+      "from": "exec",
+      "to": "sandbox",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "runs in"
+    },
+    {
+      "id": "sandbox_image",
+      "from": "sandbox",
+      "to": "image",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "boots from"
+    },
+    {
+      "id": "sandbox_snapshot",
+      "from": "sandbox",
+      "to": "snapshot",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "seeded by",
+      "toOptional": true,
+      "identifying": false,
+      "variant": "dashed"
+    },
+    {
+      "id": "snapshot_image",
+      "from": "snapshot",
+      "to": "image",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "sits on"
+    },
+    {
+      "id": "volume_sandbox",
+      "from": "volume",
+      "to": "sandbox",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "attached to",
+      "toOptional": true,
+      "identifying": false,
+      "variant": "dashed"
+    },
+    {
+      "id": "sandbox_policy",
+      "from": "sandbox",
+      "to": "network_policy",
+      "fromCardinality": "many",
+      "toCardinality": "one",
+      "label": "enforces"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Scope",
+      "items": [
+        "Every project-scoped table carries project_id; only the hub links are drawn",
+        "image and node belong to the instance and are shared by all projects",
+        "A network_policy with no project_id is an instance policy"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "What is not stored",
+      "items": [
+        "Exec output lives in the shim's ring buffer, not in the database",
+        "Token values: only a SHA-256 hash and a display prefix",
+        "Secret values are encrypted with a key kept outside state.db"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Rules",
+      "items": [
+        "sandbox.state changes only by compare-and-swap in enclod",
+        "node_id exists so a later controller can schedule across hosts",
+        "event is append-only and pruned by age"
+      ]
+    }
+  ]
+}

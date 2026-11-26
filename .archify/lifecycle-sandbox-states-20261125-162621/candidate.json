@@ -1,0 +1,207 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "Sandbox lifecycle",
+    "output": ".archify/lifecycle-sandbox-states-20261125-162621/sandbox-states.html",
+    "locale": "en",
+    "quality_profile": "showcase"
+  },
+  "mainPath": [
+    "creating",
+    "running",
+    "stopping",
+    "stopped",
+    "removing",
+    "removed"
+  ],
+  "states": [
+    {
+      "id": "creating",
+      "type": "start",
+      "label": "Creating",
+      "sublabel": "disks, shim, boot",
+      "step": "01"
+    },
+    {
+      "id": "running",
+      "type": "active",
+      "label": "Running",
+      "sublabel": "agent connected",
+      "step": "02"
+    },
+    {
+      "id": "stopping",
+      "type": "active",
+      "label": "Stopping",
+      "sublabel": "clean poweroff",
+      "step": "03"
+    },
+    {
+      "id": "stopped",
+      "type": "neutral",
+      "label": "Stopped",
+      "sublabel": "disks kept",
+      "step": "04"
+    },
+    {
+      "id": "removing",
+      "type": "active",
+      "label": "Removing",
+      "sublabel": "delete disks",
+      "step": "05"
+    },
+    {
+      "id": "removed",
+      "type": "success",
+      "label": "Removed",
+      "sublabel": "tombstone row",
+      "tag": "terminal",
+      "step": "06"
+    },
+    {
+      "id": "paused",
+      "type": "waiting",
+      "label": "Paused",
+      "sublabel": "vCPUs halted"
+    },
+    {
+      "id": "starting",
+      "type": "active",
+      "label": "Starting",
+      "sublabel": "boot existing disks"
+    },
+    {
+      "id": "failed",
+      "type": "failure",
+      "label": "Failed",
+      "sublabel": "carries a reason code"
+    }
+  ],
+  "transitions": [
+    {
+      "id": "creating-running",
+      "from": "creating",
+      "to": "running",
+      "label": "ready"
+    },
+    {
+      "id": "running-stopping",
+      "from": "running",
+      "to": "stopping",
+      "label": "stop, TTL, idle"
+    },
+    {
+      "id": "stopping-stopped",
+      "from": "stopping",
+      "to": "stopped",
+      "label": "exited"
+    },
+    {
+      "id": "stopped-removing",
+      "from": "stopped",
+      "to": "removing",
+      "label": "remove"
+    },
+    {
+      "id": "removing-removed",
+      "from": "removing",
+      "to": "removed",
+      "label": "deleted"
+    },
+    {
+      "id": "running-paused",
+      "from": "running",
+      "to": "paused",
+      "label": "pause"
+    },
+    {
+      "id": "paused-running",
+      "from": "paused",
+      "to": "running",
+      "label": "resume"
+    },
+    {
+      "id": "stopping-removing",
+      "from": "stopping",
+      "to": "removing",
+      "label": "ephemeral",
+      "variant": "dashed"
+    },
+    {
+      "id": "stopped-starting",
+      "from": "stopped",
+      "to": "starting",
+      "label": "start"
+    },
+    {
+      "id": "starting-running",
+      "from": "starting",
+      "to": "running",
+      "label": "ready"
+    },
+    {
+      "id": "creating-failed",
+      "from": "creating",
+      "to": "failed",
+      "label": "boot error",
+      "variant": "security"
+    },
+    {
+      "id": "running-failed",
+      "from": "running",
+      "to": "failed",
+      "label": "crash",
+      "variant": "security"
+    },
+    {
+      "id": "starting-failed",
+      "from": "starting",
+      "to": "failed",
+      "label": "boot error",
+      "variant": "security"
+    },
+    {
+      "id": "failed-starting",
+      "from": "failed",
+      "to": "starting",
+      "label": "start"
+    },
+    {
+      "id": "failed-removing",
+      "from": "failed",
+      "to": "removing",
+      "label": "remove"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Who moves state",
+      "items": [
+        "Only enclod writes the state column",
+        "Every transition is a compare-and-swap, so two requests cannot both win",
+        "The reconciler stops sandboxes past their TTL or idle timeout"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Waiting states",
+      "items": [
+        "Paused holds memory, needs the libkrun handle API, and accepts stop like Running does",
+        "Stopped keeps disks until remove or until its retention period expires",
+        "Persistent sandboxes skip the retention expiry",
+        "Stopping kills the shim after a grace period"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Failure",
+      "items": [
+        "Crash means the shim exited; the reason code says why",
+        "A failed sandbox can start again when its disks are intact",
+        "Removed rows stay for audit, then are purged"
+      ]
+    }
+  ]
+}

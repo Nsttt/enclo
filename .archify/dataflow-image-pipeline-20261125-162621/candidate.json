@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": { "title": "Image and storage pipeline", "output": ".archify/dataflow-image-pipeline-20261125-162621/image-pipeline.html", "locale": "en", "quality_profile": "showcase" },
+  "stages": [ { "label": "Source" }, { "label": "Cache" }, { "label": "Disks" }, { "label": "Guest" }, { "label": "Keep" } ],
+  "nodes": [
+    { "id": "registry", "type": "external", "label": "OCI registry", "sublabel": "manifest + layers", "stage": 0, "row": 1 },
+    { "id": "blobs", "type": "database", "label": "Layer blobs", "sublabel": "sha256 addressed", "stage": 1, "row": 1 },
+    { "id": "template", "type": "database", "label": "Disk template", "sublabel": "pre-formatted ext4", "stage": 1, "row": 2 },
+    { "id": "volume", "type": "database", "label": "Volume", "sublabel": "named ext4 disk", "stage": 2, "row": 0, "tag": "one writer" },
+    { "id": "root", "type": "database", "label": "Root image", "sublabel": "EROFS, read-only", "stage": 2, "row": 1, "tag": "shared" },
+    { "id": "upper", "type": "database", "label": "Writable disk", "sublabel": "sparse ext4", "stage": 2, "row": 2, "tag": "per sandbox" },
+    { "id": "guest", "type": "backend", "label": "Guest root", "sublabel": "overlayfs + mounts", "stage": 3, "row": 1 },
+    { "id": "snapshot", "type": "database", "label": "Snapshot", "sublabel": "frozen disk clone", "stage": 4, "row": 1, "tag": "template" }
+  ],
+  "flows": [
+    { "id": "pull", "from": "registry", "to": "blobs", "label": "verified layers", "classification": "digest checked", "variant": "emphasis" },
+    { "id": "flatten", "from": "blobs", "to": "root", "label": "flatten to EROFS", "classification": "mkfs.erofs, no root", "variant": "emphasis" },
+    { "id": "clone-template", "from": "template", "to": "upper", "label": "reflink clone", "classification": "no mkfs on create" },
+    { "id": "mount-volume", "from": "volume", "to": "guest", "label": "virtio-blk mount" },
+    { "id": "lower", "from": "root", "to": "guest", "label": "read-only lower", "variant": "emphasis" },
+    { "id": "upper-layer", "from": "upper", "to": "guest", "label": "writable upper" },
+    { "id": "capture", "from": "guest", "to": "snapshot", "label": "freeze + clone", "classification": "disk only" },
+    { "id": "seed", "from": "snapshot", "to": "upper", "label": "seeds new disk", "variant": "dashed", "route": "bottom-channel" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Create cost", "items": ["A root image is built once per manifest digest", "Creating a sandbox clones a template; cost does not depend on image size", "Every sandbox of an image shares one file and one page cache"] },
+    { "dot": "cyan", "title": "Persistence", "items": ["Volumes outlive sandboxes and allow one writer at a time", "A snapshot captures the writable disk, not running processes", "A template is a snapshot with a name and a default spec"] },
+    { "dot": "amber", "title": "Collection", "items": ["Blobs go when no image references them", "Unused root images go oldest first once the store passes its size limit", "Orphan sandbox directories are removed on reconcile"] }
+  ]
+}
