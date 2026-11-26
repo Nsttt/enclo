@@ -1,0 +1,19 @@
+{
+  "vcpus": 2,
+  "memory_mib": 1024,
+  "system_image": "../../guest/out/system.erofs",
+  "root_image": "../../guest/out/rootfs.erofs",
+  "writable_disk": "../../guest/out/upper.ext4",
+  "run_dir": "../../guest/out/run",
+  "network": {
+    "address": "10.60.0.2",
+    "prefix_len": 24,
+    "gateway": "10.60.0.1",
+    "dns_upstream": ["1.1.1.1", "9.9.9.9"]
+  },
+  "exec": [
+    { "argv": ["uname", "-a"] },
+    { "argv": ["sh", "-c", "grep ' / ' /proc/mounts && echo written > /root/probe && cat /root/probe"] },
+    { "argv": ["wget", "-q", "-O", "-", "https://example.org/"] }
+  ]
+}

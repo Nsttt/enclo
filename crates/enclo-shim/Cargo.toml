@@ -1,0 +1,17 @@
+[package]
+name = "enclo-shim"
+description = "The per-sandbox host process: one VM, its network stack, its agent link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+enclo-net.workspace = true
+enclo-proto.workspace = true
+enclo-vmm.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

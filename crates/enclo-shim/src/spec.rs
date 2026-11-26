@@ -1,0 +1,296 @@
+//! The spec file: what one run of the shim boots and executes.
+//!
+//! Milestone 0 scope: this is a hand-written file for a spike, not the spec
+//! the daemon will write. It names the commands to run because there is no
+//! daemon yet to send them.
+
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u8,
+    #[serde(default = "default_memory_mib")]
+    pub memory_mib: u32,
+    /// Read-only EROFS image holding the agent. Becomes `/dev/vda`.
+    pub system_image: PathBuf,
+    /// Read-only root image. Becomes `/dev/vdb`.
+    pub root_image: PathBuf,
+    /// Writable ext4 disk, overlaid on the root image. Becomes `/dev/vdc`.
+    pub writable_disk: PathBuf,
+    /// Directory for the agent socket, console log, and report. Created if
+    /// missing.
+    #[serde(default = "default_run_dir")]
+    pub run_dir: PathBuf,
+    #[serde(default = "default_hostname")]
+    pub hostname: String,
+    /// Absent means the guest gets no network device.
+    pub network: Option<NetworkSpec>,
+    /// Commands to run in order once the guest is ready.
+    #[serde(default)]
+    pub exec: Vec<ExecSpec>,
+    /// How long to wait for the agent to report ready.
+    #[serde(default = "default_boot_timeout_secs")]
+    pub boot_timeout_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSpec {
+    /// The guest's address. The range exists only inside the shim.
+    pub address: Ipv4Addr,
+    pub prefix_len: u8,
+    /// The shim's address inside that range: the guest's gateway and resolver.
+    pub gateway: Ipv4Addr,
+    /// Resolvers the shim forwards the guest's DNS queries to.
+    pub dns_upstream: Vec<Ipv4Addr>,
+    /// `public` keeps the guest off loopback and private ranges. `open`
+    /// allows them, which the throughput benchmark needs to reach a server
+    /// on the host.
+    #[serde(default)]
+    pub egress: EgressSpec,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressSpec {
+    #[default]
+    Public,
+    Open,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecSpec {
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default = "default_exec_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_vcpus() -> u8 {
+    2
+}
+
+fn default_memory_mib() -> u32 {
+    1024
+}
+
+fn default_run_dir() -> PathBuf {
+    PathBuf::from("run")
+}
+
+fn default_hostname() -> String {
+    "enclo".to_owned()
+}
+
+fn default_boot_timeout_secs() -> u64 {
+    30
+}
+
+fn default_exec_timeout_secs() -> u64 {
+    120
+}
+
+impl Spec {
+    /// Reads a spec and resolves its paths against the file's own directory,
+    /// so a spec works the same from any working directory.
+    pub fn load(path: &Path) -> Result<Spec> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut spec: Spec =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+
+        let base = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let base = base
+            .canonicalize()
+            .with_context(|| format!("resolving {}", base.display()))?;
+        for image in [
+            &mut spec.system_image,
+            &mut spec.root_image,
+            &mut spec.writable_disk,
+        ] {
+            let joined = base.join(&*image);
+            *image = joined
+                .canonicalize()
+                .with_context(|| format!("disk image {}", joined.display()))?;
+        }
+        spec.run_dir = base.join(&spec.run_dir);
+
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.vcpus == 0 {
+            bail!("vcpus must be at least 1");
+        }
+        if self.memory_mib < 64 {
+            bail!("memory_mib must be at least 64");
+        }
+        if self.hostname.is_empty() || self.hostname.len() > 63 {
+            bail!("hostname must be 1 to 63 bytes");
+        }
+        for (index, exec) in self.exec.iter().enumerate() {
+            if exec.argv.is_empty() {
+                bail!("exec[{index}] has an empty argv");
+            }
+        }
+        if let Some(net) = &self.network {
+            if net.prefix_len == 0 || net.prefix_len > 30 {
+                bail!("network.prefix_len must be between 1 and 30");
+            }
+            let mask = u32::MAX << (32 - net.prefix_len);
+            let (address, gateway) = (u32::from(net.address), u32::from(net.gateway));
+            if address == gateway {
+                bail!("network.address and network.gateway must differ");
+            }
+            if address & mask != gateway & mask {
+                bail!(
+                    "network.gateway is outside network.address/{}",
+                    net.prefix_len
+                );
+            }
+            if net.dns_upstream.is_empty() {
+                bail!("network.dns_upstream needs at least one resolver");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory with three empty image files and a spec that names them.
+    struct Fixture {
+        dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str, extra: &str) -> Fixture {
+            let dir =
+                std::env::temp_dir().join(format!("enclo-spec-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("images")).unwrap();
+            for image in ["system.erofs", "rootfs.erofs", "upper.ext4"] {
+                fs::write(dir.join("images").join(image), b"").unwrap();
+            }
+            let spec = format!(
+                r#"{{
+                    "system_image": "images/system.erofs",
+                    "root_image": "images/rootfs.erofs",
+                    "writable_disk": "images/upper.ext4"
+                    {extra}
+                }}"#
+            );
+            fs::write(dir.join("spec.json"), spec).unwrap();
+            Fixture { dir }
+        }
+
+        fn load(&self) -> Result<Spec> {
+            Spec::load(&self.dir.join("spec.json"))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn network(fields: &str) -> String {
+        format!(r#", "network": {{ {fields} }}"#)
+    }
+
+    const GOOD_NETWORK: &str = r#""address": "10.60.0.2", "prefix_len": 24,
+        "gateway": "10.60.0.1", "dns_upstream": ["1.1.1.1"]"#;
+
+    #[test]
+    fn paths_resolve_against_the_spec_file_not_the_working_directory() {
+        let fixture = Fixture::new("paths", "");
+        let spec = fixture.load().unwrap();
+        let base = fixture.dir.canonicalize().unwrap();
+        assert_eq!(spec.system_image, base.join("images/system.erofs"));
+        assert_eq!(spec.writable_disk, base.join("images/upper.ext4"));
+        assert_eq!(spec.run_dir, base.join("run"));
+    }
+
+    #[test]
+    fn defaults_are_filled_in() {
+        let spec = Fixture::new("defaults", "").load().unwrap();
+        assert_eq!((spec.vcpus, spec.memory_mib), (2, 1024));
+        assert_eq!(spec.hostname, "enclo");
+        assert!(spec.network.is_none());
+        assert!(spec.exec.is_empty());
+    }
+
+    #[test]
+    fn a_missing_image_is_named_in_the_error() {
+        let fixture = Fixture::new("missing", "");
+        fs::remove_file(fixture.dir.join("images/rootfs.erofs")).unwrap();
+        let err = format!("{:#}", fixture.load().unwrap_err());
+        assert!(err.contains("rootfs.erofs"), "{err}");
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let err = Fixture::new("unknown", r#", "memory": 512"#)
+            .load()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
+    }
+
+    #[test]
+    fn network_defaults_to_public_egress() {
+        let spec = Fixture::new("egress", &network(GOOD_NETWORK))
+            .load()
+            .unwrap();
+        assert!(matches!(spec.network.unwrap().egress, EgressSpec::Public));
+
+        let open = format!(r#"{GOOD_NETWORK}, "egress": "open""#);
+        let spec = Fixture::new("egress-open", &network(&open)).load().unwrap();
+        assert!(matches!(spec.network.unwrap().egress, EgressSpec::Open));
+    }
+
+    #[test]
+    fn a_gateway_outside_the_guest_network_is_rejected() {
+        let fields = r#""address": "10.60.0.2", "prefix_len": 24,
+            "gateway": "10.60.1.1", "dns_upstream": ["1.1.1.1"]"#;
+        let err = Fixture::new("gateway", &network(fields))
+            .load()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("outside"), "{err:#}");
+    }
+
+    #[test]
+    fn a_network_without_a_resolver_is_rejected() {
+        let fields = r#""address": "10.60.0.2", "prefix_len": 24,
+            "gateway": "10.60.0.1", "dns_upstream": []"#;
+        let err = Fixture::new("resolver", &network(fields))
+            .load()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("resolver"), "{err:#}");
+    }
+
+    #[test]
+    fn an_exec_needs_a_command() {
+        let err = Fixture::new("exec", r#", "exec": [{ "argv": [] }]"#)
+            .load()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("empty argv"), "{err:#}");
+    }
+}
