@@ -20,6 +20,10 @@ default, so milestone 1 is local. Deploy is milestone 2.
 | 5 | State that lasts | Both |
 | 6 | 1.0 | Adds Linux arm64 at full test level |
 
+One thing exists that is not in this table. An interim `enclo` command lets
+a harness use sandboxes today, without a daemon. It is not a milestone, and
+[the interim command](#the-interim-command) describes it.
+
 ## Milestone 0: prove the boot path
 
 The design rests on a few assumptions about libkrun that nobody has tested in
@@ -53,8 +57,10 @@ a different VMM behind the same `enclo-vmm` trait.
 The exit test passes on macOS arm64 and on Linux x86-64, both on bare metal.
 It also passes on Linux arm64, so far only in a VM under nested
 virtualization on Apple Silicon. `make m0` runs it from a clean checkout, and
-the [repository README](../../README.md) lists the prerequisites for each.
+[Building from source](../building.md) lists the prerequisites for each.
 Nothing found threatens the design, and the fallback VMM is not needed.
+Milestone 0 is no longer the only code that runs.
+[The interim command](#the-interim-command) says what was added.
 
 Two bare-metal machines produced the numbers in the table below, both with
 libkrun 1.19 and a guest kernel from the Linux 6.12 series, in a release
@@ -158,11 +164,11 @@ five each ran in their own container, started by nerdctl as root with
 table says nothing about x86-64, where Debian 13 is the only distribution
 that has run, and nothing about bare metal.
 
-| Distribution | glibc | `erofs-utils` | libkrun and libkrunfw | What it took beyond the README's steps |
+| Distribution | glibc | `erofs-utils` | libkrun and libkrunfw | What it took beyond the building guide's steps |
 | --- | --- | --- | --- | --- |
 | Fedora 43 | 2.42 | 1.9.4 | Fedora's packages, libkrun 1.19.8 and libkrunfw 5.6.2 | Nothing. `dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl` was enough, with no `install-libkrun.sh` and no `LIBKRUN_LIB_DIR`. Fedora's libkrun has the block and network device functions. The install pulls about 130 packages, 633 MiB on a minimal system, because Fedora builds libkrun with GPU and sound support |
-| Debian 13 | 2.41 | 1.8.6 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The Rust target is `aarch64-unknown-linux-musl`, which the README's target line picks from `uname -m` |
-| Ubuntu 24.04, the VM itself | 2.39 | 1.7.1 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The same Rust target, and the README's apt line worked as written |
+| Debian 13 | 2.41 | 1.8.6 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The Rust target is `aarch64-unknown-linux-musl`, which the building guide's target line picks from `uname -m` |
+| Ubuntu 24.04, the VM itself | 2.39 | 1.7.1 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The same Rust target, and the building guide's apt line worked as written |
 | openSUSE Tumbleweed | 2.44 | 1.9.4 | openSUSE's packages, libkrun 1.19.7 and libkrunfw 5.5.0 | `zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl`. openSUSE installs `mkfs.erofs` in `/usr/sbin` and keeps that off a regular user's `PATH`, so `guest/build.sh` looks there and in `/sbin` too. That lookup was checked as a non-root user |
 | Debian 12 | 2.36 | 1.5 packaged, which is too old. 1.8.6 built from source | `install-libkrun.sh`, 1.19.8 and 5.6.4 | `erofs-utils` built from source. bookworm-backports has no newer package and the Debian 13 package does not install. The rest works with Debian 12's gcc 12.2 and libclang 14 |
 | Ubuntu 22.04 | 2.35 | 1.4 packaged, which is too old. 1.8.6 and 1.9.4 built from source | `install-libkrun.sh`, 1.19.8 and 5.6.4 | `erofs-utils` built from source. The rest works with gcc 11.4 and libclang 14 |
@@ -178,12 +184,12 @@ of ten boots ranged from 1.30 to 1.62 s.
 Those five are also the first guests booted from inside a container. A guest
 boots there when the container is started with the KVM device and the
 process is root. Inside the containers the device's group ID was 994 with no
-group name, so the README's "join the kvm group" does not carry over to a
-container as written. Nobody tested a non-root user against that, with one
-exception. On Fedora the package install changed `/dev/kvm` inside the
-container to mode 0666, through Fedora's udev and tmpfiles rules, and an
-unprivileged user with no extra groups then booted the guest. Per-sandbox
-cgroups inside a container are still untested.
+group name, so the building guide's step of joining the `kvm` group does not
+carry over to a container as written. Nobody tested a non-root user against
+that, with one exception. On Fedora the package install changed `/dev/kvm`
+inside the container to mode 0666, through Fedora's udev and tmpfiles rules,
+and an unprivileged user with no extra groups then booted the guest.
+Per-sandbox cgroups inside a container are still untested.
 
 Not tested:
 
@@ -219,6 +225,95 @@ Every boot time and throughput figure above was measured with the network
 stack inside the process that runs the VM.
 [Milestone 1](#milestone-1-local-from-a-release) moves the stack into a
 second process, so it measures them again.
+
+### The interim command
+
+Since 27 November 2026 the repository holds more than milestone 0. It has
+an `enclo` command, in `crates/enclo-cli`, that an agent harness can use.
+It is not milestone 1, and no daemon stands behind it. D32 in the
+[decision log](09-decisions.md) records why it was built first.
+
+A sandbox is a private disk under `~/.enclo`. Each command boots a microVM
+on that disk with the milestone 0 shim, runs, and shuts the VM down. Files
+and installed packages persist between commands. Processes do not.
+
+What it does:
+
+- `enclo setup` registers the MCP server with Claude Code and Codex through
+  each harness's own command. `enclo mcp` is that server, on stdio, with
+  seven tools: run, create, write_file, read_file, list, remove and stop.
+- `enclo new`, `exec`, `run`, `ls`, `rm` and `doctor` work from a terminal.
+- The guest is Alpine Linux 3.24.4, by default with 2 vCPUs, 2048 MiB of
+  memory and an 8 GiB sparse disk. A fresh sandbox takes about 5 MB on the
+  host.
+- The network is milestone 0's `public` mode, or no network device.
+- One boot per command costs about 0.2 s on Apple silicon.
+
+What it does not do:
+
+- No process outlives its command, so a dev server or a watcher cannot be
+  left running in a sandbox.
+- A command that times out or is stopped loses what it wrote in its last
+  seconds, because the VM is ended with the disk mounted. The sandbox stays
+  usable.
+- Nothing removes old sandboxes. There is no time to live, and each harness
+  session that uses a tool leaves one behind until `enclo rm`.
+- The guest is Alpine only, and no host directory is shared with it. Code
+  gets in with `git clone` or `write_file`.
+- The install is `make install` from source. There is no release and no
+  Homebrew formula.
+- It has no daemon, API, context, deploy, two-process shim or confinement
+  of the VM process. Milestones 1 and 2 still build all of those.
+
+It was verified by hand on 27 November 2026, on one Apple M1 Max with macOS
+27.0.1:
+
+- `make test` passes its 245 unit tests, `make m0` passes, and `make e2e`
+  passes 339 checks across `scripts/e2e-cli.sh` and `scripts/e2e-mcp.py`,
+  which boot real VMs. One of those checks is a command that outlasts the
+  server's 45 second wait and is collected by its exec ID.
+- After `make install` into a fresh directory, `enclo doctor` printed three
+  ok lines. Its boot check reported a sandbox that booted in 140 ms and ran
+  a command, 212 ms in all.
+- A real Claude Code session, version 2.1.332, was asked to install git and
+  python3 in a sandbox, clone a public repository, run its unit tests, and
+  write and read back a file holding quotes and a dollar sign. It did all of
+  it through the tools in 9 turns and 41 seconds. A real Codex CLI session,
+  version 0.172.0, did the same task with the same results.
+- Both of those sessions got the server on the harness's command line, not
+  from `enclo setup`. Setup ran against the real `claude` and `codex`
+  commands with their configuration directories pointed at temporary ones.
+  The entry appeared in each harness's list and was gone after
+  `enclo setup --remove`. A second Claude Code session then used the server
+  as setup had registered it. The matching Codex session could not sign in
+  from a temporary directory, so for Codex the registered entry and a
+  working session were checked separately. Setup has not been run against
+  anyone's real configuration.
+- `codex exec`, the non-interactive mode, refused the tools until they were
+  pre-approved with `default_tools_approval_mode = "approve"` in Codex's
+  configuration. An interactive Codex session was not tried.
+
+Every run above was on macOS arm64. On Linux the command ran in one place,
+an Ubuntu 24.04 arm64 VM under nested virtualization on Apple Silicon, the
+same kind of host as the Linux arm64 run of milestone 0. There the unit
+tests and `make m0` pass, and `make e2e` passes 329 checks, ten fewer
+because the full-volume checks need macOS. No harness session ran there, and
+Linux x86-64 has not run the command.
+
+That VM showed one cost that bare metal does not. A sandbox with the default
+2048 MiB took about 15 seconds to boot there, against 1.7 seconds at 1024
+MiB and 0.2 seconds on the Mac. Kernel start to agent took 842 ms at 1024
+MiB, 7,289 at 1280, 9,583 at 1536, 10,516 at 2048 and 15,889 at 3072. The
+cause is not known. `enclo doctor` notes a slow boot, and the environment
+variable `ENCLO_MEMORY_MIB` sets the default size. The shim gives a guest 30
+seconds to boot, and one boot in that VM went past it, so a command there
+can fail on a slow moment of the host. A user who deploys to a rented
+virtual machine should expect this until it is measured on one.
+
+The harness task is the one in milestone 1's exit test, and passing
+it here does not pass that test. Nothing came from a release, setup did not
+connect the harness, and the Claude Code session was over in 41 seconds,
+where that test needs a suite that runs past 60.
 
 ## Milestone 1: local, from a release
 
@@ -275,6 +370,10 @@ the milestone depends on the answers.
 
 In the order it gets built. After the second item, `enclo run` boots the
 bundled Alpine image from a source checkout.
+[The interim command](#the-interim-command) already approximates the
+sandboxes, exec and files, and clients items without a daemon, and it
+touches none of the shim rewrite, the daemon, images, the network item or
+the release.
 
 - **The shim, as two processes.** A supervisor owns the network stack, the
   policy, DNS, secrets, the control socket and the agent socket. A VM process
@@ -617,8 +716,9 @@ These need an answer before the milestone that depends on them.
 9. What are boot time and throughput with the network stack in the
    supervisor? Milestone 1.
 10. Which size is the one writable-disk size? The example request in the API
-    document asks for 8 GiB and the only template measured is 1 GiB.
-    Milestone 1.
+    document asks for 8 GiB and the only template measured in milestone 0
+    is 1 GiB. The interim command uses an 8 GiB sparse one, and a fresh
+    sandbox on it takes about 5 MB on the host. Milestone 1.
 11. What does a client do when the daemon is newer than it is? The
     one-minor-back rule covers the other direction. A `brew upgrade` under a
     running `enclo mcp` produces this case, so milestone 1.

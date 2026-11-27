@@ -19,7 +19,9 @@ and a bare-metal run is still owed.
 
 Of the layers described here, milestone 0 built the VM boundary and the
 address check of the `public` policy. Everything else is an intention, and
-each section says which milestone it belongs to.
+each section says which milestone it belongs to. The interim `enclo`
+command of D32 runs on those two layers and adds none.
+[Known gaps](#known-gaps) lists what it leaves open.
 
 ## Adversaries
 
@@ -641,6 +643,30 @@ These are open on purpose and should be closed or accepted in writing before
 - **Guest kernel updates need a sandbox restart.** A long-lived sandbox runs
   the kernel it booted with.
 - **No independent audit.** One is on the roadmap before 1.0.
+
+The interim `enclo` command, which the
+[roadmap](08-roadmap.md#the-interim-command) describes, is what a harness
+can run today. So these gaps are open now, and not in a later milestone.
+
+- **The unconfined shim on macOS is in use.** The interim command boots the
+  milestone 0 shim as the user with no profile. A guest escape on macOS
+  lands in the user's account, and a harness can run code there today.
+- **Nothing checks the caller.** There is no daemon and no API socket, so
+  not even a peer's user ID is checked. Every process of the user can run
+  `enclo` against any sandbox. It protects the machine from code in a
+  sandbox, not from the harness.
+- **One egress mode.** A sandbox has milestone 0's `public` mode, which
+  refuses loopback, private ranges and the cloud metadata address, or it has
+  no network device. There is no floor computed from the host's interfaces
+  and no other policy to choose.
+- **Sandboxes pile up.** There is no time to live and no idle timeout. Each
+  harness session that uses a tool leaves a sandbox behind until `enclo rm`,
+  with a sparse disk that can grow to 8 GiB.
+- **Memory is capped per sandbox only.** One sandbox gets at most the host's
+  cores as vCPUs and half its memory. Nothing counts across sandboxes.
+- **A stopped command loses its last writes.** A timeout or the stop tool
+  ends the VM with the disk mounted. The sandbox stays usable, and what the
+  command wrote in its last seconds is gone.
 
 ## Side channels
 

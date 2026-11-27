@@ -9,8 +9,10 @@ deployed host the `enclod` systemd unit serves it. Both are the daemon role of
 the one `enclo` binary. What differs is who is let in and what carries the
 bytes, and [Authentication](#authentication) covers both.
 
-None of it is built. Milestone 0 has no daemon, no API and no `enclo`
-command. Each part below names the milestone it arrives in.
+None of it is built as described. There is no daemon and no API. An interim
+`enclo` command and MCP server exist without them, and [Clients](#clients)
+says how they differ from this design. Each part below names the milestone
+it arrives in.
 
 ## Resources
 
@@ -529,6 +531,17 @@ Sandboxes are not declarative. They are created by API calls and die.
 The CLI, the MCP server, and the daemon are one `enclo` binary. They find the
 daemon the same way, so a harness, a person at a terminal, and a script all
 talk to the same sandboxes.
+
+The `enclo` command that exists today is an interim one and differs from
+this section. No API and no daemon stand behind it. A sandbox is a disk
+under `~/.enclo`, and each command boots a VM on it, runs and shuts the VM
+down, so no process outlives a command. Its MCP `run` tool already has the
+bounded wait and the exec ID described under [MCP server](#mcp-server). It
+has a seventh tool, stop, which ends a running command. `enclo new` and
+`enclo exec` are names this design does not have, and its `enclo run` takes
+a command and no image, because the guest is always Alpine. D32 in the
+decision log has the reasons, and the
+[roadmap](08-roadmap.md#the-interim-command) says what was checked.
 
 ### Contexts and endpoint resolution
 

@@ -12,12 +12,15 @@ backup, and the commands to reach for when something is wrong.
 A context is a named place where sandboxes run. `local` is one, and each
 deployed host is another.
 
-Almost none of this is built. There is no release, no `enclo` command, no
-daemon, no `enclo setup` and no `enclo deploy`. What runs today is the
-milestone 0 spike, built from source by the steps in the
-[repository README](../../README.md). Each section below names the milestone
-its content arrives in, and the parts that were run are marked as milestone 0
-findings.
+Almost none of this is built. There is no release, no daemon and no
+`enclo deploy`. What runs today is the milestone 0 spike and an interim
+`enclo` command on top of it, both built from source by the steps in
+[Building from source](../building.md). The interim command has
+`enclo setup`, `enclo mcp` and `enclo doctor`, installs with `make install`,
+and is not the product this document describes. The
+[roadmap](08-roadmap.md#the-interim-command) says what it does. Each section
+below names the milestone its content arrives in, and the parts that were
+run are marked as milestone 0 findings.
 
 ## Requirements
 
@@ -196,8 +199,9 @@ command that runs it is `enclo daemon`.
 The release ships one disk template and no `mke2fs`, so milestones 1 and 2
 have one writable-disk size, and a create request that asks for another is
 refused. `GET /v1/node` and `enclo doctor` report the size. Which size it is
-has not been chosen. The only template measured so far is the 1 GiB one from
-milestone 0, described under [Storage](03-storage.md#sandbox-disks).
+has not been chosen. Milestone 0 measured a 1 GiB template, described under
+[Storage](03-storage.md#sandbox-disks), and the interim command uses an
+8 GiB one.
 
 The install downloads nothing beyond the release. The first image pull
 happens in `enclo setup`.

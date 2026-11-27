@@ -862,3 +862,79 @@ for mounts. The owner has not confirmed this decision, and the
 **Revisit if.** Copying as tar is too slow for real repositories. Opt-in host
 mounts stay on the list for milestone 5, and a read-only mount for a local
 context is the first form to try.
+
+## D32. An interim `enclo` command boots a VM per command, with no daemon
+
+**Decision.** Ahead of milestone 1 the repository has an `enclo` command and
+an MCP server that work without a daemon. A sandbox is a private disk under
+`~/.enclo`. Each command boots a microVM on that disk with the milestone 0
+shim, runs, and shuts the VM down. Files and installed packages persist
+between commands. Processes do not.
+
+`enclo setup` registers `enclo mcp` with Claude Code and Codex through each
+harness's own command, as D30 decided. `enclo new`, `exec`, `run`, `ls`,
+`rm` and `doctor` work from a terminal. A sandbox runs one command at a
+time and refuses a second.
+
+This is an interim shape and not milestone 1. It reverses no entry in this
+log. The daemon of D24, the two-process shim of D28 and the release of D29
+are still the plan. The [roadmap](08-roadmap.md#the-interim-command) says
+what the command does today and how it was checked.
+
+**Considered.** Waiting for the daemon of milestone 1. That milestone holds
+the shim rewrite, the daemon, the image builder and release engineering, and
+the roadmap rates the risk that it is too large as high. Until all of it
+lands, a harness could run nothing.
+
+A daemon-first minimal build: the per-user daemon of D24 with create and exec
+and nothing else. Processes would outlive a call, and the code would sit
+closer to the design. It needs more before a harness makes its first call.
+The milestone 0 shim boots, runs the commands in its spec and exits, so a
+shim that stays up has to be written first, and then a daemon that starts on
+demand under a lock and adopts what is running.
+
+**Why.** The owner wants harnesses to be able to use Enclo now.
+
+A boot is cheap enough to pay on every command. On an Apple M1 Max,
+`enclo doctor` reported a sandbox that booted in 140 ms and ran a command,
+212 ms in all, and `enclo exec` with a short command took 0.2 s end to end.
+
+What a harness sees keeps the design's names. The harness entry is the stdio
+command `enclo mcp`, registered the way D30 says. The tools are the six the
+design lists, plus `stop`. `run` waits at most 45 seconds and continues by
+exec ID, as D30 decided. A harness configuration made today is therefore
+meant to keep working when the daemon arrives, with the same entry and the
+same tool calls. The terminal commands `enclo new` and `enclo exec` are not
+names the design has.
+
+**Cost.** No process outlives its command. A dev server or a watcher cannot
+be left running between calls, which the designed sandboxes allow.
+
+A command that times out or is stopped loses what it wrote in its last
+seconds, because the VM is ended with the disk mounted. The sandbox stays
+usable.
+
+There is no time to live and no idle timeout. Each harness session that uses
+a tool leaves a sandbox behind, and nothing removes one but `enclo rm`, so
+they accumulate.
+
+There is no policy beyond one egress mode. A sandbox has milestone 0's
+`public` mode or no network device, and nothing else can be chosen.
+
+Every caller is an administrator. There is no daemon to check a peer, so any
+process of the user can run `enclo` against any sandbox.
+
+The guest is Alpine only, no host directory is shared, and the install is
+`make install` from source.
+
+Milestone 1 replaces part of this work: sandboxes kept as directories with a
+lock file, the exec path that boots once per command, and file tools that
+pass content as command arguments because the agent protocol has no stdin.
+
+The carry-over of a harness configuration is untested, since no daemon
+exists. The entry holds the absolute path of today's binary, which is
+`~/.enclo/bin/enclo` by default. A release that installs `enclo` somewhere
+else needs `enclo setup` run again.
+
+**Revisit if.** The daemon exists. `enclo mcp` and the CLI then move onto its
+API, and a new entry closes this one.

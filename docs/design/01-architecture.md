@@ -24,8 +24,10 @@ install cannot stop the CLI from starting and saying what is wrong. The
 library boundary is `enclo-vmm`, the only crate that links libkrun.
 
 Of the three programs, milestone 0 built `enclo-shim` and `enclo-agent` as a
-spike. The `enclo` binary, with its daemon and its MCP server, does not exist
-yet.
+spike. An interim `enclo` binary exists too, with a CLI and an MCP server
+and no daemon. It boots a VM for each command and is not the binary this
+document describes. The [roadmap](08-roadmap.md#the-interim-command) has
+what it does.
 
 A **context** is a named place where sandboxes run. `local` is the user's own
 machine and is the default. The other kind is a deployed host, a Linux
@@ -503,7 +505,8 @@ docs/
 After milestone 0 the workspace holds `enclo-shim`, `enclo-vmm`, `enclo-net`,
 `enclo-proto`, and `enclo-agent`. The others arrive with the milestone that
 needs them. Each of the five says in its top-level comment what the spike
-left out.
+left out. `enclo-cli` is there already as the interim command of D32. It
+holds the CLI and the MCP server in one crate and talks to no daemon.
 
 `enclo-cli`, `enclo-daemon`, `enclo-mcp`, `enclo-api`, `enclo-store` and
 `enclo-image` link into the one `enclo` binary. A client that starts the

@@ -255,8 +255,8 @@ it.
 Milestones 1 and 2 have one writable-disk size, the size of the template in
 the release. A create request that names another size is refused, and the
 error says which size exists. Nothing is rounded or quietly replaced. The
-size itself is not chosen. The only template built and measured so far is
-1 GiB.
+size itself is not chosen. Milestone 0 built and measured a 1 GiB template.
+The [interim command](08-roadmap.md#the-interim-command) uses an 8 GiB one.
 
 The reason is what a release contains. It ships one template and no `mke2fs`,
 and a stock Mac has no `mke2fs` to fall back on. The system image has no

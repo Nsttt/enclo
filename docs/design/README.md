@@ -73,9 +73,15 @@ Statements about libkrun were checked against its 1.19 header and README. They
 include the context API, `krun_start_enter` taking over the process, the
 security model, and the lack of a snapshot call.
 
-Statements about what Enclo does are intentions. That covers everything about
-the `enclo` command, the daemon, contexts, `enclo setup`, `enclo deploy` and
-releases. Only the milestone 0 spike exists.
+Statements about what Enclo does are intentions. That covers the daemon,
+the API, contexts, `enclo deploy` and releases, and the `enclo` command,
+`enclo mcp` and `enclo setup` as these documents describe them. Two things
+exist. One is the milestone 0 spike. The other is an interim `enclo`
+command built on it, with `enclo setup` and an MCP server, which has no
+daemon and differs from the design. The
+[roadmap](08-roadmap.md#the-interim-command) says what the interim command
+does and how it was checked, and D32 in the decision log says why it was
+built.
 
 Numbers, such as boot times and per-sandbox overhead, are targets or guesses
 unless they say they were measured. Milestone 0 in the

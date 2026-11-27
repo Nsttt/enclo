@@ -184,6 +184,14 @@ outside the guest. The same harness configuration moves to a machine you own
 with one command. The first two arrive in milestone 1 and the third in
 milestone 2, so until then the comparison favors Microsandbox.
 
+None of the three is built as designed. What exists is milestone 0 and an
+interim `enclo` command with an MCP server and `enclo setup`. It has no
+daemon and boots a VM for each command, so a sandbox's disk outlives the
+harness session and its processes do not. It refuses private networks with
+milestone 0's fixed list of ranges. The
+[roadmap](08-roadmap.md#the-interim-command) says what it does and what it
+lacks.
+
 ## Why libkrun
 
 libkrun is a VMM you link as a library. It boots in tens of milliseconds, runs
