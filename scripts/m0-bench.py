@@ -4,14 +4,24 @@
   m0-bench.py boot [--runs N] [--vcpus N] [--memory MIB]
       Boots the guest N times and prints how long each stage took.
 
-  m0-bench.py net [--mib N]
+  m0-bench.py net [--mib N] [--address IP]
       Moves N MiB each way between the guest and a server on this host, and
       prints the rate. The server is reached through the host's own address,
-      so the path is guest, virtio-net, shim, loopback.
+      so the path is guest, virtio-net, shim, loopback. The server listens on
+      that address while the benchmark runs. By default it is the one this
+      host uses for outbound traffic. On a machine where that is a public
+      address, name a private one with --address.
 
   m0-bench.py syscalls
       Linux only. Runs one boot under strace and prints the system calls the
-      VM process made. This is the input for the shim's seccomp filter.
+      VM process made, split at the point where a seccomp filter could go on
+      and again at the point where the guest is up. This is the input for
+      that filter.
+
+  m0-bench.py mem [--memory MIB] [--seconds N]
+      Linux only. Boots a guest that does nothing and prints how much host
+      memory the VM process holds, split into the guest's own memory and the
+      rest, with the largest parts of the rest named.
 
 Run `make guest shim` first.
 """
@@ -20,6 +30,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import statistics
@@ -202,7 +213,7 @@ def rate(byte_count, seconds):
 
 
 def net(args):
-    address = host_address()
+    address = args.address or host_address()
     down_listener, down_port = listen(address)
     up_listener, up_port = listen(address)
     uploads = []
@@ -255,6 +266,23 @@ def net(args):
     )
 
 
+# The start of a traced call: a process ID, the call's name, an opening
+# bracket. A call that another thread interrupted is printed a second time
+# when it finishes, as `<... name resumed>`, which this does not match, so
+# each call counts once.
+SYSCALL_ENTRY = re.compile(r"^\d+\s+(\w+)\(")
+
+# The trace is cut in three at two calls the shim makes exactly once.
+#
+# The shim opens /dev/kvm itself just before it hands the process to libkrun.
+# That is the last moment a filter can be installed, so everything earlier is
+# start-up that no filter has to allow. It accepts the agent's connection when
+# the guest has booted, so everything later is a running sandbox, and what
+# lies between is VM setup.
+PHASES = ("start-up", "VM setup", "running")
+PHASE_MARKS = (re.compile(r'^\d+\s+openat\([^,]+, "/dev/kvm"'), re.compile(r"^\d+\s+accept4\("))
+
+
 def syscalls(_args):
     if platform.system() != "Linux":
         die("strace is Linux only, run this on the KVM host")
@@ -267,19 +295,108 @@ def syscalls(_args):
             {"argv": ["wget", "-q", "-O", "/dev/null", "https://example.org/"]},
         ]
     )
+    trace = BENCH / "strace.txt"
     summary = BENCH / "strace-summary.txt"
     # `vm` is the process that becomes the VMM. `run` is only its supervisor.
-    subprocess.run(
-        ["strace", "-f", "-c", "-S", "name", "-o", str(summary), str(SHIM), "vm", str(spec)],
+    #
+    # This reads the full trace, not the table `strace -c` prints. That table
+    # counts a call when it returns, and the calls a filter most needs to
+    # know about never do: `exit_group`, which is how libkrun ends the
+    # process, and whatever each thread was blocked in at that moment.
+    result = subprocess.run(
+        ["strace", "-f", "-qq", "-s", "64", "-o", str(trace), str(SHIM), "vm", str(spec)],
         check=False,
     )
-    names = []
-    for line in summary.read_text().splitlines():
-        fields = line.split()
-        if len(fields) >= 4 and fields[0].replace(".", "").isdigit() and fields[-1] != "total":
-            names.append(fields[-1])
-    print(f"{len(names)} distinct system calls, full counts in {summary}")
-    print(" ".join(sorted(names)))
+    report = BENCH / "run" / "report.json"
+    if result.returncode != 0 or not report.exists():
+        die(f"the traced run failed with status {result.returncode}, see {trace}")
+    if json.loads(report.read_text())["result"] != "ok":
+        die("a command failed in the traced run, so the list would be incomplete")
+
+    counts = [{} for _ in PHASES]
+    phase = 0
+    with trace.open(errors="replace") as lines:
+        for line in lines:
+            if phase < len(PHASE_MARKS) and PHASE_MARKS[phase].match(line):
+                phase += 1
+            entry = SYSCALL_ENTRY.match(line)
+            if entry:
+                counts[phase][entry.group(1)] = counts[phase].get(entry.group(1), 0) + 1
+    if phase != len(PHASE_MARKS):
+        die(f"the trace has only {phase} of its {len(PHASE_MARKS)} phase marks, see {trace}")
+
+    names = sorted(set().union(*counts))
+    width = max(len(name) for name in names)
+    table = [f"{'':<{width}}" + "".join(f"{title:>10}" for title in PHASES)]
+    for name in names:
+        table.append(f"{name:<{width}}" + "".join(f"{c.get(name, 0):>10}" for c in counts))
+    summary.write_text("\n".join(table) + "\n")
+
+    filtered = set(counts[1]) | set(counts[2])
+    print(f"host: {platform.system()} {platform.machine()}")
+    print(f"counts per phase in {summary}, trace in {trace}")
+    print()
+    print(f"{len(names)} distinct system calls in the whole run")
+    print(f"{len(filtered)} from the moment a filter could be installed:")
+    print("  " + " ".join(sorted(filtered)))
+    print(f"{len(counts[2])} of those once the guest is running:")
+    print("  " + " ".join(sorted(counts[2])))
+    print(f"{len(set(counts[1]) - set(counts[2]))} needed for VM setup only:")
+    print("  " + " ".join(sorted(set(counts[1]) - set(counts[2]))))
+    print(f"{len(set(counts[0]) - filtered)} needed before that only:")
+    print("  " + " ".join(sorted(set(counts[0]) - filtered)))
+
+
+def mem(args):
+    if platform.system() != "Linux":
+        die("this reads /proc/<pid>/smaps, run it on the KVM host")
+    clone_upper()
+    # The guest sleeps past the sample, so the sample sees it idle.
+    spec = write_spec([{"argv": ["sleep", str(args.seconds + 3)]}], memory_mib=args.memory)
+    vm = subprocess.Popen(
+        [str(SHIM), "vm", str(spec)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        time.sleep(args.seconds)
+        if vm.poll() is not None:
+            die(f"the VM process ended early with status {vm.returncode}")
+        mappings = []
+        for line in Path(f"/proc/{vm.pid}/smaps").read_text().splitlines():
+            header = re.match(r"^([0-9a-f]+)-([0-9a-f]+) \S+ \S+ \S+ \S+\s*(.*)$", line)
+            if header:
+                size = int(header.group(2), 16) - int(header.group(1), 16)
+                mappings.append({"size": size, "name": header.group(3), "rss": 0})
+            elif line.startswith("Rss:"):
+                mappings[-1]["rss"] = int(line.split()[1]) * 1024
+        threads = len(list(Path(f"/proc/{vm.pid}/task").iterdir()))
+    finally:
+        vm.wait()
+
+    # The guest's memory is anonymous and far larger than anything else the
+    # process maps without a name: libkrun reserves the guest's size plus a
+    # fixed window, in one piece or in two around the device addresses. The
+    # rest is the guest kernel image inside libkrunfw, the VMM and the shim.
+    # On x86-64 it can also hold a 16 MiB anonymous mapping that looks like
+    # the guest's first 16 MiB, which this does not try to tell apart.
+    guest = [m for m in mappings if not m["name"] and m["size"] >= 256 * 1024 * 1024]
+    if not guest:
+        die("found no mapping that could be guest memory")
+    guest_rss = sum(m["rss"] for m in guest)
+    total = sum(m["rss"] for m in mappings)
+    rest = sorted((m for m in mappings if m not in guest), key=lambda m: -m["rss"])
+
+    def mib(value):
+        return f"{value / 1024 / 1024:8.1f} MiB"
+
+    print(f"idle guest, {args.memory} MiB configured, sampled after {args.seconds} s")
+    print(f"host: {platform.system()} {platform.machine()}, {threads} threads")
+    print()
+    print(f"resident, whole process   {mib(total)}")
+    print(f"  large guest mappings    {mib(guest_rss)}")
+    print(f"  everything else         {mib(total - guest_rss)}")
+    for mapping in rest[:4]:
+        name = Path(mapping["name"]).name if mapping["name"] else "anonymous"
+        print(f"    {name:<22}{mib(mapping['rss'])}")
 
 
 def main():
@@ -292,8 +409,13 @@ def main():
     boot_parser.set_defaults(run=boot)
     net_parser = commands.add_parser("net")
     net_parser.add_argument("--mib", type=int, default=1024)
+    net_parser.add_argument("--address", help="a local address to serve on")
     net_parser.set_defaults(run=net)
     commands.add_parser("syscalls").set_defaults(run=syscalls)
+    mem_parser = commands.add_parser("mem")
+    mem_parser.add_argument("--memory", type=int, default=1024)
+    mem_parser.add_argument("--seconds", type=int, default=5)
+    mem_parser.set_defaults(run=mem)
     args = parser.parse_args()
 
     check_built()

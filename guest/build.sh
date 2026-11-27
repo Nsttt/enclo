@@ -5,7 +5,8 @@
 #   out/rootfs.erofs          Alpine, straight from the minirootfs tarball
 #   out/upper-template.ext4   an empty, pre-formatted writable disk
 #
-# Needs cargo, curl, mkfs.erofs (erofs-utils) and mke2fs (e2fsprogs). Runs
+# Needs cargo, curl, mkfs.erofs (erofs-utils 1.7 or newer) and mke2fs
+# (e2fsprogs). Runs
 # without root on macOS and Linux. The guest architecture is the host's.
 
 set -euo pipefail
@@ -51,6 +52,13 @@ if [ -z "$mke2fs" ]; then
     mke2fs=$(PATH="$PATH:/usr/sbin:/sbin" command -v mke2fs) || die "mke2fs not found, install e2fsprogs"
 fi
 command -v mkfs.erofs >/dev/null || die "mkfs.erofs not found, install erofs-utils"
+# The block size option and tar mode both arrived in erofs-utils 1.7. Older
+# releases print their help to stderr, and some exit non-zero after it.
+erofs_help=$(mkfs.erofs --help 2>&1 || true)
+case $erofs_help in
+    *--tar*) ;;
+    *) die "mkfs.erofs is too old, erofs-utils 1.7 or newer is needed" ;;
+esac
 command -v curl >/dev/null || die "curl not found"
 
 sha256() {
@@ -75,11 +83,13 @@ echo "==> system.erofs"
 # four directories have to exist in it.
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
-mkdir "$staging/dev" "$staging/proc" "$staging/sys" "$staging/run"
+chmod 0755 "$staging"
+mkdir -m 0755 "$staging/dev" "$staging/proc" "$staging/sys" "$staging/run"
 install -m 0755 "$agent" "$staging/enclo-agent"
-# Fixed timestamp and UUID, and root ownership whoever runs this, so the same
-# agent always produces the same image.
-mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" --all-root -T 0 \
+# Fixed timestamp, UUID and modes, root ownership whoever runs this, and no
+# extended attributes, which is where a host with SELinux would leave its
+# labels. The same agent then produces the same image on any host.
+mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" --all-root -T 0 -x-1 \
     -U 00000000-0000-0000-0000-000000000001 "$out/system.erofs.tmp" "$staging"
 mv "$out/system.erofs.tmp" "$out/system.erofs"
 
@@ -96,8 +106,10 @@ if [ ! -f "$cache/$tarball" ] || [ "$(sha256 "$cache/$tarball")" != "$expected" 
 fi
 # Tar mode reads the archive directly, so ownership, modes and device nodes
 # come from the tar headers and nothing is unpacked on the host. The guest
-# kernel has LZ4 only, so that is the one compressor we can use.
-mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --ungzip -T 0 \
+# kernel has LZ4 only, so that is the one compressor we can use. `--gzip` is
+# the spelling every release with tar mode accepts. Newer ones also call it
+# `--ungzip`.
+mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --gzip -T 0 \
     -U 00000000-0000-0000-0000-000000000002 "$out/rootfs.erofs.tmp" "$cache/$tarball"
 mv "$out/rootfs.erofs.tmp" "$out/rootfs.erofs"
 
