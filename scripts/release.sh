@@ -45,7 +45,19 @@ commit=$(git rev-parse HEAD)
 name=enclo-$version-darwin-arm64
 
 echo "==> building enclo $version at $commit"
+# Rust keeps the paths of source files for its panic messages. Without this
+# the binaries would carry the home directory of whoever built them. The
+# flags differ from a plain build's, so cargo compiles everything again
+# here, and again at the next `make`.
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+export RUSTFLAGS="--remap-path-prefix=$cargo_home/registry/src=/cargo --remap-path-prefix=$repo=/enclo"
 make guest shim cli
+for binary in target/release/enclo target/release/enclo-shim \
+    target/aarch64-unknown-linux-musl/release/enclo-agent; do
+    if strings -a "$binary" | grep -q -e "$HOME" -e "$repo"; then
+        die "$binary still holds a path under $HOME"
+    fi
+done
 
 shim=$repo/target/release/enclo-shim
 cli=$repo/target/release/enclo
