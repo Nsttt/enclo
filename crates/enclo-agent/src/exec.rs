@@ -59,7 +59,9 @@ fn exit(writer: &Writer, stream: u32, code: i32, signal: i32, started: Instant) 
 
 /// Runs `start` chrooted into `root` and reports on `stream`. An error from
 /// this function means the connection to the shim is broken. A command that
-/// fails to start is reported to the shim, not returned.
+/// fails to start is reported to the shim, not returned: status 127 when the
+/// program is not there, and 126 when it cannot be executed or its working
+/// directory cannot be entered, each with a line on stderr that says which.
 pub fn run(writer: &Writer, stream: u32, start: ExecStart, root: &str) -> io::Result<()> {
     let started = Instant::now();
     let Some((program, args)) = start.argv.split_first() else {
@@ -96,13 +98,34 @@ pub fn run(writer: &Writer, stream: u32, start: ExecStart, root: &str) -> io::Re
     } else {
         start.cwd.clone()
     };
-    // SAFETY: the closure runs in the forked child before exec and only calls
-    // chroot and chdir. The agent runs one exec at a time and has no other
-    // threads when it forks, so nothing in the child can be mid-allocation.
+    // Built before the fork, so the child has nothing to allocate.
+    let cannot_enter = format!("enclo-agent: cannot enter {cwd}: ").into_bytes();
+    // SAFETY: the closure runs in the forked child before exec. It calls
+    // chroot and chdir, and when the directory cannot be entered, write and
+    // _exit, which are async-signal-safe. The agent runs one exec at a time
+    // and has no other threads when it forks, so nothing in the child can be
+    // mid-allocation.
     unsafe {
         command.pre_exec(move || {
             std::os::unix::fs::chroot(&root)?;
-            std::env::set_current_dir(&cwd)
+            let Err(err) = std::env::set_current_dir(&cwd) else {
+                return Ok(());
+            };
+            // An error returned from here reaches the parent as a failure to
+            // start the program, and would be reported as "cannot run sh",
+            // which sends the reader looking for a missing shell. So the
+            // child says what is really wrong and exits itself. Descriptor 2
+            // is already the command's stderr at this point.
+            let reason: &[u8] = match err.raw_os_error() {
+                Some(libc::ENOENT) => b"No such file or directory\n",
+                Some(libc::ENOTDIR) => b"Not a directory\n",
+                Some(libc::EACCES) => b"Permission denied\n",
+                _ => b"the directory cannot be entered\n",
+            };
+            for part in [cannot_enter.as_slice(), reason] {
+                libc::write(2, part.as_ptr().cast(), part.len());
+            }
+            libc::_exit(EXIT_CANNOT_EXECUTE)
         });
     }
 

@@ -7,6 +7,11 @@
 //! roadmap's questions about libkrun, and it writes its measurements to
 //! `report.json` in the run directory.
 //!
+//! The `enclo` command builds on `run`: it writes a spec with one command,
+//! names files for that command's output, and reads the report to learn how
+//! the command ended. The report says for each command whether it exited,
+//! was killed by a signal, timed out or never ran.
+//!
 //! Two subcommands, because of how libkrun ends a process:
 //!
 //! - `enclo-shim vm <spec>` is the real shim. It links libkrun, owns the
@@ -16,7 +21,13 @@
 //! - `enclo-shim run <spec>` starts `vm` as a child and judges the outcome
 //!   from the report the child leaves behind. It stands in for the daemon,
 //!   which will learn a sandbox's fate over the control socket the same way.
+//!
+//! `run` exits with 0 when every command succeeded, 1 when one did not or
+//! the shim itself failed, 2 for a usage error, and 3 when the guest shut
+//! down or restarted by itself before the run was over. The last is the
+//! guest's doing and not a fault of the shim, so a caller can tell them apart.
 
+mod console;
 mod session;
 mod spec;
 mod vm;
@@ -34,11 +45,16 @@ use crate::spec::Spec;
 
 /// File names inside the run directory.
 pub const AGENT_SOCKET: &str = "agent.sock";
+/// The end of what the guest wrote to its console. Bounded: see `console.rs`.
 pub const CONSOLE_LOG: &str = "console.log";
+/// The named pipe libkrun writes the console to.
+pub const CONSOLE_PIPE: &str = "console.pipe";
 pub const REPORT: &str = "report.json";
 
 pub const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
+/// The guest stopped by itself before the run was over.
+const EXIT_GUEST_STOPPED: u8 = 3;
 
 fn main() -> ExitCode {
     let start = Instant::now();
@@ -102,7 +118,8 @@ fn supervise(spec_path: &Path) -> Result<()> {
             // that as a successful exit, so the missing report is the only
             // sign of it.
             print_console_tail(&console_path);
-            bail!("the guest stopped before the run finished")
+            eprintln!("enclo-shim: the guest stopped before the run finished");
+            std::process::exit(i32::from(EXIT_GUEST_STOPPED));
         }
     }
 }

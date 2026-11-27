@@ -3,6 +3,11 @@
 //! Milestone 0 scope: this is a hand-written file for a spike, not the spec
 //! the daemon will write. It names the commands to run because there is no
 //! daemon yet to send them.
+//!
+//! The `enclo` command writes one of these for every command it runs. The
+//! fields it needs and the hand-written files leave out are the output files
+//! of an exec entry, `output_limit_bytes` and `stop_on_failure`. All of them
+//! are optional, so a spec from before they existed means what it always did.
 
 use std::fs;
 use std::net::Ipv4Addr;
@@ -38,6 +43,15 @@ pub struct Spec {
     /// How long to wait for the agent to report ready.
     #[serde(default = "default_boot_timeout_secs")]
     pub boot_timeout_secs: u64,
+    /// The most bytes kept from each of a command's two output streams.
+    /// Past it the shim stops writing and keeps counting, and the report
+    /// says the stream was cut. Absent means no limit.
+    pub output_limit_bytes: Option<u64>,
+    /// Stop at the first command that does not exit with status zero, and
+    /// report the ones after it as never run. Off by default: the commands
+    /// of a hand-written spec are independent probes.
+    #[serde(default)]
+    pub stop_on_failure: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +89,12 @@ pub struct ExecSpec {
     pub cwd: String,
     #[serde(default = "default_exec_timeout_secs")]
     pub timeout_secs: u64,
+    /// Where this command's stdout goes. Absent means the shim's own stdout.
+    /// The file is created with mode 0600 if it is missing and appended to
+    /// if it is not, so several commands can share one file.
+    pub stdout_file: Option<PathBuf>,
+    /// The same for stderr.
+    pub stderr_file: Option<PathBuf>,
 }
 
 fn default_vcpus() -> u8 {
@@ -128,6 +148,16 @@ impl Spec {
                 .with_context(|| format!("disk image {}", joined.display()))?;
         }
         spec.run_dir = base.join(&spec.run_dir);
+        // The VM process works from inside the run directory, so a relative
+        // output file has to be pinned to the spec's directory here.
+        for exec in &mut spec.exec {
+            for file in [&mut exec.stdout_file, &mut exec.stderr_file]
+                .into_iter()
+                .flatten()
+            {
+                *file = base.join(&*file);
+            }
+        }
 
         spec.validate()?;
         Ok(spec)
@@ -284,6 +314,32 @@ mod tests {
             .load()
             .unwrap_err();
         assert!(format!("{err:#}").contains("resolver"), "{err:#}");
+    }
+
+    #[test]
+    fn output_files_resolve_against_the_spec_file() {
+        let extra = r#", "output_limit_bytes": 4096, "stop_on_failure": true, "exec": [
+            { "argv": ["true"], "stdout_file": "out/stdout", "stderr_file": "/abs/stderr" },
+            { "argv": ["true"] }
+        ]"#;
+        let fixture = Fixture::new("output", extra);
+        let spec = fixture.load().unwrap();
+        let base = fixture.dir.canonicalize().unwrap();
+        assert_eq!(spec.output_limit_bytes, Some(4096));
+        assert!(spec.stop_on_failure);
+        assert_eq!(spec.exec[0].stdout_file, Some(base.join("out/stdout")));
+        assert_eq!(spec.exec[0].stderr_file, Some(PathBuf::from("/abs/stderr")));
+        assert_eq!(spec.exec[1].stdout_file, None);
+    }
+
+    #[test]
+    fn a_spec_without_the_new_fields_keeps_the_old_behaviour() {
+        let spec = Fixture::new("old", r#", "exec": [{ "argv": ["true"] }]"#)
+            .load()
+            .unwrap();
+        assert_eq!(spec.output_limit_bytes, None);
+        assert!(!spec.stop_on_failure);
+        assert!(spec.exec[0].stdout_file.is_none() && spec.exec[0].stderr_file.is_none());
     }
 
     #[test]

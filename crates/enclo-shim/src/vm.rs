@@ -17,9 +17,10 @@ use enclo_proto::AGENT_PORT;
 use enclo_vmm::{Disk, Init, LogLevel, NetDevice, RootDisk, VmConfig, VsockPort};
 use serde_json::json;
 
-use crate::session::{ExecResult, Session};
+use crate::console::{self, Capture};
+use crate::session::{self, ExecResult, Outcome, Session};
 use crate::spec::{EgressSpec, Spec};
-use crate::{AGENT_SOCKET, CONSOLE_LOG, EXIT_FAILED, REPORT, print_console_tail};
+use crate::{AGENT_SOCKET, CONSOLE_LOG, CONSOLE_PIPE, EXIT_FAILED, REPORT, print_console_tail};
 
 /// Locally administered addresses. Nothing outside this process sees them.
 const GATEWAY_MAC: [u8; 6] = [0x02, 0x45, 0x4e, 0x43, 0x4c, 0x01];
@@ -67,6 +68,13 @@ pub fn run(start: Instant, spec_path: &Path) -> Result<Infallible> {
         Err(e) => return Err(e).context("removing a stale agent socket"),
     }
     let listener = UnixListener::bind(AGENT_SOCKET).context("binding the agent socket")?;
+
+    // A wrong path fails here, with no guest booted and no disk mounted.
+    session::check_output_files(&spec)?;
+    // libkrun writes the console to the pipe, and the capture keeps the end
+    // of it in the log. See `console.rs` for why it is not a plain file.
+    let capture = console::capture(Path::new(CONSOLE_PIPE), Path::new(CONSOLE_LOG))
+        .context("setting up the guest console")?;
 
     let mut net_device = None;
     let mut stack = None;
@@ -131,13 +139,23 @@ pub fn run(start: Instant, spec_path: &Path) -> Result<Infallible> {
             port: AGENT_PORT,
             socket_path: AGENT_SOCKET.into(),
         }],
-        console_log: CONSOLE_LOG.into(),
+        console_log: CONSOLE_PIPE.into(),
         log_level: log_level(),
     };
 
+    let spec_path = spec_path.to_owned();
     thread::Builder::new()
         .name("agent-session".to_owned())
-        .spawn(move || drive(start, &listener, &spec, stack.as_ref()))
+        .spawn(move || {
+            drive(
+                start,
+                &listener,
+                &spec,
+                &spec_path,
+                stack.as_ref(),
+                &capture,
+            )
+        })
         .context("starting the session thread")?;
 
     VM_ENTER.get_or_init(Instant::now);
@@ -164,9 +182,11 @@ fn drive(
     start: Instant,
     listener: &UnixListener,
     spec: &Spec,
+    spec_path: &Path,
     stack: Option<&enclo_net::Handle>,
+    console: &Capture,
 ) -> ! {
-    match session(start, listener, spec, stack) {
+    match session(start, listener, spec, spec_path, stack) {
         Ok(true) => {
             // The agent stops the guest when it sees the connection close,
             // and libkrun then ends this process with status 0. If that does
@@ -181,45 +201,83 @@ fn drive(
         Ok(false) => std::process::exit(i32::from(EXIT_FAILED)),
         Err(err) => {
             eprintln!("enclo-shim: {err:#}");
+            console.settle();
             print_console_tail(Path::new(CONSOLE_LOG));
             std::process::exit(i32::from(EXIT_FAILED));
         }
     }
 }
 
-/// Returns whether every command exited with status zero. By the time it
-/// returns, the agent has unmounted the disks and the session is closed.
+/// Returns whether every command exited with status zero.
+///
+/// On the usual path the agent has unmounted the disks and the session is
+/// closed by the time this returns. After a timeout neither is true: the
+/// report is written and the caller ends the process, which ends the VM.
 fn session(
     start: Instant,
     listener: &UnixListener,
     spec: &Spec,
+    spec_path: &Path,
     stack: Option<&enclo_net::Handle>,
 ) -> Result<bool> {
     let mut session = Session::establish(listener, spec)?;
 
     let mut results = Vec::new();
-    for (index, exec) in spec.exec.iter().enumerate() {
+    let mut timed_out = false;
+    let mut pending = spec.exec.iter().enumerate();
+    for (index, exec) in pending.by_ref() {
         // Stream zero is control, so execs count from one.
-        let result = session.exec(index as u32 + 1, exec)?;
-        if result.code != 0 {
-            eprintln!(
-                "enclo-shim: {:?} exited with status {}",
-                result.argv, result.code
-            );
+        let result = session.exec(index as u32 + 1, exec, spec.output_limit_bytes)?;
+        match (result.outcome, result.code) {
+            (Outcome::TimedOut, _) => eprintln!(
+                "enclo-shim: {:?} timed out after {}s",
+                result.argv, exec.timeout_secs
+            ),
+            (Outcome::Signaled, _) => eprintln!(
+                "enclo-shim: {:?} was killed by signal {}",
+                result.argv, result.signal
+            ),
+            (_, Some(code)) if code != 0 => {
+                eprintln!("enclo-shim: {:?} exited with status {code}", result.argv);
+            }
+            _ => {}
         }
+        timed_out = result.outcome == Outcome::TimedOut;
+        let stop = timed_out || (spec.stop_on_failure && !result.succeeded());
         results.push(result);
+        if stop {
+            break;
+        }
     }
-    let all_ok = results.iter().all(|r| r.code == 0);
+    // Whatever is left was never started. Each still gets its entry, so the
+    // report has one per command of the spec, in the spec's order.
+    results.extend(pending.map(|(_, exec)| ExecResult::not_run(exec)));
+    let all_ok = results.iter().all(ExecResult::succeeded);
+    let net = stack.map(|s| s.stats());
+
+    if timed_out {
+        // The agent runs one command at a time and reads nothing until that
+        // command ends, so it cannot be told to kill it or to power off. The
+        // only way to stop the guest is to end this process. The writable
+        // disk is left mounted: every command before this one already
+        // reached it, and ext4 replays its journal at the next boot. What
+        // the timed out command wrote in its last few seconds can be lost.
+        let run = Run {
+            start,
+            spec_path,
+            session: &session,
+        };
+        publish(&report(&run, &results, net, false, "killed"))?;
+        return Ok(false);
+    }
 
     session.poweroff(POWEROFF_TIMEOUT)?;
-
-    let report = report(start, &session, &results, stack.map(|s| s.stats()), all_ok);
-    // Written whole or not at all: the supervisor reads it as the verdict.
-    let partial = format!("{REPORT}.tmp");
-    fs::write(&partial, format!("{report:#}\n")).context("writing the report")?;
-    fs::rename(&partial, REPORT).context("publishing the report")?;
-    summarize(&report);
-    std::io::stdout().flush().ok();
+    let run = Run {
+        start,
+        spec_path,
+        session: &session,
+    };
+    publish(&report(&run, &results, net, all_ok, "clean"))?;
 
     // Dropping the session closes the connection, which is the agent's cue
     // to stop the guest.
@@ -227,17 +285,36 @@ fn session(
     Ok(all_ok)
 }
 
+/// Writes the report whole or not at all, since the supervisor reads it as
+/// the verdict: a temporary file first, then a rename over the real name.
+fn publish(report: &serde_json::Value) -> Result<()> {
+    let partial = format!("{REPORT}.tmp");
+    fs::write(&partial, format!("{report:#}\n")).context("writing the report")?;
+    fs::rename(&partial, REPORT).context("publishing the report")?;
+    summarize(report);
+    std::io::stdout().flush().ok();
+    Ok(())
+}
+
 fn millis(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 1e5).round() / 100.0
 }
 
-fn report(
+/// What a report says about the run as a whole.
+struct Run<'a> {
     start: Instant,
-    session: &Session,
+    spec_path: &'a Path,
+    session: &'a Session,
+}
+
+fn report(
+    run: &Run,
     results: &[ExecResult],
     net: Option<StatsSnapshot>,
     all_ok: bool,
+    shutdown: &str,
 ) -> serde_json::Value {
+    let (start, session) = (run.start, run.session);
     let vm_enter = *VM_ENTER.get().unwrap_or(&start);
     let marks = &session.marks;
     let (hello, ready) = (&session.hello, &session.ready);
@@ -245,6 +322,13 @@ fn report(
 
     json!({
         "result": if all_ok { "ok" } else { "failed" },
+        // The spec this run was started with, as it was named on the command
+        // line. A run directory is reused, and this is how a reader tells
+        // that a report belongs to the run it is asking about.
+        "spec": run.spec_path,
+        // "clean" when the agent unmounted the disks, "killed" when the VM
+        // was ended with a command still running.
+        "shutdown": shutdown,
         "boot_ms": {
             // Host clock, from the first line of this process's main.
             "shim_start_to_vm_enter": millis(vm_enter - start),
@@ -265,12 +349,17 @@ fn report(
         },
         "exec": results.iter().map(|r| json!({
             "argv": r.argv,
+            // One of exited, signaled, timed_out and not_run. `code` is
+            // null for the last two, which have no exit code.
+            "status": r.outcome.name(),
             "code": r.code,
             "signal": r.signal,
             "guest_ms": millis(r.guest_duration),
             "host_ms": millis(r.host_duration),
             "stdout_bytes": r.stdout_bytes,
             "stderr_bytes": r.stderr_bytes,
+            "stdout_truncated": r.stdout_truncated,
+            "stderr_truncated": r.stderr_truncated,
         })).collect::<Vec<_>>(),
         "net": net.map(|n| json!({
             "frames_from_guest": n.frames_from_guest,

@@ -1,9 +1,12 @@
 //! The shim's side of the agent link: wait for the guest to dial in, configure
 //! it, run the spec's commands, and ask it to power off.
 
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,15 +25,231 @@ pub struct BootMarks {
     pub ready: Instant,
 }
 
+/// How one command ended. The report spells these out, so a reader never has
+/// to guess from an exit code what happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The command ran and returned an exit code.
+    Exited,
+    /// A signal ended the command.
+    Signaled,
+    /// The command was still running when its time was up.
+    TimedOut,
+    /// The run stopped before this command's turn.
+    NotRun,
+}
+
+impl Outcome {
+    /// The name the report uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Exited => "exited",
+            Outcome::Signaled => "signaled",
+            Outcome::TimedOut => "timed_out",
+            Outcome::NotRun => "not_run",
+        }
+    }
+}
+
+/// The most of one argument that the report or a message repeats.
+const ARG_SHOWN_BYTES: usize = 256;
+
+/// A command's arguments as the report and the messages show them: whole,
+/// except that a long one is cut to its start and its length.
+///
+/// The `enclo` command writes a file into a sandbox by passing its content
+/// as arguments, megabytes of it. A report that repeated them would be far
+/// larger than everything else it says, and so would a line in the log.
+pub fn shown_argv(argv: &[String]) -> Vec<String> {
+    argv.iter()
+        .map(|arg| {
+            if arg.len() <= ARG_SHOWN_BYTES {
+                return arg.clone();
+            }
+            let mut end = ARG_SHOWN_BYTES;
+            while !arg.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}... [{} bytes in all]", &arg[..end], arg.len())
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct ExecResult {
+    /// The command, as [`shown_argv`] gives it.
     pub argv: Vec<String>,
-    pub code: i32,
+    pub outcome: Outcome,
+    /// The exit code, or 128 plus the signal number for a command a signal
+    /// ended. `None` when the command timed out or never ran.
+    pub code: Option<i32>,
     pub signal: i32,
     pub guest_duration: Duration,
     pub host_duration: Duration,
+    /// What the command wrote, whether or not all of it was kept.
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+    /// Whether the output limit cut the stream.
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+impl ExecResult {
+    /// The entry for a command the run never reached.
+    pub fn not_run(exec: &ExecSpec) -> ExecResult {
+        ExecResult {
+            argv: shown_argv(&exec.argv),
+            outcome: Outcome::NotRun,
+            code: None,
+            signal: 0,
+            guest_duration: Duration::ZERO,
+            host_duration: Duration::ZERO,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.outcome == Outcome::Exited && self.code == Some(0)
+    }
+}
+
+/// Where one of a command's output streams goes.
+enum Target {
+    Stdout,
+    Stderr,
+    File(File),
+    /// Nowhere, because the file could not be opened.
+    Nowhere,
+}
+
+/// One output stream of one command, with the output limit applied.
+///
+/// The guest decides how much a command prints. With a limit set, the shim
+/// keeps that many bytes and only counts the rest, so neither the file nor
+/// this process grows with what the guest sends.
+///
+/// A stream the host cannot write, because its volume is full for instance,
+/// is treated the same way: the shim stops writing it, keeps counting, and
+/// the report says the stream was cut. Ending the run there would end the VM
+/// with its disk mounted, which costs the guest its latest writes for the
+/// sake of output nobody can store anyway.
+struct Sink {
+    target: Target,
+    /// What the stream is called in a message.
+    name: String,
+    limit: Option<u64>,
+    /// Every byte the command wrote to this stream, kept or not.
+    seen: u64,
+    /// Whether bytes the limit allowed were dropped because of an error.
+    lost: bool,
+}
+
+/// Opens an output file for appending, creating it for its owner only.
+/// Append, so the commands of one spec can share a file. The mode is for a
+/// file this call creates: command output can hold secrets.
+fn open_output(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Checks, before the guest boots, that every output file the spec names can
+/// be opened. A path that is wrong is then an error with nothing started,
+/// and not a run whose output goes nowhere.
+pub fn check_output_files(spec: &Spec) -> Result<()> {
+    for exec in &spec.exec {
+        for path in [&exec.stdout_file, &exec.stderr_file].into_iter().flatten() {
+            open_output(path)
+                .with_context(|| format!("opening the output file {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+impl Sink {
+    /// Opens the stream's file, or falls back to the shim's own stream when
+    /// the spec names none. A file that cannot be opened now, after
+    /// [`check_output_files`] could, makes a sink that only counts.
+    fn open(file: Option<&Path>, fallback: Target, limit: Option<u64>) -> Sink {
+        let (target, name) = match file {
+            Some(path) => {
+                let name = path.display().to_string();
+                match open_output(path) {
+                    Ok(file) => (Target::File(file), name),
+                    Err(err) => {
+                        eprintln!(
+                            "enclo-shim: the output file {name} cannot be opened, so what the \
+                             command writes there is dropped: {err}"
+                        );
+                        (Target::Nowhere, name)
+                    }
+                }
+            }
+            None => {
+                let name = match fallback {
+                    Target::Stderr => "stderr",
+                    _ => "stdout",
+                };
+                (fallback, name.to_owned())
+            }
+        };
+        Sink {
+            target,
+            name,
+            limit,
+            seen: 0,
+            lost: false,
+        }
+    }
+
+    /// Takes one chunk, keeps what the limit still allows, and writes it out
+    /// at once so a reader following the file sees it as it arrives.
+    fn write(&mut self, data: &[u8]) {
+        let room = match self.limit {
+            Some(limit) => limit.saturating_sub(self.seen),
+            None => u64::MAX,
+        };
+        self.seen += data.len() as u64;
+        let keep = &data[..(data.len() as u64).min(room) as usize];
+        if keep.is_empty() {
+            return;
+        }
+        let written = match &mut self.target {
+            Target::Stdout => {
+                let mut out = io::stdout().lock();
+                out.write_all(keep).and_then(|()| out.flush())
+            }
+            Target::Stderr => {
+                let mut err = io::stderr().lock();
+                err.write_all(keep).and_then(|()| err.flush())
+            }
+            // A `File` has no buffer of its own, so there is nothing to flush.
+            Target::File(file) => file.write_all(keep),
+            Target::Nowhere => {
+                self.lost = true;
+                return;
+            }
+        };
+        if let Err(err) = written {
+            // Said once. From here on the stream is only counted.
+            eprintln!(
+                "enclo-shim: writing {} failed, so the rest of that stream is dropped: {err}",
+                self.name
+            );
+            self.target = Target::Nowhere;
+            self.lost = true;
+        }
+    }
+
+    /// Whether the stream as kept is missing part of what the command wrote.
+    fn truncated(&self) -> bool {
+        self.lost || self.limit.is_some_and(|limit| self.seen > limit)
+    }
 }
 
 pub struct Session {
@@ -257,33 +476,58 @@ impl Session {
         })
     }
 
-    /// Runs one command and copies its output to this process's stdout and
-    /// stderr as it arrives.
-    pub fn exec(&mut self, stream_id: u32, exec: &ExecSpec) -> Result<ExecResult> {
+    /// Runs one command and copies its output, as it arrives, to the files
+    /// the spec names or to this process's stdout and stderr.
+    ///
+    /// A command that runs out of time is a result, not an error. The agent
+    /// is still inside that command and reads nothing until it ends, so after
+    /// a timeout this session can run no more commands and cannot be powered
+    /// off. The caller has to stop the VM.
+    pub fn exec(
+        &mut self,
+        stream_id: u32,
+        exec: &ExecSpec,
+        output_limit: Option<u64>,
+    ) -> Result<ExecResult> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(exec.timeout_secs);
+        let mut stdout = Sink::open(exec.stdout_file.as_deref(), Target::Stdout, output_limit);
+        let mut stderr = Sink::open(exec.stderr_file.as_deref(), Target::Stderr, output_limit);
         let start = ExecStart {
             argv: exec.argv.clone(),
             env: exec.env.clone(),
             cwd: exec.cwd.clone(),
         };
-        let timeout = || anyhow!("{:?} timed out after {}s", exec.argv, exec.timeout_secs);
+        let timeout = |stdout: &Sink, stderr: &Sink| ExecResult {
+            argv: shown_argv(&exec.argv),
+            outcome: Outcome::TimedOut,
+            code: None,
+            signal: 0,
+            guest_duration: Duration::ZERO,
+            host_duration: started.elapsed(),
+            stdout_bytes: stdout.seen,
+            stderr_bytes: stderr.seen,
+            stdout_truncated: stdout.truncated(),
+            stderr_truncated: stderr.truncated(),
+        };
         match write_frame_until(
             &self.stream,
             deadline,
             &Frame::on(stream_id, Body::ExecStart(start)),
         ) {
             Ok(()) => {}
-            Err(e) if timed_out(&e) => return Err(timeout()),
+            Err(e) if timed_out(&e) => return Ok(timeout(&stdout, &stderr)),
             Err(e) => return Err(e).context("sending exec"),
         }
 
-        let (mut stdout_bytes, mut stderr_bytes) = (0u64, 0u64);
         loop {
             let frame = match read_frame_until(&self.stream, deadline) {
                 Ok(Some(frame)) => frame,
-                Ok(None) => bail!("the agent hung up while running {:?}", exec.argv),
-                Err(e) if timed_out(&e) => return Err(timeout()),
+                Ok(None) => bail!(
+                    "the agent hung up while running {:?}",
+                    shown_argv(&exec.argv)
+                ),
+                Err(e) if timed_out(&e) => return Ok(timeout(&stdout, &stderr)),
                 Err(e) => return Err(e).context("reading from the agent"),
             };
             if frame.stream != stream_id {
@@ -294,28 +538,29 @@ impl Session {
             }
             match frame.body {
                 Some(Body::ExecOutput(output)) => {
-                    let len = output.data.len() as u64;
-                    if output.fd == 2 {
-                        stderr_bytes += len;
-                        let mut err = io::stderr().lock();
-                        err.write_all(&output.data)?;
-                        err.flush()?;
+                    let sink = if output.fd == 2 {
+                        &mut stderr
                     } else {
-                        stdout_bytes += len;
-                        let mut out = io::stdout().lock();
-                        out.write_all(&output.data)?;
-                        out.flush()?;
-                    }
+                        &mut stdout
+                    };
+                    sink.write(&output.data);
                 }
                 Some(Body::ExecExit(exit)) => {
                     return Ok(ExecResult {
-                        argv: exec.argv.clone(),
-                        code: exit.code,
+                        argv: shown_argv(&exec.argv),
+                        outcome: if exit.signal != 0 {
+                            Outcome::Signaled
+                        } else {
+                            Outcome::Exited
+                        },
+                        code: Some(exit.code),
                         signal: exit.signal,
                         guest_duration: Duration::from_nanos(exit.duration_ns),
                         host_duration: started.elapsed(),
-                        stdout_bytes,
-                        stderr_bytes,
+                        stdout_bytes: stdout.seen,
+                        stderr_bytes: stderr.seen,
+                        stdout_truncated: stdout.truncated(),
+                        stderr_truncated: stderr.truncated(),
                     });
                 }
                 _ => bail!("unexpected {} during exec", kind(&frame)),
@@ -424,6 +669,44 @@ mod tests {
     }
 
     #[test]
+    fn long_arguments_are_cut_short_where_they_are_repeated() {
+        let argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "x".repeat(ARG_SHOWN_BYTES),
+            "y".repeat(ARG_SHOWN_BYTES + 1),
+            // A cut that would land inside a character moves back to its start.
+            format!(
+                "{}\u{65e5}{}",
+                "z".repeat(ARG_SHOWN_BYTES - 1),
+                "z".repeat(5000)
+            ),
+        ];
+        let shown = shown_argv(&argv);
+        assert_eq!(shown[..3], argv[..3]);
+        assert_eq!(
+            shown[3],
+            format!("{}... [257 bytes in all]", "y".repeat(ARG_SHOWN_BYTES))
+        );
+        assert_eq!(
+            shown[4],
+            format!("{}... [5258 bytes in all]", "z".repeat(ARG_SHOWN_BYTES - 1))
+        );
+        // What a result carries is the short form, so a report of a command
+        // with megabytes of arguments stays small.
+        let exec = ExecSpec {
+            argv: vec!["sh".to_owned(), "a".repeat(100_000)],
+            env: Vec::new(),
+            cwd: String::new(),
+            timeout_secs: 1,
+            stdout_file: None,
+            stderr_file: None,
+        };
+        let result = ExecResult::not_run(&exec);
+        assert!(result.argv[1].len() < 300, "{}", result.argv[1].len());
+    }
+
+    #[test]
     fn a_peer_that_stops_reading_cannot_block_a_write() {
         // Nobody reads the other end, so the socket fills partway through a
         // large frame.
@@ -448,6 +731,241 @@ mod tests {
             "gave up early: {elapsed:?}"
         );
         assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("enclo-sink-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn output_past_the_limit_is_counted_and_not_written() {
+        let path = temp_path("cap");
+        let mut sink = Sink::open(Some(&path), Target::Stdout, Some(10));
+        sink.write(b"123456");
+        assert!(!sink.truncated());
+        // This chunk straddles the limit: four bytes fit and two do not.
+        sink.write(b"abcdef");
+        sink.write(b"dropped");
+        assert!(sink.truncated());
+        assert_eq!(sink.seen, 19);
+        assert_eq!(std::fs::read(&path).unwrap(), b"123456abcd");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn output_that_ends_exactly_at_the_limit_is_not_called_cut() {
+        let path = temp_path("exact");
+        let mut sink = Sink::open(Some(&path), Target::Stdout, Some(4));
+        sink.write(b"1234");
+        assert!(!sink.truncated());
+        assert_eq!(std::fs::read(&path).unwrap(), b"1234");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_output_file_is_private_and_shared_by_appending() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("append");
+        let mut first = Sink::open(Some(&path), Target::Stdout, None);
+        first.write(b"one\n");
+        // A second command of the same spec opens the same file.
+        let mut second = Sink::open(Some(&path), Target::Stdout, None);
+        second.write(b"two\n");
+        assert!(!second.truncated());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_stream_the_host_cannot_write_is_counted_and_reported_as_cut() {
+        // A descriptor that refuses every write, as a file on a full volume
+        // does: this one is open for reading only.
+        let path = temp_path("unwritable");
+        std::fs::write(&path, b"").unwrap();
+        let mut sink = Sink {
+            target: Target::File(File::open(&path).unwrap()),
+            name: "the test file".to_owned(),
+            limit: Some(1000),
+            seen: 0,
+            lost: false,
+        };
+        sink.write(b"first");
+        assert!(sink.truncated());
+        // Later chunks are counted and nothing is tried again.
+        sink.write(b"second");
+        assert_eq!(sink.seen, 11);
+        assert!(matches!(sink.target, Target::Nowhere));
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        std::fs::remove_file(path).unwrap();
+
+        // A file that cannot be opened at all: nothing was lost until the
+        // command writes something.
+        let missing = Path::new("/nonexistent-enclo-dir/stdout");
+        let mut sink = Sink::open(Some(missing), Target::Stdout, None);
+        assert!(!sink.truncated());
+        sink.write(b"");
+        assert!(!sink.truncated());
+        sink.write(b"x");
+        assert!(sink.truncated());
+        assert_eq!(sink.seen, 1);
+    }
+
+    #[test]
+    fn a_command_whose_output_cannot_be_stored_still_runs_to_its_end() {
+        // Before this was handled, the first chunk ended the session, and
+        // with it the VM, with the guest's disk still mounted.
+        let mut spec = exec_spec("lost-output", 5);
+        spec.stdout_file = Some("/nonexistent-enclo-dir/stdout".into());
+        let mut session =
+            session_with_agent(vec![output(1, b"out"), output(2, b"err"), exit(0, 0)]);
+        let result = session.exec(1, &spec, Some(100)).unwrap();
+        assert_eq!((result.outcome, result.code), (Outcome::Exited, Some(0)));
+        assert_eq!((result.stdout_bytes, result.stderr_bytes), (3, 3));
+        assert!(result.stdout_truncated && !result.stderr_truncated);
+        assert_eq!(
+            std::fs::read(spec.stderr_file.as_ref().unwrap()).unwrap(),
+            b"err"
+        );
+        let _ = std::fs::remove_file(spec.stderr_file.as_ref().unwrap());
+    }
+
+    #[test]
+    fn output_files_that_cannot_be_opened_are_found_before_the_boot() {
+        let dir = std::env::temp_dir().join(format!("enclo-sink-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for image in ["system", "root", "disk"] {
+            std::fs::write(dir.join(image), b"").unwrap();
+        }
+        let write_spec = |stdout: &str| {
+            let text = format!(
+                r#"{{ "system_image": "system", "root_image": "root", "writable_disk": "disk",
+                     "exec": [{{ "argv": ["true"], "stdout_file": "{stdout}" }}] }}"#
+            );
+            std::fs::write(dir.join("spec.json"), text).unwrap();
+            Spec::load(&dir.join("spec.json")).unwrap()
+        };
+        assert!(check_output_files(&write_spec("out")).is_ok());
+        assert!(dir.join("out").is_file());
+        let err = check_output_files(&write_spec("no-such-dir/out")).unwrap_err();
+        assert!(format!("{err:#}").contains("no-such-dir/out"), "{err:#}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stand-in agent on the other end of a socket pair: it reads the exec
+    /// start, plays `frames` back, then keeps the connection open and says
+    /// nothing until the shim hangs up, as an agent does while a command is
+    /// still running.
+    fn session_with_agent(frames: Vec<Frame>) -> Session {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        thread::spawn(move || {
+            let _ = read_frame(&mut theirs);
+            for frame in frames {
+                if write_frame(&mut theirs, &frame).is_err() {
+                    return;
+                }
+            }
+            let mut scratch = [0u8; 64];
+            while matches!(theirs.read(&mut scratch), Ok(n) if n > 0) {}
+        });
+        let now = Instant::now();
+        Session {
+            stream: ours,
+            marks: BootMarks {
+                agent_connected: now,
+                hello: now,
+                ready: now,
+            },
+            hello: Hello::default(),
+            ready: Ready::default(),
+        }
+    }
+
+    fn exec_spec(name: &str, timeout_secs: u64) -> ExecSpec {
+        ExecSpec {
+            argv: vec!["true".to_owned()],
+            env: Vec::new(),
+            cwd: String::new(),
+            timeout_secs,
+            stdout_file: Some(temp_path(&format!("{name}-out"))),
+            stderr_file: Some(temp_path(&format!("{name}-err"))),
+        }
+    }
+
+    fn output(fd: u32, data: &[u8]) -> Frame {
+        Frame::on(
+            1,
+            Body::ExecOutput(enclo_proto::ExecOutput {
+                fd,
+                data: data.to_vec(),
+            }),
+        )
+    }
+
+    fn exit(code: i32, signal: i32) -> Frame {
+        Frame::on(
+            1,
+            Body::ExecExit(enclo_proto::ExecExit {
+                code,
+                signal,
+                duration_ns: 1_000_000,
+            }),
+        )
+    }
+
+    fn cleanup(spec: &ExecSpec) {
+        for file in [&spec.stdout_file, &spec.stderr_file] {
+            let _ = std::fs::remove_file(file.as_ref().unwrap());
+        }
+    }
+
+    #[test]
+    fn an_exit_code_and_a_signal_are_told_apart() {
+        let spec = exec_spec("exited", 5);
+        let mut session =
+            session_with_agent(vec![output(1, b"out"), output(2, b"err"), exit(3, 0)]);
+        let result = session.exec(1, &spec, None).unwrap();
+        assert_eq!((result.outcome, result.code), (Outcome::Exited, Some(3)));
+        assert!(!result.succeeded());
+        assert_eq!((result.stdout_bytes, result.stderr_bytes), (3, 3));
+        assert_eq!(
+            std::fs::read(spec.stdout_file.as_ref().unwrap()).unwrap(),
+            b"out"
+        );
+        assert_eq!(
+            std::fs::read(spec.stderr_file.as_ref().unwrap()).unwrap(),
+            b"err"
+        );
+        cleanup(&spec);
+
+        let spec = exec_spec("signaled", 5);
+        let mut session = session_with_agent(vec![exit(137, 9)]);
+        let result = session.exec(1, &spec, None).unwrap();
+        assert_eq!(result.outcome, Outcome::Signaled);
+        assert_eq!((result.code, result.signal), (Some(137), 9));
+        cleanup(&spec);
+    }
+
+    #[test]
+    fn a_timeout_is_a_result_and_keeps_the_output_so_far() {
+        let spec = exec_spec("timeout", 1);
+        let mut session = session_with_agent(vec![output(1, b"partial")]);
+        let started = Instant::now();
+        let result = session.exec(1, &spec, Some(4)).unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!((result.outcome, result.code), (Outcome::TimedOut, None));
+        assert_eq!(result.stdout_bytes, 7);
+        assert!(result.stdout_truncated && !result.stderr_truncated);
+        assert_eq!(
+            std::fs::read(spec.stdout_file.as_ref().unwrap()).unwrap(),
+            b"part"
+        );
+        cleanup(&spec);
     }
 
     #[test]
