@@ -51,13 +51,22 @@ done
 if [ -z "$mke2fs" ]; then
     mke2fs=$(PATH="$PATH:/usr/sbin:/sbin" command -v mke2fs) || die "mke2fs not found, install e2fsprogs"
 fi
-command -v mkfs.erofs >/dev/null || die "mkfs.erofs not found, install erofs-utils"
+# Some distributions install mkfs.erofs in an sbin directory and keep those
+# out of a regular user's PATH.
+mkfs_erofs=$(PATH="$PATH:/usr/sbin:/sbin" command -v mkfs.erofs) ||
+    die "mkfs.erofs not found, install erofs-utils"
 # The block size option and tar mode both arrived in erofs-utils 1.7. Older
 # releases print their help to stderr, and some exit non-zero after it.
-erofs_help=$(mkfs.erofs --help 2>&1 || true)
+erofs_help=$("$mkfs_erofs" --help 2>&1 || true)
 case $erofs_help in
     *--tar*) ;;
-    *) die "mkfs.erofs is too old, erofs-utils 1.7 or newer is needed" ;;
+    *) die "$mkfs_erofs is too old, erofs-utils 1.7 or newer is needed. The README says how to build one" ;;
+esac
+# A mkfs.erofs built without zlib has tar mode and cannot read a .tar.gz. Its
+# help then lists neither spelling of the option.
+case $erofs_help in
+    *gzip*) ;;
+    *) die "$mkfs_erofs was built without zlib and cannot read a .tar.gz. Rebuild erofs-utils with the zlib headers installed" ;;
 esac
 command -v curl >/dev/null || die "curl not found"
 
@@ -89,7 +98,7 @@ install -m 0755 "$agent" "$staging/enclo-agent"
 # Fixed timestamp, UUID and modes, root ownership whoever runs this, and no
 # extended attributes, which is where a host with SELinux would leave its
 # labels. The same agent then produces the same image on any host.
-mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" --all-root -T 0 -x-1 \
+"$mkfs_erofs" --quiet -b "$EROFS_BLOCK_SIZE" --all-root -T 0 -x-1 \
     -U 00000000-0000-0000-0000-000000000001 "$out/system.erofs.tmp" "$staging"
 mv "$out/system.erofs.tmp" "$out/system.erofs"
 
@@ -109,7 +118,7 @@ fi
 # kernel has LZ4 only, so that is the one compressor we can use. `--gzip` is
 # the spelling every release with tar mode accepts. Newer ones also call it
 # `--ungzip`.
-mkfs.erofs --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --gzip -T 0 \
+"$mkfs_erofs" --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --gzip -T 0 \
     -U 00000000-0000-0000-0000-000000000002 "$out/rootfs.erofs.tmp" "$cache/$tarball"
 mv "$out/rootfs.erofs.tmp" "$out/rootfs.erofs"
 
