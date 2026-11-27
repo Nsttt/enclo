@@ -18,11 +18,10 @@ ALPINE_VERSION=3.24.4
 ALPINE_SHA256_aarch64=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
 ALPINE_SHA256_x86_64=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
 
-# Size of the writable disk. It is sparse, so this is a ceiling, not a cost.
+# Size of the milestone 0 spike's writable disk. It is sparse, so this is a
+# ceiling, not a cost. A sandbox keeps what an agent installs and builds, so
+# its disk gets more room: guest/mkimage.sh has that size.
 UPPER_SIZE=1G
-# A sandbox keeps what an agent installs and builds, so it gets more room.
-# Still sparse: an empty one takes a few megabytes on the host.
-SANDBOX_SIZE=8G
 
 # mkfs.erofs defaults to the build host's page size, which is 16K on Apple
 # Silicon. The guest kernel uses 4K pages and cannot mount a larger block, so
@@ -61,19 +60,8 @@ fi
 # out of a regular user's PATH.
 mkfs_erofs=$(PATH="$PATH:/usr/sbin:/sbin" command -v mkfs.erofs) ||
     die "mkfs.erofs not found, install erofs-utils"
-# The block size option and tar mode both arrived in erofs-utils 1.7. Older
-# releases print their help to stderr, and some exit non-zero after it.
-erofs_help=$("$mkfs_erofs" --help 2>&1 || true)
-case $erofs_help in
-    *--tar*) ;;
-    *) die "$mkfs_erofs is too old, erofs-utils 1.7 or newer is needed. The README says how to build one" ;;
-esac
-# A mkfs.erofs built without zlib has tar mode and cannot read a .tar.gz. Its
-# help then lists neither spelling of the option.
-case $erofs_help in
-    *gzip*) ;;
-    *) die "$mkfs_erofs was built without zlib and cannot read a .tar.gz. Rebuild erofs-utils with the zlib headers installed" ;;
-esac
+# Too old, or built without zlib: say so now, before the agent is compiled.
+"$here/mkimage.sh" check "$mkfs_erofs"
 command -v curl >/dev/null || die "curl not found"
 
 sha256() {
@@ -119,32 +107,14 @@ if [ ! -f "$cache/$tarball" ] || [ "$(sha256 "$cache/$tarball")" != "$expected" 
     [ "$actual" = "$expected" ] || die "$tarball has sha256 $actual, expected $expected"
     mv "$cache/$tarball.tmp" "$cache/$tarball"
 fi
-# Tar mode reads the archive directly, so ownership, modes and device nodes
-# come from the tar headers and nothing is unpacked on the host. The guest
-# kernel has LZ4 only, so that is the one compressor we can use. `--gzip` is
-# the spelling every release with tar mode accepts. Newer ones also call it
-# `--ungzip`.
-"$mkfs_erofs" --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --gzip -T 0 \
-    -U 00000000-0000-0000-0000-000000000002 "$out/rootfs.erofs.tmp" "$cache/$tarball"
-mv "$out/rootfs.erofs.tmp" "$out/rootfs.erofs"
+"$here/mkimage.sh" rootfs "$mkfs_erofs" "$cache/$tarball" "$out/rootfs.erofs"
 
-# Makes an empty ext4 image of a given size. Both writable disks are built
-# with the same options, so a sandbox's disk differs from the spike's only in
-# how large it may grow.
-make_ext4() {
-    local name=$1 size=$2
-    echo "==> $name ($size, sparse)"
-    rm -f "$out/$name.tmp"
-    # root_owner: the filesystem root would otherwise belong to the user
-    # running this script. The lazy options keep mkfs from writing the whole
-    # inode table.
-    "$mke2fs" -q -F -t ext4 -m 0 -L enclo-upper \
-        -E root_owner=0:0,lazy_itable_init=1,lazy_journal_init=1 \
-        "$out/$name.tmp" "$size"
-    mv "$out/$name.tmp" "$out/$name"
-}
-make_ext4 upper-template.ext4 "$UPPER_SIZE"
-make_ext4 sandbox-template.ext4 "$SANDBOX_SIZE"
+# Both writable disks are built with the same options, so a sandbox's disk
+# differs from the spike's only in how large it may grow.
+echo "==> upper-template.ext4 ($UPPER_SIZE, sparse)"
+"$here/mkimage.sh" disk "$mke2fs" "$out/upper-template.ext4" "$UPPER_SIZE"
+echo "==> sandbox-template.ext4 (sparse)"
+"$here/mkimage.sh" disk "$mke2fs" "$out/sandbox-template.ext4"
 
 echo "==> done"
 ls -lh "$out/system.erofs" "$out/rootfs.erofs" "$out/upper-template.ext4" \

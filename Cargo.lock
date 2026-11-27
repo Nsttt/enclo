@@ -71,7 +71,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "enclo-agent"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "enclo-proto",
  "libc",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "enclo-proto",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-net"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
  "smoltcp",
@@ -100,14 +100,14 @@ dependencies = [
 
 [[package]]
 name = "enclo-proto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "prost",
 ]
 
 [[package]]
 name = "enclo-shim"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "enclo-net",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-vmm"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "libc",
 ]

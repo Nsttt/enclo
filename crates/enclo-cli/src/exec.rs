@@ -624,7 +624,8 @@ fn runner_binary(home: &Home, current: io::Result<PathBuf>) -> Result<PathBuf> {
     }
     bail!(
         "the enclo binary this process was started from, {}, is gone, and there is none at \
-         {} either. Run `make install` in the enclo source tree, then start a new session",
+         {} either. Install enclo again, with `brew reinstall enclo` or with \
+         `make install` in the enclo source tree, then start a new session",
         current.display(),
         installed.display()
     )
@@ -988,7 +989,8 @@ fn commands_from_report(report: &Value, expected: usize) -> Result<Vec<CommandRe
                 _ => {
                     return Err(
                         "the shim's report does not say how a command ended. The installed \
-                         enclo-shim is older than this enclo: run `make install`"
+                         enclo-shim is older than this enclo: install enclo again, with \
+                         `brew reinstall enclo` or `make install`"
                             .to_owned(),
                     );
                 }

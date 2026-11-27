@@ -172,8 +172,8 @@ fn hypervisor(dist: &Dist) -> Result<String> {
     use std::process::Command;
 
     let fix = format!(
-        "Sign it with `scripts/sign-macos.sh {}` from the enclo source tree, or run \
-         `make install` again",
+        "Install enclo again, with `brew reinstall enclo` or `make install`, or sign it \
+         with `scripts/sign-macos.sh {}` from the enclo source tree",
         dist.shim.display()
     );
     let output = match Command::new("codesign")
@@ -268,7 +268,8 @@ fn run_probe(home: &Home, dist: &Dist, id: &SandboxId) -> Result<(f64, u64)> {
     let log = home.root().join("doctor.log");
     let fix = format!(
         "The shim's log is kept in {}. If it names libkrun, install it with \
-         scripts/install-libkrun.sh, then run `make install` again",
+         `brew install libkrun` on macOS or scripts/install-libkrun.sh on Linux, then \
+         install enclo again",
         log.display()
     );
     let Some(result) = progress.result else {

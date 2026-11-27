@@ -12,6 +12,10 @@
 //!     execs/<n>/                    one directory per command
 //! ```
 //!
+//! A packaged install, such as the Homebrew formula, keeps the dist outside
+//! the home, beside the binary: `<prefix>/bin/enclo` with
+//! `<prefix>/libexec/enclo/`.
+//!
 //! This file only builds paths and finds the dist. It creates nothing except
 //! the home directory itself, and it never takes an id from a string: every
 //! path under `sandboxes` is built from a [`SandboxId`], which has already
@@ -26,7 +30,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::id::SandboxId;
 
-/// The files of a dist, by the names `make install` gives them.
+/// The files of a dist, by the names `make install` and a release give them.
 pub const SHIM: &str = "enclo-shim";
 pub const SYSTEM_IMAGE: &str = "system.erofs";
 pub const ROOT_IMAGE: &str = "rootfs.erofs";
@@ -289,7 +293,8 @@ impl Dist {
     }
 
     /// Finds the dist the way the running `enclo` should: `ENCLO_DIST`, then
-    /// the installed one, then the source tree this binary was built in.
+    /// the one packaged with this binary, then the one `make install` put in
+    /// the home, then the source tree this binary was built in.
     pub fn find(home: &Home) -> Result<Dist> {
         // Made absolute, like the home: these paths go into a spec that is
         // read by a process with a different working directory.
@@ -314,6 +319,23 @@ impl Dist {
                     "ENCLO_DIST is {} but {} is missing. Run `make install` in the enclo \
                      source tree, or unset ENCLO_DIST",
                     dir.display(),
+                    missing.join(", ")
+                );
+            }
+            return Ok(dist);
+        }
+
+        // A package ships the binary and its runtime together, so they are
+        // the same version. It comes before the home, where an older
+        // `make install` may have left another one.
+        if let Some(packaged) = exe.and_then(package_of).filter(|dir| dir.exists()) {
+            let dist = Dist::in_dir(&packaged);
+            let missing = dist.missing();
+            if !missing.is_empty() {
+                bail!(
+                    "the install at {} is incomplete: {} is missing. Install enclo again, \
+                     with `brew reinstall enclo` if Homebrew installed it",
+                    packaged.display(),
                     missing.join(", ")
                 );
             }
@@ -352,12 +374,25 @@ impl Dist {
         }
 
         bail!(
-            "the enclo runtime is not installed: {} does not exist. Run `make install` in \
-             the enclo source tree, or point ENCLO_DIST at a directory with {SHIM}, \
-             {SYSTEM_IMAGE}, {ROOT_IMAGE} and {TEMPLATE}",
+            "the enclo runtime is not installed: {} does not exist. Install enclo with \
+             `brew install nsttt/enclo/enclo`, or run `make install` in the enclo source \
+             tree, or point ENCLO_DIST at a directory with {SHIM}, {SYSTEM_IMAGE}, \
+             {ROOT_IMAGE} and {TEMPLATE}",
             installed.display()
         )
     }
+}
+
+/// Where a package keeps the dist of a binary at `<prefix>/bin/<name>`:
+/// `<prefix>/libexec/enclo`. `exe` has to be the real file, with symlinks
+/// resolved, because Homebrew's `bin/enclo` is a link into its own directory
+/// for the version, and the dist is in that directory.
+fn package_of(exe: &Path) -> Option<PathBuf> {
+    let bin = exe.parent()?;
+    if bin.file_name()?.to_str()? != "bin" {
+        return None;
+    }
+    Some(bin.parent()?.join("libexec").join("enclo"))
 }
 
 /// The source tree a binary at `<repo>/target/{release,debug}/<name>` belongs
@@ -422,6 +457,52 @@ mod tests {
         assert!(
             text.contains("rootfs.erofs") && text.contains("make install"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_packaged_dist_beside_the_binary_comes_before_the_home() {
+        let tmp = TempDir::new("dist-package");
+        let home = Home::at(tmp.path().join("home"));
+        let prefix = tmp.path().join("Cellar/enclo/0.1.0");
+        let exe = prefix.join("bin/enclo");
+        let packaged = prefix.join("libexec/enclo");
+        // An older `make install` left a dist in the home as well.
+        fill(&Dist::in_dir(&home.root().join("dist/current")));
+
+        // No package directory: the home's dist is the one.
+        assert_eq!(
+            Dist::locate(None, &home, Some(&exe)).unwrap(),
+            Dist::in_dir(&home.root().join("dist/current"))
+        );
+
+        fill(&Dist::in_dir(&packaged));
+        assert_eq!(
+            Dist::locate(None, &home, Some(&exe)).unwrap(),
+            Dist::in_dir(&packaged)
+        );
+        // ENCLO_DIST still wins over it.
+        let custom = tmp.path().join("custom");
+        fill(&Dist::in_dir(&custom));
+        assert_eq!(
+            Dist::locate(Some(&custom), &home, Some(&exe)).unwrap(),
+            Dist::in_dir(&custom)
+        );
+
+        // A package with a file missing is an error, not a reason to use
+        // the home's dist, which may be another version.
+        fs::remove_file(packaged.join("sandbox-template.ext4")).unwrap();
+        let text = format!("{:#}", Dist::locate(None, &home, Some(&exe)).unwrap_err());
+        assert!(
+            text.contains("sandbox-template.ext4") && text.contains("brew reinstall enclo"),
+            "{text}"
+        );
+
+        // Only a binary in a `bin` directory has a package beside it.
+        let odd = prefix.join("tools/enclo");
+        assert_eq!(
+            Dist::locate(None, &home, Some(&odd)).unwrap(),
+            Dist::in_dir(&home.root().join("dist/current"))
         );
     }
 
