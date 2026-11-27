@@ -1,41 +1,110 @@
 # Architecture
 
-Diagram: [system architecture](README.md#diagrams).
+Diagram: [system architecture](README.md#diagrams). It draws one arrangement,
+a Linux host reached over HTTPS with a token, and it draws the shim as one
+box. That arrangement is the opt-in listener of milestone 3. This document
+also covers the two ways a client reaches the daemon before that, and the two
+processes of a shim.
 
 ## Parts
 
-Enclo has four programs and one library boundary.
+Enclo has three programs and one library boundary.
 
 | Program | Runs where | Job |
 | --- | --- | --- |
-| `enclod` | Host, one per machine | API, auth, admission, state, images, reconciliation |
-| `enclo-shim` | Host, one per sandbox | Runs the VM through libkrun, the network stack, and the policy engine |
+| `enclo` | The user's machine, and every host that runs sandboxes | One binary with three roles: the CLI, the daemon, and the MCP server |
+| `enclo-shim` | Host, two processes per sandbox | A supervisor with the network stack and the policy engine, and a VM process that runs the guest through libkrun |
 | `enclo-agent` | Guest, PID 1 | Mounts the root filesystem, runs commands, moves files |
-| `enclo` | Anywhere | CLI for operators and developers |
 
-Clients reach `enclod` over HTTPS. SDKs for TypeScript and Python and an MCP
-server wrap the same API. Nothing else talks to the shim or the agent.
+The daemon role keeps the name `enclod`. `enclo daemon` runs it, and the
+systemd unit on a deployed host carries the name. It does the API,
+authorization, admission, state, images, and reconciliation. `enclo-shim`
+stays a separate binary because it links libkrun and, on macOS, carries the
+hypervisor entitlement. `enclo` does not link libkrun, so a broken libkrun
+install cannot stop the CLI from starting and saying what is wrong. The
+library boundary is `enclo-vmm`, the only crate that links libkrun.
+
+Of the three programs, milestone 0 built `enclo-shim` and `enclo-agent` as a
+spike. The `enclo` binary, with its daemon and its MCP server, does not exist
+yet.
+
+A **context** is a named place where sandboxes run. `local` is the user's own
+machine and is the default. The other kind is a deployed host, a Linux
+machine with KVM that `enclo deploy <ssh-destination>` set up and that the
+user's client then targets. Every client resolves one context and sends the
+same `/v1` requests to the daemon it names.
+
+Clients reach `enclod` over HTTP on a Unix socket. They connect directly when
+the context is local and through SSH when it is a deployed host.
+[Client to daemon](#client-to-daemon) has the forms. A harness connects
+through `enclo mcp`, a stdio command on its own machine. `enclo setup`
+registers that command through the harness's own command for adding an MCP
+server. Harness configuration holds no address, no certificate and no token,
+so moving sandboxes to another context changes nothing in it. SDKs for
+TypeScript and Python wrap the same API when they arrive. Nothing else talks
+to the shim or the agent.
 
 ## Process model
 
-`enclod` is the only long-lived process the operator manages. When a client
-creates a sandbox, the daemon spawns one `enclo-shim` and hands it a spec file.
-The shim loads libkrun, configures the VM, and enters the guest. From that
-moment the shim is the sandbox. Its exit is the sandbox's exit. Its exit
-status, though, says nothing about how the guest ended. The
+Where the daemon runs depends on the context.
+
+- **Local.** One daemon per user, on a Unix socket under `~/.enclo`. Nobody
+  manages it. Any client that finds no daemon starts one, and it exits when
+  no request has come for a while and no sandbox needs it. There is no
+  service, no token, no certificate and no TCP port. Milestone 1 builds this
+  on macOS on Apple Silicon, which D27 makes a shipped target. Linux x86-64
+  with KVM gets local mode in milestone 2.
+- **Deployed host.** One daemon per machine, running as the systemd unit
+  `enclod` that `enclo deploy` wrote. It is the only long-lived process the
+  operator manages. The target is Linux x86-64 with KVM, in milestone 2.
+  Linux arm64 stays untested until a real host boots a guest. A user on a
+  deployed host who cannot open the system socket gets an error that names
+  the fix. A client never starts a per-user daemon beside a system one.
+
+D24 in the [decision log](09-decisions.md) records why local use is the same
+daemon and not a library inside the caller.
+
+When a client creates a sandbox, the daemon spawns one `enclo-shim` and hands
+it a spec file. That process is the supervisor. It starts a second process
+from the same binary, the VM process, which loads libkrun, configures the VM,
+and enters the guest. From that moment the pair is the sandbox. The
+supervisor's exit is the sandbox's exit. The VM process's exit status says
+nothing about how the guest ended. The
 [runtime document](02-sandbox-runtime.md#what-the-shims-exit-tells-you)
-explains why, and what the daemon relies on instead.
+explains why, and what the supervisor and the daemon rely on instead.
 
 This is the containerd shim model, and we copy it for the same reasons.
 
 - A VMM crash takes down one sandbox.
-- The kernel can confine each shim with its own cgroup, seccomp filter, and
-  Landlock rules.
+- On Linux the kernel can confine each shim process with its own seccomp
+  filter and Landlock rules, and on a system install with a cgroup per
+  sandbox. macOS has none of the three. The
+  [runtime document](02-sandbox-runtime.md#confinement) says what each
+  platform gets.
 - The daemon can restart without touching running VMs. On start it scans the
-  runtime directory, reconnects to each shim's control socket, and compares what
-  it finds against the database.
+  sandbox directories, reconnects to each supervisor's control socket, and
+  compares what it finds against the database. A per-user daemon leans on
+  this harder than a service does. No service manager restarts it after a
+  crash, so the next client call starts a new one, and an upgrade replaces it
+  under running sandboxes.
 - A sandbox keeps the shim version it started with. Upgrading the daemon never
   swaps a VMM under a running guest.
+
+The shim is two processes for two reasons. The supervisor survives libkrun's
+`_exit`, so a process is left to say how the guest ended and to enforce the
+time to live when no daemon is running. And the process a guest escape lands
+in holds no secret in its memory and makes no policy decision. What the
+second reason is worth depends on the platform. On Linux a seccomp filter
+denies the VM process IP sockets, so an escaped guest still reaches the
+network only through the supervisor's stack. On macOS no such filter exists.
+Unless a Seatbelt profile ships there, the split contains nothing, and a
+guest escape lands in the user's account. D28 records the choice.
+
+The split inverts milestone 0. There `enclo-shim vm` holds the network stack
+and enters libkrun in the same process, and `enclo-shim run` only starts it
+and reads its report. Moving the stack out is a rewrite of the shim. The boot
+and throughput figures in these documents were measured before it and have to
+be measured again.
 
 libkrun's 1.19 release makes one process per VM close to mandatory anyway.
 `krun_start_enter` takes over the calling process and returns only when the
@@ -46,24 +115,66 @@ a VM through a handle. We still want the process boundary for confinement.
 
 | Link | Transport | Encoding | Stability |
 | --- | --- | --- | --- |
-| Client to daemon | HTTPS, WebSocket for streams | JSON, described by OpenAPI 3.1 | Public, versioned under `/v1` |
-| Daemon to shim | Unix socket in the sandbox runtime directory | Length-prefixed protobuf | Private, daemon supports the current and previous version |
-| Shim to agent | virtio-vsock, mapped to a Unix socket by libkrun | Length-prefixed protobuf, multiplexed streams | Private, capability negotiation at connect |
+| Client to daemon | HTTP on a Unix socket, reached directly or through SSH. HTTPS on TCP when a listener is configured, from milestone 3. WebSocket for streams from milestone 2 | JSON, described by OpenAPI 3.1 | Public, versioned under `/v1` |
+| Daemon to shim | Unix socket in the sandbox directory, held by the supervisor | Length-prefixed protobuf | Private, daemon supports the current and previous version |
+| Shim to agent | virtio-vsock, mapped by libkrun to a Unix socket the supervisor listens on | Length-prefixed protobuf, multiplexed streams | Private, capability negotiation at connect |
 
 The public API is JSON because operators debug with `curl` and because SDK
 generators handle OpenAPI well. The two private links use protobuf because both
 ends are ours, the messages carry byte streams, and schema evolution matters
 more than readability.
 
+### Client to daemon
+
+The requests are the same in every form. What carries them differs.
+
+| Form | Carrier | Who gets in | Arrives |
+| --- | --- | --- | --- |
+| Local | The per-user socket, `~/.enclo/run/enclod.sock` | The user the daemon runs as | Milestone 1 |
+| Deployed host | The system socket, `/run/enclo/enclod.sock`, reached through `ssh <destination> enclo dial-stdio`. That command copies its standard input and output to the socket | Whoever SSH admits as a user that may open the socket | Milestone 2 |
+| Exposed | HTTPS on a TCP port that `enclo remote expose` opens | Whoever holds a token | Milestone 3 |
+
+The local form needs no setup. `enclo`, `enclo mcp` or any other client that
+finds no socket takes a lock, starts `enclo daemon` detached from itself, and
+connects. Two clients that race get one daemon.
+
+SSH is the first remote transport. Encryption and host authentication are
+SSH's, the host opens no port for Enclo, and the user handles no certificate
+and no token. `enclo deploy` makes the new host the current context, so the
+next client reaches it with no further step. By default it also installs a
+dedicated key that the host's SSH server lets run the bridge command and
+nothing else. A client on the deployed host itself opens the system socket
+directly. D25 records the choice of transport.
+
+The exposed form is for clients that cannot use SSH. Tokens, roles, TLS and
+the TCP listener arrive with it and exist nowhere before it.
+
+A client resolves its context once, when it starts. `enclo mcp` therefore
+keeps the context it started with, and `enclo use` or a deploy in another
+terminal affects only sessions that start later. A sandbox ID never changes
+machine under a running session. A client whose context cannot be reached
+fails with an error that names the context. It never falls back to another
+one.
+
+These documents assume the client of a deployed host is the user's laptop. A
+harness on the deployed host itself works at no extra cost, through the
+system socket. A third machine, such as a CI runner, would need a command
+that enrols a second client, and none is planned yet. Which of the three the
+owner means is in the roadmap's
+[open questions](08-roadmap.md#open-questions).
+
 ## What the daemon owns
 
-- **API server.** Routing, authentication, authorization, rate limits.
-- **Admission.** Checks a create request against project quotas and host
-  capacity before any process starts.
+- **API server.** Routing and authorization. In milestones 1 and 2
+  authorization is the socket's file permissions plus the peer's user ID.
+  Tokens, roles and rate limits arrive in milestone 3 with the exposed form.
+- **Admission.** Checks a create request against host capacity before any
+  process starts, and against project quotas once projects exist.
 - **State store.** SQLite in WAL mode. It records what should exist.
 - **Reconciler.** Compares the database against live shims every few seconds
-  and on every shim event. It enforces time to live and idle timeouts, marks
-  crashed sandboxes, and removes orphans.
+  and on every shim event. It enforces idle timeouts, records the stops a
+  supervisor made at the hard time to live, marks sandboxes that crashed or
+  were lost to a host restart, and removes orphans.
 - **Image manager.** Pulls OCI images and builds read-only root images.
 - **Volume and snapshot manager.** Creates, clones, and deletes disk files.
 - **Event log.** Every state change and every admin action, kept for audit and
@@ -72,16 +183,36 @@ more than readability.
 
 ## What the shim owns
 
-- The libkrun VM and its devices.
+The supervisor owns almost all of it.
+
 - The userspace TCP/IP stack that terminates all guest traffic.
 - The network policy engine, the DNS gateway, and the TLS proxy.
 - Secret values, in memory, for the life of the sandbox.
-- The vsock connection to the agent and the multiplexing of exec streams.
-- A ring buffer of output for each detached exec.
+- The control socket the daemon connects to.
+- The agent socket, the vsock connection to the agent behind it, and the
+  multiplexing of exec streams.
+- A ring buffer of output for each exec, which clients read by offset.
+- The hard time to live. The supervisor stops the guest at the deadline
+  whether or not a daemon is running.
+- The console log. The supervisor drains the guest's console through a pipe
+  and caps the size of the file.
 - Counters for CPU, memory, disk, and network.
 
-The shim holds secrets and makes policy decisions so that a daemon restart never
-opens a window with no enforcement.
+The VM process owns the rest.
+
+- The libkrun VM and its devices.
+- The disk images, one end of the socket pair that is the guest's network
+  link, and the writing end of the console pipe.
+
+Both run from the one `enclo-shim` binary. The supervisor never calls
+libkrun.
+
+The supervisor holds secrets and makes policy decisions so that a daemon
+restart never opens a window with no enforcement. They sit in the supervisor
+and not in the VM process because the VM process is where a guest escape
+lands. On Linux that process is also denied IP sockets. On macOS nothing
+stops an escaped VM process from opening a socket itself or reading the
+user's files, unless the Seatbelt profile ships.
 
 ## What the agent owns
 
@@ -93,14 +224,37 @@ trusted. Losing the agent means losing convenience, never isolation.
 
 There are four, from outside in.
 
-1. **Network to API.** TLS and bearer tokens. A token belongs to one project.
-2. **Daemon to shim.** The shim runs as an unprivileged user with a seccomp
-   filter and Landlock rules. The daemon treats a shim as semi-trusted. A
-   compromised shim controls one sandbox and can lie about its metrics.
-3. **Shim to guest.** The KVM boundary. This is the one that matters. The guest
-   sees virtio devices and nothing else.
-4. **Guest to network.** Every packet the guest sends ends in the shim's stack.
-   The shim decides whether to open a real socket.
+1. **Client to API.** This boundary has three forms, one for each way of
+   reaching the daemon.
+   - **Local.** File permissions plus the peer's user ID. `~/.enclo` has mode
+     0700 and the socket 0600, and the daemon accepts a peer only when its
+     user ID is the daemon's own. That keeps other users of the machine out.
+     It does not separate the user's own processes. Every process of that
+     user that can open the socket is an administrator of the user's
+     sandboxes, and the harness is one of them. Local mode protects the
+     machine from code in a sandbox. It does not protect a sandbox from the
+     harness.
+   - **Deployed host.** SSH, then the permissions of the system socket. SSH
+     decides who logs in. The socket has mode 0660 and group `enclo`, and
+     `enclo deploy --grant <user>` adds a user to that group. The daemon
+     sees the Unix user the connection arrived as. This path has no role
+     narrower than full access, so whoever copies the dedicated key from the
+     laptop can create sandboxes on the host. The key gets them no shell.
+   - **Exposed.** TLS and bearer tokens, from milestone 3. A token belongs to
+     one project and one role.
+2. **Daemon to shim.** On a deployed Linux host both shim processes run as
+   the unprivileged `enclo` user, each with a seccomp filter and Landlock
+   rules. Under a per-user daemon they run as the logged-in user, with the
+   same filter and rules on Linux and with neither on macOS. The daemon
+   treats a shim as semi-trusted. A compromised shim controls one sandbox and
+   can lie about its metrics.
+3. **Shim to guest.** The hardware virtualization boundary, which is KVM on
+   Linux and Hypervisor.framework on macOS. This is the one that matters. The
+   guest sees virtio devices and nothing else. An escape through it lands in
+   the VM process. On Linux that process is confined. On macOS, until a
+   Seatbelt profile ships, an escape lands in the user's account.
+4. **Guest to network.** Every packet the guest sends ends in the
+   supervisor's stack. The supervisor decides whether to open a real socket.
 
 The [security document](07-security.md) walks each boundary and names what
 crosses it.
@@ -108,39 +262,54 @@ crosses it.
 ## Main flows
 
 Creating a sandbox and running a command touches every part. The
-[create and exec sequence diagram](README.md#diagrams) shows it.
-In words:
+[create and exec sequence diagram](README.md#diagrams) shows it from the
+client's first request. In words:
 
-1. The client posts a sandbox spec. The daemon authenticates the token, checks
-   quota, and writes a row in state `creating`.
-2. The image manager returns a cached root image or pulls and builds one.
-3. The daemon creates the sandbox directory, a writable disk, and the spec
-   file, then spawns the shim in the sandbox's cgroup.
-4. The shim configures libkrun and boots. The agent mounts the root, connects
-   back over vsock, and reports ready. The daemon marks the row `running`.
-5. The client posts an exec. The daemon forwards it to the shim, the shim to
-   the agent. Output flows back the same way over a WebSocket.
+1. A harness starts `enclo mcp`. It resolves its context and answers the
+   harness's `initialize` and `tools/list` requests without contacting the
+   daemon, because a harness gives a server only seconds to start. On the
+   first tool call it connects. If the context is local and no daemon is
+   running, it starts one.
+2. The client posts a sandbox spec. The daemon checks who is on the socket,
+   checks capacity, and writes a row in state `creating`.
+3. The image manager returns a cached root image or pulls and builds one.
+4. The daemon creates the sandbox directory, a writable disk, and the spec
+   file, then spawns the supervisor. On a system install on Linux it spawns
+   it in the sandbox's cgroup.
+5. The supervisor starts the VM process, which configures libkrun and boots.
+   The agent mounts the root, connects back over vsock, and reports ready.
+   The daemon marks the row `running`.
+6. The client posts an exec. The daemon forwards it to the supervisor, the
+   supervisor to the agent. Output collects in the supervisor's ring buffer,
+   and the client reads it by offset over plain HTTP. From milestone 2 a
+   WebSocket can stream it.
+
+A command can run longer than a harness lets one tool call take. The MCP
+`run` tool waits a bounded time, returns an exec ID with the output so far,
+and accepts that ID to continue.
+[Exec sessions](02-sandbox-runtime.md#exec-sessions) has the reasons.
 
 ## Repository layout
 
 ```
 crates/
-  enclo-api       request and response types, generated OpenAPI
-  enclo-daemon    enclod
+  enclo-api       request and response types, generated OpenAPI, client connector
+  enclo-daemon    the daemon role, enclod, as a library
   enclo-store     SQLite schema, migrations, queries
-  enclo-shim      the per-sandbox process
+  enclo-shim      the per-sandbox supervisor and VM process, its own binary
   enclo-vmm       the only crate that links libkrun
   enclo-net       network stack, policy engine, DNS gateway, TLS proxy
   enclo-image     OCI pull, layer cache, root image build
   enclo-proto     agent and shim protocols
   enclo-agent     guest init
-  enclo-cli       enclo
-  enclo-mcp       MCP server
+  enclo-cli       the enclo binary: CLI, daemon, and MCP server
+  enclo-mcp       MCP server, as a library
 sdk/
   typescript/
   python/
 guest/            system image build, kernel config
-packaging/        deb, rpm, container image, systemd units
+packaging/        release layout, Homebrew formula, install script,
+                  systemd unit, entitlements
 examples/         spec files
 scripts/          exit tests and benchmarks
 docs/
@@ -150,6 +319,41 @@ After milestone 0 the workspace holds `enclo-shim`, `enclo-vmm`, `enclo-net`,
 `enclo-proto`, and `enclo-agent`. The others arrive with the milestone that
 needs them. Each of the five says in its top-level comment what the spike
 left out.
+
+`enclo-cli`, `enclo-daemon`, `enclo-mcp`, `enclo-api`, `enclo-store` and
+`enclo-image` link into the one `enclo` binary. A client that starts the
+daemon from its own executable cannot pick up a mismatched sibling, and there
+is one file fewer to install and sign. `enclo-daemon` and `enclo-mcp` stay
+library crates, so a separate daemon binary remains possible. The client
+connector in `enclo-api` resolves the context, connects over the Unix socket
+or through SSH, and starts a local daemon when none is running. The daemon
+finds `enclo-shim` by a path relative to its own executable, after resolving
+symbolic links.
+
+`packaging/` describes a release, and a release is self-contained. It holds
+`enclo`, `enclo-shim`, the project's own builds of libkrun and libkrunfw, the
+system image, a small Alpine root image that `enclo doctor` and the smoke
+tests boot, a pinned `mkfs.erofs`, and one writable-disk template. The shim
+finds its two libraries by a path relative to itself, so no install step
+writes an absolute path into it. D29 records that, and it supersedes D21.
+The CLI checks a release tarball against a signed checksum manifest, with
+the public key compiled in.
+
+On macOS the release installs under the Homebrew formula's `libexec`, because
+Homebrew's own libkrun formula owns the same file names in its `lib`
+directory. On first use the versioned shim, both libraries and the system
+image are copied to `~/.enclo/dist/<version>/`, and sandboxes run from there.
+A later `brew upgrade` then cannot remove files a running sandbox pinned. The
+Linux release, its install script and the systemd unit arrive in milestone 2
+with `enclo deploy`, which is the first deploy path. deb and rpm packages
+are not built. A container image with a compose file is recorded in D26 as a
+later deploy path, with what it would buy and cost.
+[Operations](06-operations.md) has the install details.
+
+Shipping the project's own libkrunfw means shipping a Linux kernel and the
+source that goes with it. No upstream macOS binary of libkrunfw exists, so
+release CI builds that kernel. Whether to bundle at all is in the roadmap's
+[open questions](08-roadmap.md#open-questions), awaiting the owner.
 
 `enclo-vmm` is meant to expose a small trait: configure, boot, pause, resume,
 shut down. libkrun's C API changed shape between the 1.19 release and its main
@@ -166,6 +370,7 @@ the property the trait was for.
 | VMM | libkrun, pinned per release | See the [overview](00-overview.md#why-libkrun) |
 | State | SQLite, WAL mode | One file, no service, good enough for thousands of sandboxes |
 | HTTP | axum and hyper | Mature, and WebSocket support is built in |
+| Remote transport | SSH to the daemon's Unix socket | The user already has it. No listener, certificate or token to set up |
 | Network stack | smoltcp | Userspace, no tap device, no root |
 | TLS | rustls | No OpenSSL in the shim |
 | Root images | EROFS | Read-only, compressed, shared between sandboxes |
@@ -177,3 +382,7 @@ Not much in the data model, which is why it can wait. Every sandbox, volume,
 and image row carries a `node_id`. With one host there is one node. A later
 controller would schedule across nodes and proxy API calls to the daemon that
 owns each sandbox. The shim, agent, storage, and network designs do not change.
+
+A context is not a node. A context is a client's choice of which daemon to
+talk to. A node is a row in one daemon's database. Scheduling across nodes
+would sit behind a single context.

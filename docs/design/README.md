@@ -18,7 +18,7 @@ document matches your question.
 | 03 | [Storage](03-storage.md) | How images become disks, and what gets deleted when |
 | 04 | [Networking](04-networking.md) | What a sandbox can reach, and the limits of each control |
 | 05 | [Control plane and API](05-control-plane-api.md) | Resources, endpoints, roles, quotas, and the database |
-| 06 | [Operations](06-operations.md) | Install, configure, upgrade, monitor, back up, debug |
+| 06 | [Operations](06-operations.md) | Install, deploy, configure, upgrade, monitor, back up, debug |
 | 07 | [Security](07-security.md) | The threat model and the gaps we know about |
 | 08 | [Roadmap](08-roadmap.md) | Milestones, exit tests, risks, and open questions |
 | 09 | [Decision log](09-decisions.md) | Why each major choice went the way it did |
@@ -42,22 +42,32 @@ The lifecycle diagram leaves out one transition to stay readable. Stop works
 from `paused` as it does from `running`. The schema diagram draws the hub
 relationships and omits the `project_id` link from every project-scoped table.
 
+The diagrams draw one arrangement, with HTTPS and a token between the harness
+and the daemon, a Linux host, and the shim as one box. That is the opt-in
+listener of milestone 3. They do not draw the local socket, the SSH
+transport, or the two processes of a shim.
+
 ## Vocabulary
 
 | Term | Meaning |
 | --- | --- |
 | Sandbox | One microVM with its disks, policy, and lifetime |
-| Shim | The host process that runs one sandbox's VM and network stack |
+| Context | A named place sandboxes run. It is either `local` or a deployed host. `enclo mcp` resolves it once at start |
+| Daemon | `enclod`, the role of the `enclo` binary that serves the API. Locally it runs per user and clients start it on demand. On a deployed host it is a systemd unit |
+| Deployed host | A Linux host with KVM where `enclo deploy` installed the release as a systemd service |
+| Shim | The two host processes that run one sandbox, a supervisor and a VM process. Both come from the `enclo-shim` binary |
+| Supervisor | The shim process that owns the network stack, policy, DNS, secrets, the control socket and the agent socket |
+| VM process | The shim process that links libkrun and runs the guest. It holds nothing else |
 | Agent | The init process inside the guest that runs commands for the host |
 | System image | The small read-only image that holds the agent |
 | Root image | The read-only filesystem built from an OCI image |
-| Writable disk | A sandbox's private disk, overlaid on the root image |
+| Writable disk | A sandbox's private disk, overlaid on the root image. One fixed size in milestones 1 and 2 |
 | Floor | Host-level network denials that no project policy can lift |
-| Fence | Host firewall rules that apply to shim processes even if Enclo is wrong |
+| Fence | Host firewall rules that apply to shim processes even if Enclo is wrong. Linux only, and only on a deployed host |
 | Pin | A record that a name resolved to an address, used to enforce domain rules |
-| Inspection | TLS termination in the shim, so it can check the HTTP host and swap secrets |
-| Project | A namespace with its own quotas, tokens, secrets, and policies |
-| Runner | The least-privileged role, meant for an agent's token |
+| Inspection | TLS termination in the supervisor, so it can check the HTTP host and swap secrets |
+| Project | A namespace with its own quotas, tokens, secrets, and policies. One implicit project until milestone 3 |
+| Runner | The least-privileged role, meant for an agent's token. It arrives with tokens in milestone 3 |
 
 ## Status of the facts in here
 
@@ -68,15 +78,30 @@ Statements about libkrun were checked against its 1.19 header and README. They
 include the context API, `krun_start_enter` taking over the process, the
 security model, and the lack of a snapshot call.
 
-Statements about what Enclo does are intentions.
+Statements about what Enclo does are intentions. That covers everything about
+the `enclo` command, the daemon, contexts, `enclo setup`, `enclo deploy` and
+releases. Only the milestone 0 spike exists.
 
 Numbers, such as boot times and per-sandbox overhead, are targets or guesses
 unless they say they were measured. Milestone 0 in the
 [roadmap](08-roadmap.md#status) replaced the most important guesses with
-measurements on macOS arm64. Each measured number names the machine it came
-from, and `scripts/m0-bench.py` reproduces it. The Linux measurements are
-still owed.
+measurements on macOS arm64 and Linux x86-64. Each measured number names the
+machine it came from, and `scripts/m0-bench.py` reproduces it. The roadmap
+lists what is still owed.
 
-A fourth kind arrived with milestone 0: statements about how libkrun behaves
-that we observed by running it, such as the boot path and what a shim's exit
-status means. Those are marked as milestone 0 findings where they appear.
+Those measurements were taken with the network stack inside the process that
+links libkrun, which is how the milestone 0 shim is built. The design puts the
+stack in the supervisor and leaves the VM process with libkrun alone. That
+inverts the milestone 0 roles, so the throughput and boot figures have to be
+measured again once the shim is rewritten.
+
+A fourth kind arrived with milestone 0. These are statements about how libkrun
+behaves that we observed by running it, such as the boot path and what a
+shim's exit status means. They are marked as milestone 0 findings where they
+appear.
+
+A fifth kind is statements about other people's software, such as a harness's
+timeouts, what Homebrew installs, or what a cloud provider's virtual machines
+expose. They were read from that software's documentation or help output and
+most were not run. Where a document relies on one that nobody checked, it says
+unverified.

@@ -8,72 +8,118 @@ Diagram: [egress decision path](README.md#diagrams).
 
 ## Path of a packet
 
-The guest has one virtio-net interface. libkrun connects it to a socket pair
-whose other end the shim holds. The shim runs a userspace TCP/IP stack built on
-smoltcp and acts as the guest's gateway, DNS server, and only neighbor.
+A sandbox is two processes from the shim binary, by D28 in the
+[decision log](09-decisions.md). The VM process links libkrun and does nothing
+else. The supervisor owns the network stack, the policy engine, the DNS
+gateway and the secrets. Wherever this document says the shim does something
+to traffic, the supervisor is the process that does it.
+
+The guest has one virtio-net interface. libkrun connects it to a socket pair.
+The VM process holds one end for libkrun and the supervisor holds the other.
+The supervisor runs a userspace TCP/IP stack built on smoltcp and acts as the
+guest's gateway, DNS server, and only neighbor.
 
 No guest packet reaches a host network interface. When the guest opens a TCP
 connection, the policy engine first looks at the destination address. If no
 rule could ever allow it, the stack answers the SYN with a reset and the guest
 sees a refused connection. Otherwise the stack completes the handshake itself,
 gives the engine whatever else it needs for a verdict, such as the TLS server
-name, and only then opens a real socket from the shim process to the
+name, and only then opens a real socket from the supervisor to the
 destination. Bytes are copied between the two.
+
+Milestone 0 has the roles the other way round. Its `vm` process holds the
+stack and the agent link, and its `run` process only starts `vm` and reads its
+report. Moving the stack into the supervisor is a rewrite of the shim, and it
+is milestone 1 work.
 
 Answering the handshake before dialing has one visible effect. When the real
 destination refuses or times out, the guest sees a connection that opened and
 was then reset, not a refused one. smoltcp 0.14 can hold back its SYN-ACK,
-which would let the shim dial first for rules that need nothing but the
-address. That is an option for milestone 1, not something built.
+which would let the supervisor dial first for rules that need nothing but the
+address. That is an option for the milestone 1 rewrite, not something built.
 
 Consequences:
 
 - No tap device, no bridge, no iptables rules, and no root.
 - The policy engine sees every connection before any byte leaves the host.
-- All sandbox traffic leaves the host from shim processes. The operator can
-  match those processes in a host firewall, which gives a second, independent
-  layer. See [the host fence](#the-host-fence).
-- ICMP is limited to echo, which the shim answers or relays as an unprivileged
-  ping socket. Raw sockets in the guest reach nothing.
+- All sandbox traffic leaves the host from supervisor processes. On a Linux
+  host with a system daemon the operator can match those processes in a host
+  firewall, which gives a second, independent layer. macOS has no such layer.
+  See [the host fence](#the-host-fence).
+- The VM process needs no IP socket. What that is worth depends on the
+  platform. On Linux, from milestone 2, seccomp denies the VM process IP
+  sockets, so a guest that takes it over still has to get through the
+  supervisor to reach a network. On macOS nothing takes sockets away from the
+  VM process unless a Seatbelt profile ships, so there the split contains
+  nothing.
+- On a laptop, sandbox traffic leaves from the user's own address, on
+  whatever network the laptop has joined.
+- ICMP is limited to echo, which the supervisor answers or relays as an
+  unprivileged ping socket. Raw sockets in the guest reach nothing.
 
 The guest gets an IPv4 address from a private range that exists only inside the
-shim. IPv6 inside the guest is out of scope for version one. The shim can still
-dial IPv6 destinations on the guest's behalf when a name resolves to them.
-Because that range exists only inside the shim, the stack never dials an
-address in it, under any policy. The same numbers on the host's side would be
-some unrelated machine.
+supervisor. IPv6 inside the guest is out of scope for version one.
+
+The stack also dials IPv4 only. It could dial an IPv6 destination on the
+guest's behalf when a name resolves to one. It will not until it can classify
+IPv6 addresses as it classifies IPv4 ones, on-link global prefixes included.
+The classifier in `enclo-net` takes an IPv4 address and nothing else, and a
+machine on the local network can hold a global IPv6 address that no list of
+private ranges would catch. Until then a name that has only IPv6 addresses
+cannot be reached from a sandbox. The roadmap places IPv6 destinations in
+milestone 4.
+
+Because the guest's range exists only inside the supervisor, the stack never
+dials an address in it, under any policy. The same numbers on the host's side
+would be some unrelated machine.
 
 ### How the link works
 
 libkrun's socket-backed virtio-net speaks the framing passt uses. On a Unix
 stream socket, each Ethernet frame is preceded by its length as a big-endian
-32-bit number. The shim creates a socket pair, hands one end to libkrun, and
-reads frames from the other.
+32-bit number. The supervisor creates a socket pair, keeps one end, and passes
+the other to the VM process when it starts it. The VM process hands that end
+to libkrun, and the supervisor reads frames from its own. In milestone 0 both
+ends sit in one process.
 
 The device is added with no offload features, so the guest computes and checks
 its own checksums and never sends a frame over 1514 bytes. The smoltcp
 interface runs in any-IP mode. It accepts packets for every destination and
 answers ARP for every address, which is how one interface stands in for the
 whole internet. smoltcp only accepts a connection on a socket that is already
-listening on that address and port, so the shim reads each incoming frame for a
-TCP SYN and creates the socket just before the stack sees the packet.
+listening on that address and port, so the supervisor reads each incoming
+frame for a TCP SYN and creates the socket just before the stack sees the
+packet.
 
 Unix socket buffers default to 8 KiB on macOS. Left alone, every frame is a
 context switch. The shim raises them to 4 MiB on both ends before it gives one
 to libkrun. libkrun then asks for 16 MiB, which macOS refuses, and carries on
 with what the shim set.
 
+Linux never refuses. It accepts any size and gives at most
+`net.core.wmem_max` and `net.core.rmem_max`, doubled. With the stock value of
+212992 that is 416 KiB, a tenth of what the shim asked for, and only root can
+go past it. An operator who wants throughput raises those two settings. The
+shim does not, because it runs unprivileged.
+
 ### Measured
 
-Milestone 0, macOS arm64 on an Apple M4 Max, from `scripts/m0-bench.py net`.
-The server runs on the host and is reached through the host's own address, so
-the path is guest, virtio-net, socket pair, smoltcp, shim, loopback.
+Milestone 0, from `scripts/m0-bench.py net`. The server runs on the host and
+is reached through one of the host's own addresses, so the path is guest,
+virtio-net, socket pair, smoltcp, shim, loopback. The macOS machine is an
+Apple M4 Max and moved 2 GiB each way. The Linux machine is a Xeon E3-1245 v5
+from 2015 with the stock socket buffer limit, and moved 1 GiB each way.
 
-| Path | Rate |
-| --- | --- |
-| Host to host, no VM | 13.4 GB/s |
-| Guest download, 2 GiB | 1.4 GB/s, 11 Gbit/s |
-| Guest upload, 2 GiB | 1.4 GB/s, 11 Gbit/s |
+| Path | macOS arm64 | Linux x86-64 |
+| --- | --- | --- |
+| Host to host, no VM | 13.4 GB/s | 2.1 GB/s |
+| Guest download | 1.4 GB/s, 11 Gbit/s | 350 MB/s, 2.8 Gbit/s |
+| Guest upload | 1.4 GB/s, 11 Gbit/s | 260 MB/s, 2.0 Gbit/s |
+
+The Linux guest reaches a sixth of the host's own rate on download and an
+eighth on upload, against a tenth on macOS. How much of the rest the small
+socket buffers cost is not known. That needs a second run with the limits
+raised, on a host where changing them is nobody else's problem.
 
 Over the internet, a 395 MB download in the guest ran at 70 MB/s against
 92 MB/s for `curl` on the host over the same line. Small HTTPS requests take
@@ -83,11 +129,18 @@ That is one connection at a time, with no policy rules, no inspection and no
 rate limit in the path. It answers whether the approach is viable. It does not
 predict throughput with TLS inspection on.
 
+Every figure here was measured with the stack inside the process that runs
+the VM, which is how milestone 0 is built. D28 moves the stack into the
+supervisor, so the two ends of the socket pair stop sharing a process. Nobody
+has measured what that changes. The table has to be measured again on the
+two-process shim before it describes what ships.
+
 What milestone 0 leaves out: ICMP echo gets no answer. UDP other than DNS to
 the gateway goes nowhere. DNS over TCP is not served. There are no rule lists,
 only the choice between `public` and `open`. Under `public`, a connection to a
 private or link-local address, the metadata address included, is refused at
-the SYN.
+the SYN. There is no floor. Under `open` a guest reaches the host's own
+addresses, which is how the benchmark above reached its server.
 
 ## Policy model
 
@@ -114,43 +167,143 @@ limits:
 Rules match on destination domain, CIDR, port, and protocol. The first match
 decides.
 
+Rule lists arrive in milestone 4, CIDR rules included. Milestones 1 and 2 have
+the three built-in policies below and the floor.
+
 Three built-in policies cover most uses.
 
 | Policy | Behavior |
 | --- | --- |
 | `none` | No network device at all |
 | `public` | Any public address. Private, loopback, link-local, carrier-grade NAT, multicast, and cloud metadata ranges are denied. This is the default |
-| `open` | Everything, including private ranges. The operator must enable it per project |
+| `open` | Everything the floor allows, including private ranges. It has to be enabled before a sandbox can name it |
+
+### Who can enable open
+
+On a deployed host the operator enables `open`, and per project once projects
+exist in milestone 3.
+
+Under a per-user daemon there is no operator, and the config file takes that
+part. `open` exists only when `~/.enclo/config.toml` enables it. No API call
+enables it, and the MCP server never asks for a policy other than the default.
+A policy the API client can widen is a policy a prompt-injected model can
+widen.
+
+That protects less than it sounds like. The MCP server's limit is a rule it
+keeps for itself. A harness whose own shell tool is not sandboxed can run
+`enclo` directly or edit the config file, and a per-user daemon does not stop
+it.
+
+The floor still applies under `open`. With the default floor, `open` reaches
+private ranges that are routed somewhere else, such as a VPN. It does not
+reach the host or the subnets the host is attached to. Reaching a machine on
+the same network takes an edit to the floor as well.
+
+On macOS a sandbox that is allowed a local address meets one more control.
+The system asks the user before a process reaches the local network, and it
+exempts command-line tools run from Terminal or over SSH, with the processes
+they start. A daemon whose first client was a desktop harness has no such
+ancestor, so its first local dial may raise that prompt or fail. Nobody has
+tried it. Under `public` no local address is dialed and the question does not
+come up.
 
 ### The floor
 
-Above every policy sits a host-level floor from `enclod`'s config. It lists
+Above every policy sits a host-level floor from the daemon's config. It lists
 ranges no sandbox may reach whatever its policy says. The default floor is the
-host's own addresses and the metadata range. A project policy can only narrow
-what the floor allows. This is the setting an operator uses to say "nothing on
-this box ever talks to my storage network".
+`host` entry and the metadata range. A project policy can only narrow what the
+floor allows. This is the setting an operator uses to say "nothing on this box
+ever talks to my storage network".
+
+`host` is not a list written down once. The supervisor computes it at each
+dial from the interfaces the machine has at that moment. It covers every
+address on those interfaces, widened to every subnet one of them is attached
+to directly.
+
+Two machines show why.
+
+- **A laptop** changes networks under a running sandbox. A list made when the
+  sandbox booted would describe a network the laptop has left.
+- **A rented server** has a public address, so the private ranges `public`
+  refuses do not include it. Without the `host` entry, a `public` sandbox
+  could connect to the SSH port of the host it runs on. Milestone 2's exit
+  test checks this. From a sandbox on the deployed host, a connection to that
+  host's own public address is refused.
+
+On a home network the entry adds little, because the addresses there are
+private and `public` refuses them anyway. The same holds for a Tailscale
+network, whose addresses come from the carrier-grade NAT range. The entry
+earns its place where an attached subnet is public address space, which
+covers the rented server and its neighbors on the same segment.
+
+What it does not cover:
+
+- Anything the machine reaches only through its default gateway. A company
+  range in public address space that a VPN routes looks like the internet to
+  the stack. Someone who knows about such a range adds it to the floor by
+  hand.
+- IPv6. The stack dials IPv4 only, so the entry is computed for IPv4 only.
+- A supervisor that has been taken over. The floor is code in the supervisor
+  and holds while that code does. [The host fence](#the-host-fence) is the
+  control behind it, on the machines that can have one.
+
+None of this exists in milestone 0. Its `public` mode refuses a fixed list of
+ranges and computes nothing from the host. What reading the interface list on
+every dial costs is not measured.
 
 ## DNS
 
-The shim is the guest's resolver. Port 53 to anywhere else is denied, as is
-DNS over TLS on 853.
+The supervisor is the guest's resolver. Port 53 to anywhere else is denied, as
+is DNS over TLS on 853.
 
 Milestone 0 forwards each query as it is to the first configured upstream and
 falls back to the next on a timeout or an error. It answers only queries sent
 to its own address. The interface accepts packets for every address, so a
 query aimed at any other resolver arrives too, and is dropped. None of the
-four steps below exists yet.
+four steps below exists yet, and neither does the fallback after them.
 
 For each query the gateway:
 
 1. Checks the name against the policy. A name no rule allows gets `NXDOMAIN`,
    and the denial is logged.
-2. Resolves through the configured upstream servers, never through the host's
-   own resolver, so sandboxes cannot see split-horizon internal names by
-   accident.
+2. Resolves through the configured upstream servers and not through the
+   host's own resolver, so sandboxes cannot see split-horizon internal names
+   by accident. A per-user daemon has one exception, described
+   [below](#when-the-upstreams-cannot-be-reached).
 3. Drops answers that point into ranges the floor or the policy denies. This
    stops DNS rebinding, where a public name resolves to a private address.
 4. Records the name, the addresses, and the time to live in a pin table.
+
+Step 3 is milestone 1 work. Steps 1 and 4 come with domain rules in
+milestone 4.
+
+### When the upstreams cannot be reached
+
+The default upstreams are fixed public resolvers. A network that blocks DNS to
+outside resolvers would leave every sandbox on it unable to resolve a name.
+`enclo setup` would fail its own check there, with nothing the user could fix.
+
+So a per-user daemon has a fallback. When none of the configured upstreams
+answers, the gateway resolves through the system's resolvers. Step 3 still
+applies to what they return. An answer that points into a range the floor or
+the policy denies is dropped, whichever resolver gave it. `enclo doctor` says
+which resolver is in use.
+
+The fallback gives two things up. The local network's resolver sees the names
+a sandbox asks for. And a split-horizon name that resolves to a public
+address becomes visible to the sandbox. One that resolves to a private address
+is still dropped.
+
+A laptop changes networks, so the gateway cannot choose once at boot. How long
+it stays on the fallback before it tries the configured upstreams again is not
+decided.
+
+A system daemon on a deployed host resolves only through the upstreams in its
+config file, which its operator chose. Whether it should get the same fallback
+is open.
+
+One kind of network stays uncovered. Where traffic leaves only through a
+proxy, a sandbox reaches nothing, because the stack does not use one.
 
 ## How a domain rule is enforced
 
@@ -215,7 +368,16 @@ of those hosts, it replaces the placeholder with the real value in request
 headers. A request to any other host carries the placeholder, which is useless.
 
 The real value lives in the daemon's encrypted store and in the memory of the
-shims that need it. It is never written to the sandbox directory.
+supervisors that need it. It is never written to the sandbox directory, and
+the VM process is never given it.
+
+That last part protects the value on Linux, where Landlock and seccomp also
+keep the VM process away from the files and the memory that hold it. On macOS
+without a Seatbelt profile it protects nothing. A guest that escapes there
+runs as the user and can read what the user can, the daemon's key file
+included.
+
+Brokering arrives in milestone 4, with inspection.
 
 Limits, stated plainly:
 
@@ -239,12 +401,20 @@ HTTP.
 Publishing is off in the default project settings. A sandbox that can listen on
 your LAN is a different risk from one that can only dial out.
 
+Publishing arrives in milestone 4, after tokens. Both forms need the daemon to
+listen on TCP. A per-user daemon opens no TCP port, and how publishing fits
+one is not designed.
+
 ## Limits and accounting
 
 Each sandbox has a cap on concurrent connections, a bandwidth limit, and
-optionally a byte budget for its lifetime. The shim counts bytes per
+optionally a byte budget for its lifetime. The supervisor counts bytes per
 destination and exports them. The budget exists because the cheapest way to
 notice exfiltration is a sandbox that uploaded forty gigabytes.
+
+These arrive in milestone 4. Until then a sandbox under `public` can send as
+much as the line carries, and on a laptop that traffic comes from the user's
+own address.
 
 ## The decision log
 
@@ -257,20 +427,72 @@ hangs, this is where the operator finds that `files.pythonhosted.org` was not
 on the list. A policy system nobody can debug gets switched to `open`, so the
 log is a security feature.
 
+The log and the command arrive in milestone 4, with the rule lists.
+
 ## The host fence
 
-The policy engine is code in the shim, and code has bugs. A VMM escape would
-also land the attacker in the shim process with whatever network access that
-process has.
+The policy engine and the floor are code in the supervisor, and code has
+bugs. The supervisor parses every frame the guest sends. A guest that takes
+the supervisor over through that parser has whatever network access the
+process has. So does a guest that escapes the VM, wherever the VM process can
+open sockets of its own.
 
-Every shim runs in a cgroup under one parent. `enclo host fence` prints, and
-with root applies, an nftables rule set that matches sockets from that cgroup
-and rejects connections to private ranges. It mirrors the floor. This runs in
-the host kernel and does not depend on Enclo being correct.
+The fence is a second control in the host kernel that does not depend on Enclo
+being correct. It exists on one kind of host.
 
-The fence is optional because it needs root once. `enclo doctor` warns when it
-is absent.
+| Where sandboxes run | Fence |
+| --- | --- |
+| A deployed Linux host, under the system daemon | Optional. Applied with root, once |
+| Linux, under a per-user daemon | None. There is no cgroup to match |
+| macOS | None. There are no cgroups and no nftables |
+
+### On a deployed Linux host
+
+Both processes of every sandbox run in a cgroup under one parent.
+`enclo host fence` prints, and with root applies, an nftables rule set that
+matches sockets from that cgroup and rejects connections to private ranges and
+to the host's own addresses. It mirrors the floor. It lives in a table of its
+own and changes no rule in any other table.
+
+`enclo deploy --fence` applies it during a deploy, while root is in hand. A
+deploy without that option leaves the host's firewall alone. The fence stays
+optional because a default that edits firewall state beside Docker, ufw or a
+provider's agent can break a host's networking.
+
+Without the fence, a supervisor that has been taken over reaches whatever the
+host can. `enclo doctor` reports its absence.
+
+A rule set applied once can go stale in two ways. The floor's `host` entry
+follows the interfaces, and a fixed rule set does not. And the rule may stop
+matching when the service's cgroup is created again, which is not verified
+either way. So doctor checks the fence with a live connection that must be
+refused. A comparison of rule text would miss both. The rules also have to be
+applied again when the service starts, and the daemon is not root, so what
+applies them is not designed yet.
+
+Not tested yet: that the cgroup match works on outgoing connections, and that
+the table coexists with Docker's and ufw's rules. Both are milestone 2 work,
+with the fence.
 
 Sandboxes that legitimately need a private address, such as the Postgres
 example above, need a matching exception in the fence. The command generates it
 from the instance policies.
+
+### Where there is no fence
+
+A per-user daemon on Linux has no cgroup of its own to put sandboxes in, so
+nothing identifies their sockets to a firewall. Seccomp there denies the VM
+process IP sockets. A guest that escapes the VM then holds no socket, and the
+supervisor's frame parser is the remaining way to a network. A supervisor
+that is taken over reaches whatever the user can.
+
+macOS has neither cgroups nor nftables, and Enclo applies no system call
+filter there. If a Seatbelt profile ships for the VM process, that profile is
+what keeps an escaped guest from opening sockets. Milestone 1 starts with a
+spike that tries one. Its first run passed on one Mac, and the
+[security document](07-security.md#the-first-run-of-the-seatbelt-spike) says
+what that run shows. Until a profile ships, a guest that escapes on macOS has
+the user's network access, private networks included.
+
+`enclo doctor` states this as a fact about the platform. It is not a warning,
+because the user can do nothing about it.

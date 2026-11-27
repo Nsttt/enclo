@@ -26,7 +26,9 @@ before upstream has them.
 
 ## D2. One shim process per sandbox
 
-**Decision.** Each sandbox is its own host process that links libkrun.
+**Decision.** Each sandbox is its own host process that links libkrun. D28
+makes that two processes from the shim binary, and only one of them runs
+libkrun.
 
 **Considered.** Running every VM as a thread in the daemon. It is simpler and
 uses less memory per sandbox.
@@ -35,13 +37,15 @@ uses less memory per sandbox.
 must be confined per sandbox, and the kernel confines processes. A crash stays
 local. The daemon can restart and upgrade under running sandboxes.
 
-**Cost.** About 30 MiB of overhead per sandbox, to be measured, and a private
-protocol between daemon and shim.
+**Cost.** About 30 MiB of overhead per sandbox, 33 MiB measured on Linux
+x86-64 for an idle 1 GiB guest, and a private protocol between daemon and
+shim.
 
 ## D3. Userspace networking in the shim
 
 **Decision.** Terminate all guest traffic in a smoltcp stack inside the shim
-and dial out with ordinary sockets.
+and dial out with ordinary sockets. D28 says which of the shim's two processes
+holds the stack: the supervisor, apart from the process that runs libkrun.
 
 **Considered.** A tap device per VM with nftables rules. It is faster and gives
 the guest a real network. It needs root or a privileged helper, and policy
@@ -115,8 +119,9 @@ and no daemon.
 library cannot hold quotas across callers, survive the caller's exit, or serve
 a harness on another machine.
 
-**Cost.** Something to install and keep running. For single-machine use the
-embeddable model is better, and the overview says so.
+**Cost.** Something to install, and on a deployed host something to keep
+running. D24 removes that cost for single-machine use. There the clients
+start the daemon and it exits when idle, so nothing is kept running.
 
 ## D8. The guest is untrusted, including our agent
 
@@ -213,21 +218,25 @@ is also not ours to trust in principle. The guest decides when the VM stops,
 and the guest is the adversary.
 
 **Consequence.** A shim that disappears without having reported `stopping` is
-`failed`. Until there is a daemon, `enclo-shim run` supervises a child
-`enclo-shim vm` and judges the run by the report the child leaves.
+`failed`. Milestone 0 has no daemon, so `enclo-shim run` supervises a child
+`enclo-shim vm` and judges the run by the report the child leaves. D28 keeps
+a supervising process for good and gives it the agent link, so it outlives
+libkrun's `_exit` and reports how the guest ended.
 
 ## D15. A clean stop goes through the agent
 
 **Decision.** Stopping a sandbox means asking the agent to power off. If the
 agent does not answer within the grace period, the daemon kills the shim.
+With the two processes of D28, what gets killed is the VM process, and the
+supervisor makes the same stop itself at the hard time to live.
 
 **Considered.** `krun_get_shutdown_eventfd`, which the first draft of the
 runtime document listed.
 
 **Why.** libkrun creates that eventfd only on macOS arm64, and documents it as
-part of its EFI variant. It is not available on Linux, which is the production
-target. The agent path is the same code on every platform, and it lets the
-agent unmount the writable disk before the guest goes away.
+part of its EFI variant. It is not available on Linux, and by D27 both
+platforms are targets. The agent path is the same code on every platform, and
+it lets the agent unmount the writable disk before the guest goes away.
 
 **Cost.** A guest that has killed or replaced the agent cannot be stopped
 cleanly. It gets killed, and its disk is left as a crashed machine would leave
@@ -285,8 +294,10 @@ shim's runtime.
 
 **Why.** smoltcp is synchronous and wants to be polled by whoever owns the
 device. One loop that owns everything has no locks and no wake-up to lose, and
-it moved 1.4 GB/s in each direction. TLS inspection with rustls will want an
-async runtime around it, and that is the point to decide.
+it moved 1.4 GB/s in each direction. That figure was measured with the stack
+and libkrun in one process. D28 separates them, and the measurement is owed
+again. TLS inspection with rustls will want an async runtime around it, and
+that is the point to decide.
 
 **Cost.** Connection count scales with the size of the `poll` set. Fine for
 hundreds, not for tens of thousands.
@@ -305,3 +316,525 @@ is needed.
 
 **Revisit if.** Anything not built from this workspace has to speak the
 protocol.
+
+## D21. The shim carries the path to libkrun and libkrunfw
+
+**Superseded by D29.** A release records a path relative to the shim and
+bundles both libraries. This entry stays as the record of what milestone 0
+did, and a build from source against libraries installed on the machine still
+works this way.
+
+**Decision.** The shim binary records, at build time, the directories that
+hold libkrun and libkrunfw. On Linux it records them as `DT_RPATH`, by
+linking with `--disable-new-dtags`.
+
+**Considered.** Telling the operator to run `ldconfig` or set
+`LD_LIBRARY_PATH`, which is what libkrun's README does. Opening libkrunfw
+ourselves by full path before libkrun asks for it.
+
+**Why.** libkrun opens libkrunfw by bare name while it runs. Linkers on Linux
+write a search path as `DT_RUNPATH` by default, and the loader uses that only
+for the binary's own dependencies, not for what a dependency opens. With it,
+the first Linux boot failed with "Couldn't find or load libkrunfw.so.5" while
+the library sat in the directory the binary named. `DT_RPATH` covers both
+cases. A shim that finds its libraries without host configuration is one
+thing fewer to get wrong on install, and a per-sandbox process is a bad place
+for an environment variable to matter.
+
+**Cost.** `DT_RPATH` is the older mechanism and the one toolchains steer away
+from. It also beats `LD_LIBRARY_PATH`, so an operator cannot swap the library
+without relinking.
+
+**Revisit if.** The package installs both libraries into the system library
+directory, where no search path is needed. Then drop it.
+
+## D22. Refuse what libkrun would fail on without saying why
+
+**Decision.** `enclo-vmm` checks a VM configuration before it calls libkrun,
+for the cases where libkrun's own failure is an abort or a silent reboot. So
+far: `/dev/kvm` cannot be opened, the memory size is 3073 to 3328 MiB on
+x86-64, and the init arguments and environment are too large for the kernel
+command line.
+
+**Why.** Each of these is hard to read. Without KVM, libkrun panics inside a
+C entry point and the process aborts. A memory size just under 3328 MiB puts
+guest memory over the devices on x86-64, and the guest restarts with an empty
+console. We saw that one. Going by the libkrun 1.19.8 source, a command line
+past 2048 bytes loses its tail on x86-64, devices included, and aborts
+libkrun on arm64. The daemon will turn these into API errors, and it can only
+do that if the shim returns one.
+
+**Cost.** The checks restate libkrun's internals and will go stale. The
+memory range is wider than what fails today, to allow for a larger kernel
+image, so 3073 to 3289 MiB is refused although it boots.
+
+**Revisit if.** libkrun fixes the memory layout or returns errors for these.
+The memory check names the release it was measured against.
+
+## D23. Other architectures are tested on a second machine
+
+**Decision.** A guest has the architecture of its host, so the second
+architecture is tested on a second machine. `scripts/remote-run.sh` copies
+the working tree there over SSH, runs a command, and brings the reports back.
+
+**Considered.** Emulating the other architecture on the development machine.
+QEMU can emulate a processor with virtualization extensions, and KVM runs
+inside that.
+
+**Why.** Emulation would answer whether the code boots and nothing about
+time, which is half of what milestone 0 asks. A remote run gives real boot
+times and a real system call trace, and the loop is short enough to use
+while editing. A copy and the exit test take about three seconds when
+nothing needs rebuilding.
+
+**Cost.** It needs a machine. CI needs a KVM runner for Linux x86-64 from
+milestone 2 anyway, and one for Linux arm64 once that architecture has booted
+a guest on a real host.
+
+**Revisit if.** Nested virtualization becomes common on the machines
+contributors have, so the second architecture can run in a local VM.
+
+## D24. Local use is the same daemon, per user, started on demand
+
+**Decision.** Sandboxes run on the user's own machine by default, under the
+daemon and `/v1` API that D7 chose. Locally the daemon runs per user and
+listens on a Unix socket in `~/.enclo`. Any client that finds no daemon starts
+one, and the daemon exits when it is idle. A local machine has no service, no
+token, no certificate and no TCP port. Authorization is file permissions plus
+the peer's user ID.
+
+One `enclo` binary holds the CLI, the daemon and the MCP server. `enclod`
+stays as the name of the daemon role and of the systemd unit on a deployed
+host. `enclo-shim` stays a separate binary.
+
+A per-user daemon is never started beside a system one. On a host that has a
+system daemon, a user who cannot open its socket gets an error that names the
+fix.
+
+D7's decision stands. This entry removes its cost for single-machine use.
+
+**Considered.** An embedded library that boots VMs from the caller's process,
+which is the Microsandbox model D7 weighed. A launchd agent or a systemd user
+service that keeps a local daemon running. Separate `enclod` and `enclo`
+binaries.
+
+**Why.** Local and remote use run one code path, so what a harness does on a
+laptop is what it does against a deployed host. A sandbox outlives the harness
+that asked for it, which a VM booted from the caller's process cannot. State
+and admission have one writer, so two harness sessions cannot both commit the
+same memory. The shim process per sandbox exists either way, by D2, so the
+library model would save the daemon and nothing else.
+
+A service manager entry is one more thing to install, to remove and to
+explain, and it keeps a daemon running on a laptop that is doing nothing with
+it. A client that starts the daemon from its own executable cannot pick up a
+mismatched sibling, and one file is less to install and sign than two.
+
+**Cost.** Starting on demand has failure modes a service manager does not
+have. Two clients race to start the daemon. A crash leaves a stale socket. An
+older daemon is still running after an upgrade. A deep home directory pushes
+the socket path past the limit, which is 104 bytes on macOS. Each one shows up
+as a hang or an error on the user's first command, and each needs a test.
+
+Nothing restarts a crashed local daemon until the next client call. A timer
+that lives only in the daemon would let a sandbox outlive its time to live, so
+the supervisor of D28 enforces the hard time to live itself.
+
+Every process that runs as the user can open the socket and is an
+administrator of that user's sandboxes. That includes a harness's own shell
+tool when the harness does not confine it. Local use protects the machine from
+code in a sandbox. It does not protect sandboxes from the harness.
+
+A per-user daemon sets no cgroup limits. On Linux those come with the system
+install of D26.
+
+**Revisit if.** Harnesses start to confine the MCP servers they launch, so
+`enclo mcp` can no longer start a daemon or open the socket. A user-level
+service is the fallback.
+
+## D25. The first remote transport is SSH to the daemon's Unix socket
+
+**Decision.** The daemon on a deployed host listens on a Unix socket and on
+nothing else. A client reaches it by running `enclo dial-stdio` on the host
+through `ssh`. That command copies its standard input and output to the
+socket. The HTTP requests are the ones a local socket gets. Encryption and
+host authentication are SSH's. Authorization on the host is the socket's file
+permissions and the Unix user the SSH login maps to.
+
+Deploy makes a dedicated key for the client. Its line in `authorized_keys`
+forces that one command, so the credential a harness uses reaches the API and
+gets no shell.
+
+Milestones 1 and 2 have no tokens, roles, TLS or TCP listener. Those arrive
+in milestone 3 as `enclo remote expose`, an opt-in way to reach a host for
+clients that cannot use SSH.
+
+**Considered.** TLS with bearer tokens on a TCP port, which is what these
+documents first described. Using the user's own SSH identity for every call,
+with no dedicated key.
+
+**Why.** Someone who can deploy to a host already has SSH to it. Riding that
+connection means no port to open, no certificate to issue or pin, and no token
+to create, copy and store. The API and the socket permissions are the ones
+local use has, so milestones 1 and 2 have one authorization model. Docker's
+CLI reaches `ssh://` hosts the same way, by running a dial-stdio command on
+the remote.
+
+The user's own identity is a poor fit for a harness. A password login, a key
+whose passphrase is not in the agent, or a hardware key that wants a touch
+makes tool calls fail once the shared connection expires. A forced-command
+key needs no agent and no prompt, and it is narrower than a credential that
+may be a root shell.
+
+**Cost.** A client that cannot run `ssh` or hold a key cannot reach a deployed
+host until `enclo remote expose` exists. That covers CI and hosted agent
+loops.
+
+A second client machine has no command that enrolls it. The key is made on the
+machine that ran deploy, and running deploy from a second machine would change
+the host to that machine's release. These documents assume the laptop's
+harness pointing at the deployed host is the main case. A harness on the
+deployed host itself works at no extra cost. Whether a third machine or CI is
+what the owner means by a remote machine targeting the system is not
+confirmed, and the [roadmap](08-roadmap.md#open-questions) lists it as
+awaiting the owner.
+
+The deploy key is an unencrypted file on the client. It gets no shell, but
+whoever copies it can create sandboxes on the host, so a guest escape on a
+laptop reaches the API of every host deployed from it. This path has no role
+narrower than the socket's user. The `runner` role waits for tokens.
+
+The transport depends on sshd honoring forced commands and on an
+`authorized_keys` file that deploy may edit. What an SSH channel per API
+connection costs in time is not measured. sshd also limits sessions per
+connection. The default is ten as far as we know, which is unverified, so
+many concurrent calls on one shared connection may be refused.
+
+**Revisit if.** A harness people use cannot run `ssh`. Then
+`enclo remote expose` moves earlier.
+
+## D26. `enclo deploy` over SSH is the first deploy path
+
+**Decision.** `enclo deploy <ssh-destination>` installs the release as a
+systemd service on a Linux host with KVM, over SSH, and makes that host the
+current context. The unit is `enclod`. It runs as the unprivileged `enclo`
+user and listens on a Unix socket only. Deploy needs root or sudo on the host
+once, for the service user, the unit and the `kvm` group.
+`enclo deploy --grant <user>` adds a user to the `enclo` group, so that user
+can open the socket.
+
+A container image with a documented docker compose file is a later deploy
+path. It is not built now. It is a candidate for milestone 3.
+
+**Considered.** The container image with compose. It buys four things. There
+is no root installer to maintain. The image carries libkrun and libkrunfw, so
+there is no glibc baseline to hold. It suits hosts that run everything in
+containers. A URL plus a token works from CI or a third machine.
+
+It costs two. Recreating the container ends every sandbox in it, which breaks
+the rule that an upgrade never touches running sandboxes on that path. And it
+needs a network listener, so tokens come with it. TLS is kept off the user by
+binding to 127.0.0.1 by default and reaching the port through an SSH port
+forward, a mesh VPN address or a reverse proxy, each of which the user sets
+up.
+
+Three things about it are untested. Enclo has never booted a guest inside a
+container. Opening `/dev/kvm` as a non-root container user depends on a group
+ID that differs per host. Per-sandbox cgroups inside a container have not been
+tried.
+
+We also weighed deb and rpm packages. They need a build and a repository per
+distribution, and they leave the user to point a client at the host by hand.
+
+**Why.** The goal is a system a user deploys on a machine they own and then
+targets, and one command does both. SSH is the access a person with a server
+already has. The release travels from the client over that connection, so the
+host needs no outbound access to install and gets the client's own version.
+The unit runs with `KillMode=process`, so restarting the daemon leaves shims
+alive and an upgrade does not touch running sandboxes. Milestone 0 already
+drove a Linux host this way. `scripts/remote-run.sh` copies a tree to another
+machine over SSH, runs a command and brings the reports back, as D23 records.
+
+**Cost.** An installer that runs as root on a machine that may hold other
+things. A bug in install or removal is a bug with root.
+
+The Linux release has a glibc baseline, and which distributions one build
+covers is not verified. The host needs systemd, cgroup v2 and `/dev/kvm`, and
+many rented servers have no `/dev/kvm`. Hetzner Cloud's documentation says
+nested virtualization is not possible on its cloud servers. AWS and Google
+Cloud offer it on some instance types, and only when it is switched on. Boot
+time under nested virtualization is still unmeasured.
+
+systemd's manual advises against `KillMode=process`, because processes then
+escape the service manager. Here that escape is what keeps sandboxes alive
+across a daemon restart.
+
+**Revisit if.** Users turn up whose hosts give them no root, or run everything
+in containers. The compose path is the answer once its three untested points
+have been tried.
+
+## D27. macOS on Apple Silicon is a shipped target
+
+**Decision.** macOS on Apple Silicon is a shipped target and the platform of
+milestone 1. Linux x86-64 with KVM is the deploy target and arrives in
+milestone 2. Linux arm64 stays untested until a real host has booted a guest.
+
+None of seccomp, Landlock, cgroups or the fence exists on macOS. Milestone 1
+opens with a time-boxed spike that boots libkrun under a deny-default Seatbelt
+profile. Its first run passed on macOS 27.0.1, and the
+[security document](07-security.md#the-first-run-of-the-seatbelt-spike) has
+the result. Until a profile ships, these documents say plainly that a guest
+escape on macOS lands in the user's account.
+
+**Considered.** Keeping macOS as a development platform and shipping first on
+Linux. Holding the macOS release until a Seatbelt profile works.
+
+**Why.** Local use is the default, by D24, and the first machine a user has is
+their own. libkrun runs on Apple Silicon through Hypervisor.framework, and
+milestone 0 passed its exit test there with a median boot of 91 ms. Other
+projects already reach a user's Mac through Homebrew with the hypervisor
+entitlement. krunkit signs ad hoc at build time and Homebrew's core tap
+distributes the result. Microsandbox's tap installs a prebuilt binary that
+carries the entitlement, and reports describe its signature as ad hoc. Enclo
+itself has only run binaries signed on the machine that built them.
+
+Seatbelt cannot gate the release. It is an unsupported private interface that
+an OS update can break, and Apple's developer support has said its profile
+language is not documented for third-party use.
+
+**Cost.** On a Mac the VM boundary is the only one until a profile ships.
+The [security document](07-security.md) calls libkrun the largest inherited
+risk, and a laptop holds SSH keys, cloud credentials and browser sessions.
+After a deploy it also holds a key to each deployed host.
+
+macOS has no hard CPU or I/O limit for a sandbox. The guest's memory size and
+disk size are the caps, and admission in the daemon is the only budget.
+
+Guests are arm64 on a Mac and x86-64 on the deploy target. An image published
+for one architecture does not resolve in the other context, and a command that
+passed locally can fail on the host for that reason.
+
+Laptop sleep is untested. Time to live, idle timers, the guest clock and open
+connections all cross a suspend. Linux users wait for milestone 2.
+
+The documents assume two things the owner has not confirmed: that macOS ships
+with the gap stated if the spike fails, and that milestone 1 is macOS only.
+The [roadmap](08-roadmap.md#open-questions) lists both as awaiting the owner.
+
+**Revisit if.** The spike fails and the owner does not accept the stated gap.
+
+## D28. A sandbox is two processes
+
+**Decision.** Each sandbox is two processes from the `enclo-shim` binary. The
+supervisor owns the network stack, the policy engine, the DNS gateway,
+secrets, the control socket and the agent socket. The VM process runs libkrun
+and nothing else. It gets its network as one end of a socket pair that the
+supervisor hands it when it starts.
+
+This changes D2, where one process per sandbox linked libkrun and did
+everything, and D3, whose stack now lives in the supervisor.
+
+It inverts the roles of milestone 0. There `enclo-shim vm` holds the stack,
+the agent listener and the agent session, and `enclo-shim run` only starts it
+and reads its report.
+
+The supervisor drains the guest console through a pipe with a size cap, on
+both platforms.
+
+**Considered.** One process that holds libkrun and the stack, as D2 decided
+and as milestone 0 runs.
+
+**Why.** What the split contains depends on the platform. On Linux, seccomp
+can deny the VM process IP sockets, so a guest that escapes libkrun lands in a
+process that holds no secrets and cannot open an IP socket. Its remaining path
+to the network is the supervisor's frame parser, the one the guest already
+talks to. On macOS the split contains nothing unless a Seatbelt profile ships,
+as D27 says. Without one, an escaped VM process can open sockets itself and
+read the user's files.
+
+On both platforms the supervisor outlives libkrun's `_exit`, which D14
+describes. It reports how the guest ended. It enforces the hard time to live
+when no daemon is running, which D24 needs. It can cap the console log, which
+libkrun today opens by path and writes without a limit.
+
+The long-running shim is written in milestone 1 whatever its shape, so the
+split costs least now.
+
+**Cost.** A second long-lived process per sandbox. Its memory is not
+measured, and D2's 33 MiB is for one process.
+
+It is a rewrite of the shim. The stack, the agent listener and the session
+code move from one subcommand to the other, and one end of the socket pair
+now crosses into a new process.
+
+Every figure measured with the stack inside the VM process has to be measured
+again. That is 1.4 GB/s each way on macOS, 350 MB/s down and 260 MB/s up on
+Linux x86-64, and the boots of 91 ms and 176 ms. In milestone 0 both ends of
+the socket pair sit in one process. After the split every frame passes
+between two.
+
+Both processes come from one binary, so the supervisor's file also links
+libkrun and on macOS carries the hypervisor entitlement. On Linux the
+supervisor still opens IP sockets, so the fence still decides what a
+compromised supervisor can reach.
+
+**Revisit if.** The repeated measurements show the split costs enough
+throughput or boot time to matter to real workloads.
+
+## D29. Releases bundle libkrun and libkrunfw and find them relative to the shim
+
+**Decision.** A release is self-contained. It holds `enclo`, `enclo-shim`, the
+project's own builds of libkrun and libkrunfw, the system image, a small
+Alpine root image that doctor and the smoke tests boot, a pinned `mkfs.erofs`
+and a writable-disk template. The shim finds its libraries by a path relative
+to itself, `@loader_path/../lib` on macOS and `$ORIGIN/../lib` as `DT_RPATH`
+on Linux.
+
+This supersedes D21's absolute paths. It is a new decision. D21's "Revisit if"
+names a different case, a package that installs both libraries into the system
+library directory.
+
+On macOS the release installs under the Homebrew formula's `libexec`, because
+Homebrew's own libkrun and libkrunfw formulae own the same file names in its
+library directory. On first use the versioned shim, the libraries and the
+system image are copied to `~/.enclo/dist/<version>/`, so a later
+`brew upgrade` cannot remove files a running sandbox pinned.
+
+A release tarball is checked against a signed checksum manifest. The public
+key is compiled into the CLI.
+
+Milestones 1 and 2 have one writable-disk size. The release ships one template
+and no `mke2fs`, so a request for another size is refused.
+
+**Considered.** A Homebrew formula that depends on Homebrew's libkrun, which
+is what krunkit does. It bundles nothing and builds no kernel. Homebrew
+upgrades libkrun without a pin, and D1 lists a changing C API as a cost, so
+the VMM under Enclo would change on someone else's schedule. It also does
+nothing for a Linux host without Homebrew, and milestone 0 had to build
+libkrun from source on its Debian machine.
+
+Keeping D21's absolute paths. A directory recorded on the build machine means
+nothing on the user's machine.
+
+A hash of the tarball compiled into the CLI. The Linux tarball contains the
+Linux CLI, and a binary cannot hold the hash of the archive that contains it.
+
+For disk sizes, a template per size, a bundled `mke2fs`, or growing the
+filesystem from inside the guest. Each is more to ship or build than
+milestones 1 and 2 need.
+
+**Why.** Install is one step, and nothing is built or downloaded after it. The
+VMM stays pinned, as D1 decided. The lookup is the one D21 found: libkrun
+opens libkrunfw by bare name, and a search path on the shim covers that on
+both platforms. Microsandbox ships this layout on macOS, a binary with a
+relative search path and libkrunfw beside it.
+
+There is no upstream macOS binary of libkrunfw. The 5.6.4 release has none
+among its files, so release CI builds the library, and that means building a
+Linux kernel.
+
+**Cost.** The project becomes a distributor of libkrun and libkrunfw. It
+tracks their security fixes, holds a glibc baseline on Linux, and runs a
+kernel build in release CI. libkrunfw's README says that compiling a Linux
+kernel natively on macOS "is not an easy feat".
+
+libkrunfw contains a Linux kernel. Its README says a binary distribution has
+to be accompanied by the source of that kernel and of the library, so each
+release needs a source bundle. Nobody qualified has checked the licenses, and
+that check is due before the first public artifact. The owner has not
+confirmed bundling with these duties, and the
+[roadmap](08-roadmap.md#open-questions) lists it as awaiting the owner.
+
+On macOS the project's libkrun build has to set the library's install name,
+which replaces its signature, so CI signs it again. Nobody has run that step.
+Milestone 0 only ran binaries built and signed on the same Mac, so a release
+that loads its bundled libraries on another Mac is unverified. Whether
+releases are signed ad hoc or with a Developer ID also awaits the owner.
+
+A sandbox gets the one disk size, whatever its workload needs.
+
+**Revisit if.** Upstream publishes a macOS build of libkrunfw, which removes
+the kernel build. Or libkrun's C API settles and distributions carry the
+versions we pin, so depending on them costs less than bundling.
+
+## D30. The harness connects through a stdio command that holds no address and no secret
+
+**Decision.** A harness connects to Enclo by starting `enclo mcp`, a stdio
+command on its own machine. `enclo setup` registers that command through the
+harness's own command, `claude mcp add` or `codex mcp add`. Harness
+configuration holds no address, no certificate and no token.
+
+A context is a named place sandboxes run: the local machine, or a deployed
+host. The current context decides where sandboxes run, and `enclo mcp`
+resolves it once, when it starts.
+
+The `run` tool waits a bounded time and then returns an exec ID with the
+output so far. It accepts that ID to continue. `enclo mcp` answers
+`initialize` and `tools/list` without touching the daemon. The API gains a
+plain HTTP endpoint that reads exec output by offset. WebSocket attach, PTY
+and stdin arrive in milestone 2.
+
+**Considered.** MCP over streamable HTTP served by the daemon, with a `runner`
+token. That puts a URL and a token in the harness's configuration, and every
+deploy or switch of context means editing it.
+
+Resolving the context on every tool call. `enclo use` in another terminal
+would then move a running task to another machine and another CPU
+architecture, away from the files it already made.
+
+A `run` tool that waits for the command to end. Codex CLI ends a tool call
+after 60 seconds by default and gives a server 10 seconds to start. A test
+suite can run longer than that. Raising the limit means editing the harness's
+config file, which `enclo setup` does not do.
+
+Writing each harness's config file directly. The format of that file is the
+harness's to change, and its own command is the supported way in.
+
+**Why.** `enclo deploy` and `enclo use` change where sandboxes run and never
+need a harness edit. Claude Code and Codex CLI each register a stdio server
+with one `mcp add` command, and each starts such a server outside its command
+sandbox, so `enclo mcp` can open the socket and start the daemon. A session
+that keeps its context keeps its sandbox IDs on one host. An exec with an ID
+survives a tool timeout, a daemon restart and a dropped SSH connection, and
+the model picks it up again by offset.
+
+**Cost.** Following a change of context takes a new harness session or an MCP
+reconnect. A long command costs the model extra tool calls.
+
+The socket and SSH paths have no `runner` role. `enclo mcp` limits itself to
+sandboxes that carry its session label and to the default network policy.
+That is a convention in the client. A harness with an unconfined shell tool
+can run `enclo` itself. The role arrives with tokens in milestone 3.
+
+Setup depends on each harness keeping its `mcp add` interface, so it falls
+back to printing the entry. A harness on a machine with no `enclo` binary
+cannot connect until `enclo remote expose`. One harness configuration runs
+arm64 guests on a Mac and x86-64 guests on a deployed host, so every tool
+result has to name the context.
+
+**Revisit if.** A harness that matters cannot start a stdio server. Streamable
+HTTP with a token is the opt-in answer, alongside `enclo remote expose`.
+
+## D31. No host mounts in the first two milestones
+
+**Decision.** Milestones 1 and 2 have no host mounts. Files go in and out as
+tar through the files API.
+
+**Considered.** Mounting the user's project directory into a local sandbox,
+which is what someone running sandboxes on their own machine expects. A
+read-only mount behind an explicit flag.
+
+**Why.** A mount cannot work on a deployed host, because the directory is on
+the laptop. Local and remote contexts would then behave differently under one
+harness configuration, which D30 exists to prevent. libkrun's README warns
+that virtio-fs does not confine the guest to the shared directory. On Linux
+the shim's Landlock rules were meant to contain that, and macOS has nothing
+like Landlock behind it, as D27 records.
+
+**Cost.** Each task copies its files in and its results out. People will ask
+for mounts. The owner has not confirmed this decision, and the
+[roadmap](08-roadmap.md#open-questions) lists it as awaiting the owner.
+
+**Revisit if.** Copying as tar is too slow for real repositories. Opt-in host
+mounts stay on the list for milestone 5, and a read-only mount for a local
+context is the first form to try.

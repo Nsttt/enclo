@@ -7,32 +7,71 @@ Diagram: [image and storage pipeline](README.md#diagrams).
 
 ## Layout
 
-Everything lives under one data directory, `/var/lib/enclo` by default.
+Everything a daemon stores lives under one data directory. Which directory
+depends on who runs the daemon.
+
+| Daemon | Data directory |
+| --- | --- |
+| Per user, started on demand. This is the default | `~/.enclo/data` |
+| System service on a deployed host | `/var/lib/enclo` |
+
+The layout below it is the same in both.
 
 ```
-/var/lib/enclo/
+<data directory>/
   state.db                     SQLite
   blobs/sha256/ab/abcd...      OCI layer and config blobs, content addressed
   images/sha256-<digest>.erofs one root image per image manifest
-  system/<version>.erofs       the agent's system image, one per release
-  templates/upper-<size>.ext4  pre-formatted empty disks
+  templates/upper-<size>.ext4  the pre-formatted empty disk, from the release
   sandboxes/<id>/              one directory per sandbox
   volumes/<id>.ext4
   snapshots/<id>.ext4
   tmp/                         in-progress pulls and builds
 ```
 
-The operator can put `blobs`, `images`, and `sandboxes` on different
-filesystems through config. The only hard requirement is that each path
-supports sparse files. Reflink support on XFS or Btrfs makes clones free and is
-detected at start.
+Three files a sandbox depends on are not made in this tree. A release is
+self-contained, by D29 in the [decision log](09-decisions.md), and it carries
+them. A daemon reads them from the release it runs from.
+
+- The system image that holds the agent. A sandbox pins the system image of
+  the release it was created with, next to its shim.
+- The [Alpine root image](#the-bundled-alpine-image) that doctor boots.
+- The disk template, which ships compressed. The daemon unpacks it into
+  `templates/` the first time it needs it, so that a clone stays on the
+  filesystem the sandbox directories are on.
+
+Where the release sits depends on the install. On a deployed host it is the
+versioned directory `enclo deploy` installed. The install script of milestone
+2 unpacks the whole release to `~/.enclo/dist/<version>/`. On macOS the
+release installs through Homebrew. There the daemon copies the files a
+sandbox pins, which are the shim, both libraries and the system image, to
+`~/.enclo/dist/<version>/` on first use, so a later `brew upgrade` cannot
+remove a file that a running sandbox pinned. The Alpine image and the disk
+template are read from Homebrew's copy. No sandbox that lasts depends on
+either. The template is unpacked into the data directory, and doctor's test
+sandbox ends with the check. [Operations](06-operations.md#install) has the
+install paths.
+
+On a deployed host the operator can put `blobs`, `images`, and `sandboxes` on
+different filesystems through config. The only hard requirement is that each
+path supports sparse files. Reflink support on XFS or Btrfs makes clones free
+and is detected at start. APFS clones too, and it is where milestone 0
+measured one.
+
+### Sizes on a laptop
+
+A system daemon takes its image store limit and its reserved free space from
+the config file, and the defaults there are sized for a server. A per-user
+daemon shares one disk with everything else its user owns, so it derives
+smaller values of its own from that disk when it starts, and `enclo doctor`
+prints the values in use. The shares are not chosen.
 
 ## From OCI image to root image
 
 A sandbox boots from a single read-only EROFS file. The image manager builds it
 once per image manifest digest.
 
-1. **Resolve.** Turn `python:3.12` into a manifest digest for the host
+1. **Resolve.** Turn `python:3.12` into a manifest digest for the guest's
    architecture. Tags resolve at create time unless the spec pins a digest.
 2. **Pull.** Download the config and layer blobs into `blobs/`, verify each
    digest, and skip blobs already present.
@@ -40,16 +79,73 @@ once per image manifest digest.
    result into one EROFS image with LZ4 compression.
 4. **Publish.** Rename the finished file into `images/` and record it.
 
+A guest has the architecture of its host. On an Apple Silicon Mac that is
+arm64, and on the Linux hosts `enclo deploy` installs to it is x86-64. An
+image with no manifest for that architecture fails at the resolve step. So one
+tag can be two different root images in two contexts, and an image that runs
+locally may not exist for a deployed host.
+
 The flatten step runs `mkfs.erofs` in tar mode, which reads layer tarballs
 directly and needs no root and no loop device. Ownership, modes, and extended
-attributes come from the tar headers. We bundle a pinned `erofs-utils` so the
-result does not depend on the host distribution. A Rust writer can replace it
-later behind the same interface.
+attributes come from the tar headers. Every release carries a pinned
+`mkfs.erofs`, so the result does not depend on what the host has installed. A
+Rust writer can replace it later behind the same interface.
 
 Milestone 0 builds its root image this way from the Alpine minirootfs tarball,
 as an unprivileged user on macOS, with `erofs-utils` 1.9. That is one layer
 with no whiteouts, so it shows the mode works and says nothing yet about layer
 quirks.
+
+### What tar mode has not been shown to handle
+
+Whether tar mode is good enough for real layers, or a flattening step of our
+own has to sit in front of it, is one of the
+[open questions](08-roadmap.md#open-questions) in the roadmap. It is a risk on
+the path of the second command a user types. `enclo setup` pulls and flattens
+the default image, and if that build fails, an error is the first thing a new
+user gets from Enclo.
+
+So milestone 1 answers the question before the daemon work starts, against
+the exact image that becomes the default. Which image that is has not been
+chosen. The cases to cover:
+
+- More than one layer, with whiteouts and opaque directories.
+- Hard links, within a layer and across layers.
+- Extended attributes and POSIX ACLs.
+- Layers compressed with zstd. Milestone 0 read one gzip tarball.
+
+The check covers the arm64 manifest, which a Mac boots, and the x86-64 one,
+which milestone 2 boots. A Mac cannot boot an x86-64 guest, so the x86-64
+result has to be confirmed in a guest before milestone 2 ships, because of
+the ACL gap described [below](#what-the-guest-kernel-supports).
+
+### The first pull
+
+Pulls and builds for the same digest are deduplicated. Ten create calls for an
+uncached image trigger one pull and wait on it.
+
+A first pull can still take longer than a harness waits. Codex CLI ends a tool
+call after 60 seconds by default. `enclo setup` therefore pulls and builds the
+default image before any harness asks for it, and `enclo deploy` does the same
+on the host it installs to.
+
+### The bundled Alpine image
+
+A release carries one root image that nobody pulls. Release CI builds it from
+the pinned Alpine minirootfs tarball, the way milestone 0 built its own. That
+one is 5.5 MB.
+
+`enclo doctor` boots it for its test sandbox, and so do the smoke tests at the
+end of `enclo setup` and `enclo deploy`. The system image holds the agent and
+nothing a command could run in, so without a root image those checks could
+boot nothing until a registry pull had worked. With the bundled image they run
+on a host that has no route to a registry, and they do not wait on the
+flattening question above.
+
+It is there for those checks. It is not a second source of images. A harness
+that asks for a sandbox gets one built from an OCI pull.
+
+### Build settings
 
 Two settings are fixed for every image we build.
 
@@ -63,18 +159,23 @@ Two settings are fixed for every image we build.
 
 ### What the guest kernel supports
 
-The stock kernel in libkrunfw 5.5.0 is Linux 6.12 and has EROFS, overlayfs and
-ext4 built in, so Enclo does not need its own kernel build. This was read from
-`/proc/filesystems` in a running arm64 guest, which also listed XFS, Btrfs,
-squashfs and virtio-fs. The x86-64 kernel config of the same release enables
-the same options, and has not been booted by us yet.
+The stock kernel in libkrunfw 5.5.0 and 5.6.4 is Linux 6.12 and has EROFS,
+overlayfs and ext4 built in, so Enclo does not need its own kernel build. This
+was read from `/proc/filesystems` in running arm64 and x86-64 guests. Both
+also listed XFS, Btrfs and virtio-fs.
+
+The two kernels are not the same build. The x86-64 one has no squashfs, and
+its config leaves out `CONFIG_EXT4_FS_POSIX_ACL`. The writable layer is ext4,
+so on x86-64 a workload cannot set a POSIX ACL, and overlayfs will refuse to
+copy up a file from the image that carries one. Nothing in milestone 0 trips
+on this, since Alpine ships no ACLs. The image builder has to either drop
+ACLs when it flattens layers or say that they are unsupported. It arrives in
+milestone 1, where every guest is arm64, and the choice has to be made before
+x86-64 guests ship in milestone 2.
 
 Its EROFS has compression support for LZ4 only. The config leaves out
 DEFLATE, LZMA and Zstandard, so an image compressed with any of those will
 build and then fail to read in the guest.
-
-Pulls and builds for the same digest are deduplicated. Ten create calls for an
-uncached image trigger one pull and wait on it.
 
 ### Why a flat EROFS image
 
@@ -93,46 +194,93 @@ this needs.
 
 ## Sandbox disks
 
-Each sandbox gets `upper.ext4`, a sparse file with the virtual size from the
-spec. The daemon clones it from a pre-formatted template of the same size, so
-no `mkfs` runs on the create path. On a reflink filesystem the clone is a
-metadata operation. Elsewhere it is a sparse copy of a file whose real size is
-a few hundred kilobytes.
+Each sandbox gets `upper.ext4`, a sparse file with a fixed virtual size. The
+daemon clones it from a pre-formatted template of that size, so no `mkfs` runs
+on the create path. On a filesystem that can clone, the clone is a metadata
+operation. Elsewhere it is a sparse copy, and the template's real size is
+small. The one measured below occupies 17 MB.
 
 The agent mounts it and uses two directories on it, one for the overlay upper
 layer and one for overlay work files.
 
-In milestone 0 a 1 GiB template occupied 17 MB on disk after `mke2fs` with
-lazy inode table and journal initialization, and cloning it on APFS took
-2.7 ms. The template has to be made with `root_owner=0:0`.
-Otherwise the root directory of the filesystem belongs to whoever ran
-`mke2fs`, and that user ID means nothing in the guest. After a run that ends
-with the agent's power-off handshake, `e2fsck` finds nothing to repair.
-
 When a sandbox is removed, its directory is deleted. Nothing else references
 it.
+
+### One size for now
+
+Milestones 1 and 2 have one writable-disk size, the size of the template in
+the release. A create request that names another size is refused, and the
+error says which size exists. Nothing is rounded or quietly replaced. The
+size itself is not chosen. The only template built and measured so far is
+1 GiB.
+
+The reason is what a release contains. It ships one template and no `mke2fs`,
+and a stock Mac has no `mke2fs` to fall back on. The system image has no
+`resize2fs` either, so the agent cannot grow a disk after the clone. More
+sizes would take a template per size in the release, a bundled `mke2fs`, or an
+agent that grows the mounted filesystem through the kernel. Which of those,
+and when, is not decided.
+
+The file is sparse, so the size is a ceiling on what one sandbox can write and
+costs nothing until it is used. Under a per-user daemon it is the only ceiling
+on a sandbox's disk. No project quota sits on `~/.enclo/data`.
+
+### What milestone 0 measured
+
+In milestone 0 a 1 GiB template occupied 17 MB on disk after `mke2fs` with
+lazy inode table and journal initialization, and cloning it on APFS took
+2.7 ms. The template has to be made with `root_owner=0:0`. Otherwise the
+root directory of the filesystem belongs to whoever ran `mke2fs`, and that
+user ID means nothing in the guest. After a run that ends with the agent's
+power-off handshake, `e2fsck` finds nothing to repair.
 
 ## Volumes
 
 A volume is a named ext4 disk image that outlives sandboxes. It attaches as an
-extra block device and mounts at the path the spec gives.
+extra block device and mounts at the path the spec gives. Volumes arrive in
+milestone 5, with snapshots and the garbage collector.
+
+An x86-64 guest can take two of them. libkrun gives every virtio device its
+own interrupt line, and on x86-64 it has eleven, where arm64 has 128. A
+sandbox with a network already uses nine: the balloon, the random number
+source, the console, libkrun's boot filesystem, three disks, vsock and the
+network device. Going by libkrun 1.19.8's source, a twelfth device fails the
+boot. We have not tried it. So volumes and host mounts together are limited
+to two per sandbox on x86-64, or three without a network, and admission has
+to count them and refuse the spec with a clear error.
 
 - One writer at a time. The daemon records the attachment and refuses a second
   read-write attach. Read-only attaches can share.
 - A volume belongs to a project and counts against its disk quota.
-- Resize grows the file and runs `resize2fs` in the guest on next attach.
+- Resize grows the file and runs `resize2fs` in the guest on next attach. The
+  system image does not carry `resize2fs` today.
 
 Volumes are how a workspace survives a sandbox. A harness creates a volume per
 task, attaches it to a fresh sandbox for each step, and keeps the files.
 
 ### Host mounts
 
-Sometimes an operator wants a host directory inside a sandbox, for example a
-read-only package cache. This uses virtio-fs and is off by default. The host
-config lists the paths that may be mounted and whether writes are allowed. A
-project token cannot mount anything outside that list. The
-[security document](07-security.md) explains why this feature weakens the
-boundary and how the shim's Landlock rules contain the damage.
+Milestones 1 and 2 have no host mounts. D31 in the
+[decision log](09-decisions.md) records that. Files go in and out of a sandbox
+as tar through the files API, which works the same against a local daemon and
+a deployed host.
+
+Someone who runs sandboxes on their own machine will expect the project
+directory to appear inside. It does not, for three reasons.
+
+- A mount cannot follow a sandbox to a deployed host, so one harness would
+  behave differently in two contexts.
+- libkrun does not confine virtio-fs to the shared directory.
+- On macOS nothing like Landlock stands behind it.
+
+The design for later is an opt-in mount on a Linux host. An operator there
+sometimes wants a host directory inside a sandbox, for example a read-only
+package cache. It uses virtio-fs and is off by default. The host config lists
+the paths that may be mounted and whether writes are allowed. No client can
+mount anything outside that list. The [security document](07-security.md)
+explains why this feature weakens the boundary and how Landlock on the process
+that runs the VM contains the damage. The roadmap lists it for milestone 5,
+with volumes.
 
 ## Snapshots
 
@@ -158,11 +306,17 @@ does not have. They are out of scope until upstream provides them.
 Disk fills quietly, so the daemon collects on a schedule and reports what it
 did.
 
+The collector arrives in milestone 5. Until then time to live still removes
+sandboxes, and nothing removes an image. Under a per-user daemon that means
+`~/.enclo/data` grows with every image pulled, on the disk the user keeps
+everything else on. Milestone 1 has `enclo image ls` and `enclo image rm` so
+the user can see what is there and delete it by hand.
+
 | Object | Kept while | Removed when |
 | --- | --- | --- |
 | Layer blob | Any image references it | Unreferenced for longer than the grace period |
 | Root image | A sandbox, snapshot, or template uses it, or it was used recently | Unused past the image retention period, oldest first when the store exceeds its size limit |
-| System image | A sandbox pins that version | No sandbox uses it and it is not the current version |
+| A release's shim, libraries and system image | A sandbox pins that version | No sandbox uses it and it is not the current version |
 | Sandbox directory | The row is not `removed` | Removal. Orphan directories with no row are removed on reconcile |
 | Stopped sandbox | Retention period after stop | Expiry, unless marked persistent |
 | Snapshot, volume | Until deleted | Explicit delete, or project deletion |
@@ -179,10 +333,21 @@ exported as metrics.
 
 - **Disk full during a pull.** The partial blob stays in `tmp/` and is deleted.
   The create call fails with `insufficient_storage`.
+- **The registry refuses the pull.** Docker Hub allows an unauthenticated
+  client 100 pulls per six hours per IPv4 address, and an office or a VPN
+  is one address for everyone behind it. The create call fails with the
+  registry's answer. Doctor's own sandbox still boots, because it uses the
+  bundled image.
 - **Disk full while a sandbox runs.** The guest sees write errors on its own
   disk. Other sandboxes are affected only if the host filesystem itself is
   full. A reserved-space setting makes the daemon refuse new sandboxes before
-  that point.
+  that point. It does not stop a running sandbox from writing up to its disk
+  size. Under a per-user daemon the host filesystem is the user's own disk,
+  so the reserve is what keeps sandboxes from filling the machine.
+- **A guest that floods its console.** The console log is the other file a
+  guest can grow. The supervisor process of the shim drains the console
+  through a pipe and caps what it keeps, on both platforms, so the log
+  cannot fill the disk.
 - **Crash during build.** The image appears in `images/` only after a rename,
   so a half-built file is never used.
 - **Corrupt blob.** Digests are verified on pull. `enclo storage verify`
