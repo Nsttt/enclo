@@ -8,29 +8,21 @@ a repository, install packages and run code with no access to your files.
 
 ### 1. Install
 
-There is no release yet, so you build from a clone of this repository, on an
-Apple Silicon Mac or a Linux machine with `/dev/kvm`. Install these first:
-
-- On macOS, with [Homebrew](https://brew.sh) and Rust from
-  [rustup](https://rustup.rs),
-  `brew install libkrun libkrunfw erofs-utils e2fsprogs` and
-  `rustup target add aarch64-unknown-linux-musl`.
-- On Debian 13 or Ubuntu 24.04,
-  `sudo apt install gcc libc6-dev libclang-dev make pkg-config curl erofs-utils e2fsprogs`,
-  then Rust and libkrun with the lines in
-  [On Linux](docs/building.md#on-linux).
-
-[Building from source](docs/building.md) has the other distributions and the
-detail. Then, from the root of the clone:
+On an Apple Silicon Mac with [Homebrew](https://brew.sh):
 
 ```
-make install
-export PATH="$HOME/.enclo/bin:$PATH"
+brew install nsttt/enclo/enclo
 ```
 
-`make install` downloads the Alpine image and the Rust crates, so it needs
-internet access. It installs under `~/.enclo` and prints the `export` line.
-Put that line in your shell's startup file.
+This needs internet access and no sudo. Homebrew installs libkrun, and the
+install downloads Alpine's root filesystem from Alpine and builds the guest
+image from it.
+
+On Linux there is no package yet, so you build from a clone on a machine
+with `/dev/kvm`. [Building from source](docs/building.md) has the steps for
+each distribution tested. They end with `make install`, which installs
+under `~/.enclo` and prints the `PATH` line to add to your shell's startup
+file.
 
 ### 2. Connect your harness
 
@@ -40,18 +32,18 @@ enclo setup
 
 Setup boots a sandbox to check the install, then registers `enclo mcp` as an
 MCP server with Claude Code and Codex, whichever are on your `PATH`. It runs
-these for you:
+these for you, with the path of your `enclo`. After a build from source
+that path is `~/.enclo/bin/enclo`:
 
 ```
-claude mcp add --scope user enclo -- "$HOME/.enclo/bin/enclo" mcp
-codex mcp add enclo -- "$HOME/.enclo/bin/enclo" mcp
+claude mcp add --scope user enclo -- /opt/homebrew/bin/enclo mcp
+codex mcp add enclo -- /opt/homebrew/bin/enclo mcp
 ```
 
-Any other harness that takes its MCP servers as JSON gets this entry, with
-the absolute path of your `enclo`:
+Any other harness that takes its MCP servers as JSON gets this entry:
 
 ```json
-{"mcpServers":{"enclo":{"command":"/Users/you/.enclo/bin/enclo","args":["mcp"]}}}
+{"mcpServers":{"enclo":{"command":"/opt/homebrew/bin/enclo","args":["mcp"]}}}
 ```
 
 `enclo setup --print` prints all three with your paths and registers
@@ -146,7 +138,15 @@ enclo rm current                # current is the last one `enclo new` made
 
 ## What to know
 
-- You build from source. There is no release and no Homebrew formula.
+- The Homebrew package is for Apple Silicon Macs, and `brew upgrade` brings
+  later versions. On Linux you build from source.
+- The release is signed ad hoc and Apple has not notarized it. Homebrew
+  marks what a cask downloads as quarantined, and macOS refuses to run such
+  a file unless it is notarized, so the cask takes that mark off enclo's
+  own files. You are trusting the tap and the checksum in it, as you would
+  with a Homebrew formula from any tap.
+- The release was built, installed and run on one Mac. Nobody has installed
+  it on a second one yet.
 - It is tested on macOS arm64, and on Linux arm64 in a virtual machine. On
   a Linux host that is itself a virtual machine, boot is slow and grows with
   the sandbox's memory: about 15 s at the default 2048 MiB and under 2 s at

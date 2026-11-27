@@ -260,8 +260,9 @@ What it does not do:
   session that uses a tool leaves one behind until `enclo rm`.
 - The guest is Alpine only, and no host directory is shared with it. Code
   gets in with `git clone` or `write_file`.
-- The install is `make install` from source. There is no release and no
-  Homebrew formula.
+- On Linux the install is `make install` from source. On an Apple Silicon
+  Mac it is a Homebrew cask, which D33 describes. That cask is not the
+  release of milestone 1: it bundles no libkrun and no CI builds it.
 - It has no daemon, API, context, deploy, two-process shim or confinement
   of the VM process. Milestones 1 and 2 still build all of those.
 

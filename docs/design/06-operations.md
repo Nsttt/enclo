@@ -12,12 +12,14 @@ backup, and the commands to reach for when something is wrong.
 A context is a named place where sandboxes run. `local` is one, and each
 deployed host is another.
 
-Almost none of this is built. There is no release, no daemon and no
-`enclo deploy`. What runs today is the milestone 0 spike and an interim
-`enclo` command on top of it, both built from source by the steps in
-[Building from source](../building.md). The interim command has
-`enclo setup`, `enclo mcp` and `enclo doctor`, installs with `make install`,
-and is not the product this document describes. The
+Almost none of this is built. There is no daemon and no `enclo deploy`,
+and the release this document describes does not exist. What runs today is
+the milestone 0 spike and an interim `enclo` command on top of it. The
+interim command has `enclo setup`, `enclo mcp` and `enclo doctor`. It
+installs with Homebrew on an Apple Silicon Mac, from a smaller release that
+D33 in the [decision log](09-decisions.md) describes, or with `make install`
+from source by the steps in [Building from source](../building.md). It is
+not the product this document describes. The
 [roadmap](08-roadmap.md#the-interim-command) says what it does. Each section
 below names the milestone its content arrives in, and the parts that were
 run are marked as milestone 0 findings.
@@ -310,8 +312,12 @@ brew install <tap>/enclo
 enclo setup
 ```
 
-The tap is a placeholder. The product name, the tap and the release host are
-the owner's to settle and are open.
+The tap is `nsttt/enclo`. Since 27 November 2026 it holds a cask for the
+interim command, which D33 describes and which differs from the list below:
+it depends on Homebrew's libkrun, builds the Alpine image during the
+install, and runs sandboxes from Homebrew's directory. The product name and
+the release host of the designed release are the owner's to settle and are
+open.
 
 - The formula installs the whole release tree under its own `libexec` and
   links only `bin/enclo`. Homebrew's libkrun and libkrunfw formulae already

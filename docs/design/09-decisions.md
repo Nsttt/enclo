@@ -924,8 +924,8 @@ There is no policy beyond one egress mode. A sandbox has milestone 0's
 Every caller is an administrator. There is no daemon to check a peer, so any
 process of the user can run `enclo` against any sandbox.
 
-The guest is Alpine only, no host directory is shared, and the install is
-`make install` from source.
+The guest is Alpine only, no host directory is shared, and the install was
+`make install` from source until D33 added a Homebrew cask.
 
 Milestone 1 replaces part of this work: sandboxes kept as directories with a
 lock file, the exec path that boots once per command, and file tools that
@@ -933,8 +933,81 @@ pass content as command arguments because the agent protocol has no stdin.
 
 The carry-over of a harness configuration is untested, since no daemon
 exists. The entry holds the absolute path of today's binary, which is
-`~/.enclo/bin/enclo` by default. A release that installs `enclo` somewhere
-else needs `enclo setup` run again.
+`~/.enclo/bin/enclo` after a build from source and `/opt/homebrew/bin/enclo`
+after a Homebrew install. A release that installs `enclo` somewhere else
+needs `enclo setup` run again.
 
 **Revisit if.** The daemon exists. `enclo mcp` and the CLI then move onto its
 API, and a new entry closes this one.
+
+## D33. The interim command ships as a Homebrew cask that bundles nothing
+
+**Decision.** The interim command of D32 installs on an Apple Silicon Mac
+with `brew install nsttt/enclo/enclo`. The tap holds a cask, and the cask
+installs one tarball that `scripts/release.sh` builds: the `enclo` command,
+the shim signed ad hoc with the hypervisor entitlement, the system image and
+`mkimage.sh`.
+
+The tarball holds no part of libkrun or of Alpine. The cask depends on
+Homebrew's `libkrun`, `erofs-utils` and `e2fsprogs`. Its install step runs
+`mkimage.sh all`, which downloads Alpine's minirootfs from Alpine, checks it
+against a pinned checksum, and builds the root image and the sandbox disk
+template beside the shim. `guest/build.sh` builds those two images with the
+same script, and the root image an install built was byte for byte the one a
+build from source made.
+
+`enclo` finds a runtime at `../libexec/enclo` from the real path of its own
+binary. That comes after `ENCLO_DIST` and before `~/.enclo/dist/current`, so
+a packaged `enclo` runs the shim it shipped with. Sandboxes run from
+Homebrew's directory, and nothing is copied to `~/.enclo/dist`.
+
+This is not the release of D29, which is still the plan for milestone 1.
+
+**Considered.** A formula that installs the same tarball. Homebrew treats a
+formula with no bottle as a build from source and checks the developer tools
+first. On the development Mac, with Homebrew 7.0.12, macOS 27.0.1 and
+Xcode 26.3, it refused with "Your Xcode (26.3) is too outdated". A cask
+installs with no such check.
+
+A formula with bottles built in CI. Homebrew's documentation sends prebuilt
+software to casks, and a bottle would have to hold the sandbox disk
+template, which is 8 GiB of mostly holes. Not tried.
+
+Shipping the Alpine root image inside the tarball. It is 5.5 MB and would
+save the download. It would also make each release a redistribution of
+Alpine's packages, some of them under the GPL, with the duties D29 lists for
+libkrunfw.
+
+Bundling libkrun and libkrunfw, as D29 decides. That needs a kernel build in
+CI, which does not exist.
+
+**Why.** The owner wants an install a user can run in one command. Homebrew
+has libkrun 1.19.8 and libkrunfw 5.6.4, the versions milestone 0 was tested
+with.
+
+**Cost.** Homebrew upgrades libkrun without a pin, which is the reason D29
+gives for bundling.
+
+The release is signed ad hoc and Apple has not notarized it. Homebrew gives
+every file a cask downloads the quarantine attribute, and macOS refuses to
+run such a file unless it is notarized, so the cask's first step removes the
+attribute from the release's files. Homebrew's own documentation calls that
+a bypass and does not accept it in its official taps. A user trusts the tap
+and the checksum in the cask, as with a formula from any tap.
+
+A developer builds the release by hand on a Mac. No CI builds it and nothing
+signs the checksum.
+
+The install needs Alpine's download server. If that server is down, the
+install fails.
+
+It was installed and run on the Mac that built it, and on no other. D29's
+open question, whether a shim signed on one Mac runs on a second, is still
+open.
+
+`brew upgrade` replaces the directory sandboxes run from. What that does to
+a command that is running at the time is untested.
+
+**Revisit if.** The owner has a Developer ID. The release is then signed and
+notarized, and the cask drops the step that removes the quarantine
+attribute. Also when milestone 1's release exists, which replaces this one.

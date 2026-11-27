@@ -80,8 +80,8 @@ exist. One is the milestone 0 spike. The other is an interim `enclo`
 command built on it, with `enclo setup` and an MCP server, which has no
 daemon and differs from the design. The
 [roadmap](08-roadmap.md#the-interim-command) says what the interim command
-does and how it was checked, and D32 in the decision log says why it was
-built.
+does and how it was checked. In the decision log, D32 says why it was built
+and D33 how it is installed with Homebrew.
 
 Numbers, such as boot times and per-sandbox overhead, are targets or guesses
 unless they say they were measured. Milestone 0 in the

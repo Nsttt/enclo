@@ -2,7 +2,8 @@
 
 This page is for building enclo from a clone and for working on the pieces
 under the `enclo` command. The [README](../README.md) has the short path for
-someone who wants sandboxes in their agent harness. Here you find the build
+someone who wants sandboxes in their agent harness, which on a Mac is a
+Homebrew install with no build. Here you find the build
 on macOS and on each Linux distribution tested, what to check on Linux,
 running `enclo-shim` by hand with a spec file, the other commands, testing
 on another architecture, and the repository layout.
@@ -225,6 +226,47 @@ after it. The shim also exits with 1 when the spec does not load or the guest
 does not boot. It exits with 2 for a usage error, and with 3 when the guest
 shut down or restarted by itself before the run was over.
 
+## Making a release
+
+A release is one tarball for macOS arm64, and the Homebrew cask in the
+[tap](https://github.com/Nsttt/homebrew-enclo) installs it.
+
+```
+scripts/release.sh
+```
+
+The script refuses a tree with uncommitted changes. It builds everything
+with the build machine's paths taken out of the binaries, checks that the
+shim is signed with the hypervisor entitlement and loads libkrun from
+`/opt/homebrew/opt/libkrun`, and writes
+`target/dist/enclo-<version>-darwin-arm64.tar.gz`. The version is the
+workspace's, in `Cargo.toml`. It uploads nothing.
+
+| In the tarball | What it is |
+| --- | --- |
+| `bin/enclo` | The `enclo` command |
+| `libexec/enclo/enclo-shim` | The shim, signed ad hoc with the hypervisor entitlement |
+| `libexec/enclo/system.erofs` | The guest agent |
+| `libexec/enclo/mkimage.sh` | Builds the two images below on the machine that installs |
+| `LICENSE`, `VERSION` | The licence, and the version with the commit it was built from |
+
+The tarball holds enclo's own code and no part of Alpine or libkrun. The
+cask depends on Homebrew's `libkrun`, `erofs-utils` and `e2fsprogs`, and its
+install step runs `mkimage.sh all`, which downloads Alpine's minirootfs from
+Alpine, checks it against the checksum pinned in the script, and leaves
+`rootfs.erofs` and `sandbox-template.ext4` beside the shim. `enclo` finds
+that directory because it sits at `../libexec/enclo` from the real path of
+its own binary. That lookup comes after `ENCLO_DIST` and before
+`~/.enclo/dist/current`.
+
+To publish a version: change `version` in `Cargo.toml`, commit, run the
+script, upload the tarball as a release asset, and put the new `version`
+and `sha256` in `Casks/enclo.rb` in the tap.
+
+This is not the release the [design](design/06-operations.md#what-a-release-holds)
+describes, which bundles its own libkrun and is signed by CI. D33 in the
+[decision log](design/09-decisions.md) says why this one came first.
+
 ## Commands
 
 The pieces of `make m0` and of `make install`, the tests, and the
@@ -237,6 +279,8 @@ measurements:
 | `make cli` | Builds `target/release/enclo`, the `enclo` command |
 | `make install` | Builds the guest images, the shim and the `enclo` command, and installs them under `ENCLO_HOME`. Safe to run again |
 | `make uninstall` | Removes what `make install` wrote and nothing else. Sandboxes stay |
+| `guest/mkimage.sh all MKFS_EROFS MKE2FS DIR` | Downloads the pinned Alpine tarball and leaves `rootfs.erofs` and `sandbox-template.ext4` in `DIR`. `make guest` and the Homebrew install both build those two images with this script |
+| `scripts/release.sh` | macOS arm64 only. Builds `target/dist/enclo-<version>-darwin-arm64.tar.gz` from a clean tree and prints its SHA-256. [Making a release](#making-a-release) has the rest |
 | `./target/release/enclo-shim run examples/m0/spec.json` | Boots the spec. It needs a writable disk at `guest/out/upper.ext4`, which is a copy of the template |
 | `make test` | Unit tests, and the network stack's end-to-end tests, which need no VM |
 | `make e2e` | End to end tests of the `enclo` command and of its MCP server, `scripts/e2e-cli.sh` and `scripts/e2e-mcp.py`. They install into a temporary `ENCLO_HOME` and boot real VMs, so they need a machine that can, and a network. The second needs `python3` and takes a minute and a half |
@@ -285,12 +329,13 @@ crates/
   enclo-net     the userspace network stack
   enclo-proto   the protocol between shim and agent
   enclo-agent   guest init, a static Linux binary
-guest/          builds the guest disk images
+guest/          builds the guest disk images. `mkimage.sh` is the part a
+                release carries
 examples/       spec files
-scripts/        the installer behind `make install`, the end to end tests
-                of the command and its MCP server, the exit test, the
-                benchmarks, macOS signing, remote runs, the libkrun
-                installer, the Seatbelt spike
+scripts/        the installer behind `make install`, the release build,
+                the end to end tests of the command and its MCP server,
+                the exit test, the benchmarks, macOS signing, remote runs,
+                the libkrun installer, the Seatbelt spike
 packaging/      the macOS entitlements file, for now
 docs/           this page, and the design documents in docs/design
 ```
