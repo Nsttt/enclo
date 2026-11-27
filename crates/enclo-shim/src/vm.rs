@@ -145,12 +145,15 @@ pub fn run(start: Instant, spec_path: &Path) -> Result<Infallible> {
         Ok(never) => match never {},
         Err(err) => err,
     };
-    let hint = if cfg!(target_os = "macos") {
+    let hint = if err.explains_itself() {
+        ""
+    } else if cfg!(target_os = "macos") {
         ". On macOS this is what an unsigned binary looks like: Hypervisor.framework \
          refuses to create a VM without the hypervisor entitlement. \
          Run scripts/sign-macos.sh on this binary"
     } else {
-        ". Check that /dev/kvm exists and that this user may open it"
+        // libkrun returns a number and prints its reason, so point at that.
+        ". libkrun's own messages are above, and ENCLO_KRUN_LOG=debug shows more of them"
     };
     Err(anyhow::Error::new(err).context(format!("the VM did not start{hint}")))
 }

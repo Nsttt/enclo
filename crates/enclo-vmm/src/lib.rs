@@ -164,6 +164,12 @@ pub struct Error {
 }
 
 impl Error {
+    /// Whether the message already says what to do about it. When it does
+    /// not, the only other account is the one libkrun printed.
+    pub fn explains_itself(&self) -> bool {
+        self.detail.is_some()
+    }
+
     fn invalid(call: &'static str, detail: impl Into<String>) -> Self {
         Error {
             call,
@@ -222,29 +228,8 @@ fn pointer_array(strings: &[CString]) -> Vec<*const c_char> {
 /// On success this never returns: libkrun ends the process when the guest
 /// stops. It returns only if configuration or boot fails.
 pub fn enter(config: VmConfig) -> Result<Infallible, Error> {
-    if config.disks.is_empty() {
-        return Err(Error::invalid("configure", "a VM needs at least one disk"));
-    }
-    if config.init.args.len() >= KRUN_MAX_ARGS || config.init.env.len() + 1 >= KRUN_MAX_ARGS {
-        return Err(Error::invalid("configure", "too many init arguments"));
-    }
-    // Everything on the kernel command line is split on spaces and quotes by
-    // the guest kernel, so reject values that would change its meaning.
-    for value in config
-        .init
-        .args
-        .iter()
-        .chain(&config.init.env)
-        .chain([&config.init.path, &config.root.device, &config.root.fstype])
-        .chain(&config.root.options)
-    {
-        if value.is_empty() || value.contains(['"', ' ', '\n', '\t']) {
-            return Err(Error::invalid(
-                "configure",
-                format!("{value:?} cannot be passed on the kernel command line"),
-            ));
-        }
-    }
+    validate(&config)?;
+    check_hypervisor()?;
 
     // SAFETY: every call below passes pointers to NUL-terminated strings or
     // arrays that outlive the call. libkrun copies what it keeps.
@@ -260,6 +245,124 @@ pub fn enter(config: VmConfig) -> Result<Infallible, Error> {
         ffi::krun_free_ctx(ctx);
         result
     }
+}
+
+/// How many bytes of the kernel command line the init arguments and
+/// environment may take, and how many entries of each there may be.
+///
+/// The guest kernel reads 2048 bytes of command line. libkrun's own text and,
+/// on x86-64, one entry for every device come first, so what is left for init
+/// is about 1400 bytes there. Past the limit an x86-64 guest silently loses
+/// the end of the line, devices included, and on arm64 libkrun aborts. The
+/// kernel also gives up above 32 arguments or 32 variables, some of which
+/// libkrun uses itself. Anything bigger belongs in the agent's configure
+/// message.
+const INIT_CMDLINE_BYTES: usize = 1024;
+const INIT_MAX_ENTRIES: usize = 16;
+
+/// On x86-64, libkrun puts the devices at 3328 MiB, and guest memory up to
+/// that size goes below them. It places that memory after the kernel image,
+/// though, so the last few dozen MiB of a size just under 3328 land on top of
+/// the devices. No device answers and the guest reboots without printing a
+/// line. Measured with libkrun 1.19.8 and libkrunfw 5.6.4: 3289 MiB boots,
+/// 3290 to 3328 do not, 3329 does. The margin below allows for a larger
+/// kernel image.
+const X86_64_DEVICE_WINDOW_MIB: u32 = 3328;
+const X86_64_DEVICE_WINDOW_MARGIN_MIB: u32 = 256;
+
+fn memory_fits(memory_mib: u32, x86_64: bool) -> bool {
+    let unusable =
+        (X86_64_DEVICE_WINDOW_MIB - X86_64_DEVICE_WINDOW_MARGIN_MIB + 1)..=X86_64_DEVICE_WINDOW_MIB;
+    !(x86_64 && unusable.contains(&memory_mib))
+}
+
+/// Refuses a configuration that libkrun would accept and then fail on in a
+/// way that is hard to read.
+fn validate(config: &VmConfig) -> Result<(), Error> {
+    if config.disks.is_empty() {
+        return Err(Error::invalid("configure", "a VM needs at least one disk"));
+    }
+    if !memory_fits(config.memory_mib, cfg!(target_arch = "x86_64")) {
+        return Err(Error::invalid(
+            "configure",
+            format!(
+                "{} MiB of memory is refused on x86-64: a size just under {} MiB puts guest \
+                 memory over the devices, and {} to {} MiB is kept clear as a margin. Use {} \
+                 MiB or less, or {} MiB and up",
+                config.memory_mib,
+                X86_64_DEVICE_WINDOW_MIB,
+                X86_64_DEVICE_WINDOW_MIB - X86_64_DEVICE_WINDOW_MARGIN_MIB + 1,
+                X86_64_DEVICE_WINDOW_MIB,
+                X86_64_DEVICE_WINDOW_MIB - X86_64_DEVICE_WINDOW_MARGIN_MIB,
+                X86_64_DEVICE_WINDOW_MIB + 1,
+            ),
+        ));
+    }
+
+    let init = &config.init;
+    if init.args.len() > INIT_MAX_ENTRIES || init.env.len() > INIT_MAX_ENTRIES {
+        return Err(Error::invalid(
+            "configure",
+            format!("init takes at most {INIT_MAX_ENTRIES} arguments and as many variables"),
+        ));
+    }
+    // Each entry costs its bytes, quotes around it, and a separator.
+    let init_bytes: usize = init.args.iter().chain(&init.env).map(|v| v.len() + 3).sum();
+    if init_bytes > INIT_CMDLINE_BYTES {
+        return Err(Error::invalid(
+            "configure",
+            format!(
+                "init arguments and environment take {init_bytes} bytes of the kernel command \
+                 line, and {INIT_CMDLINE_BYTES} is the most that fits"
+            ),
+        ));
+    }
+    // Everything on the kernel command line is split on spaces and quotes by
+    // the guest kernel, and libkrun aborts on anything that is not printable
+    // ASCII, so reject values that would change its meaning or end the
+    // process.
+    for value in init
+        .args
+        .iter()
+        .chain(&init.env)
+        .chain([&init.path, &config.root.device, &config.root.fstype])
+        .chain(&config.root.options)
+    {
+        let plain = value.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+        if value.is_empty() || !plain {
+            return Err(Error::invalid(
+                "configure",
+                format!("{value:?} cannot be passed on the kernel command line"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that this process may create a VM, where that can be known before
+/// libkrun is asked to.
+///
+/// On Linux, libkrun panics when it cannot open `/dev/kvm`, and a panic
+/// inside its C entry point aborts the process. Opening the device first
+/// turns that into an error that says what is wrong.
+fn check_hypervisor() -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    if let Err(err) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+    {
+        return Err(Error {
+            call: "opening /dev/kvm",
+            errno: err.raw_os_error().unwrap_or(libc::EIO),
+            detail: Some(
+                "KVM is missing on this host, or this user may not use it, which on \
+                 most distributions takes membership of the kvm group"
+                    .to_owned(),
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -368,11 +471,18 @@ unsafe fn configure_and_start(ctx: u32, config: VmConfig) -> Result<Infallible, 
         )?;
 
         let rc = ffi::krun_start_enter(ctx);
-        // Reaching this line means the VM never started.
+        // Reaching this line means the VM never started. libkrun prints its
+        // own reason to stderr and returns only a number. One of them has a
+        // single cause worth naming.
+        let detail = (rc == -libc::ENOENT).then(|| {
+            "libkrun could not load libkrunfw, the library that holds the guest kernel. \
+             Is it installed where the dynamic loader looks?"
+                .to_owned()
+        });
         Err(Error {
             call: "krun_start_enter",
             errno: if rc < 0 { -rc } else { libc::EIO },
-            detail: None,
+            detail,
         })
     }
 }
@@ -389,6 +499,80 @@ mod tests {
         assert_eq!(pointers[0], strings[0].as_ptr());
         assert_eq!(pointers[1], strings[1].as_ptr());
         assert!(pointers[2..].iter().all(|p| p.is_null()));
+    }
+
+    fn config(memory_mib: u32, args: Vec<String>, env: Vec<String>) -> VmConfig {
+        VmConfig {
+            vcpus: 1,
+            memory_mib,
+            disks: vec![Disk {
+                id: "system".to_owned(),
+                path: "/nonexistent/system.erofs".into(),
+                read_only: true,
+            }],
+            root: RootDisk {
+                device: "/dev/vda".to_owned(),
+                fstype: "erofs".to_owned(),
+                options: Some("ro".to_owned()),
+            },
+            init: Init {
+                path: "/enclo-agent".to_owned(),
+                args,
+                env,
+            },
+            net: None,
+            vsock_ports: Vec::new(),
+            console_log: "console.log".into(),
+            log_level: LogLevel::Off,
+        }
+    }
+
+    #[test]
+    fn a_plain_configuration_is_valid() {
+        let env = vec!["MODE=test".to_owned()];
+        validate(&config(1024, vec!["--verbose".to_owned()], env)).unwrap();
+    }
+
+    #[test]
+    fn memory_just_under_the_x86_64_device_window_is_refused() {
+        // Measured: 3289 MiB boots, 3290 to 3328 do not, 3329 does.
+        for mib in [64, 1024, 3072, 3329, 4096, 16384] {
+            assert!(memory_fits(mib, true), "{mib}");
+        }
+        for mib in [3073, 3290, 3327, 3328] {
+            assert!(!memory_fits(mib, true), "{mib}");
+            // arm64 keeps its devices below guest memory.
+            assert!(memory_fits(mib, false), "{mib}");
+        }
+    }
+
+    #[test]
+    fn init_cannot_outgrow_the_kernel_command_line() {
+        let long = vec!["x".repeat(INIT_CMDLINE_BYTES)];
+        let err = validate(&config(1024, long, Vec::new())).unwrap_err();
+        assert!(err.to_string().contains("kernel command line"), "{err}");
+
+        let many = vec!["A=1".to_owned(); INIT_MAX_ENTRIES + 1];
+        let err = validate(&config(1024, Vec::new(), many)).unwrap_err();
+        assert!(err.to_string().contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn values_the_kernel_would_split_or_libkrun_would_abort_on_are_refused() {
+        for bad in [
+            "two words",
+            "quo\"te",
+            "tab\there",
+            "",
+            "caf\u{e9}",
+            "bell\u{7}",
+        ] {
+            let err = validate(&config(1024, vec![bad.to_owned()], Vec::new())).unwrap_err();
+            assert!(
+                err.to_string().contains("kernel command line"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]
