@@ -50,27 +50,37 @@ a different VMM behind the same `enclo-vmm` trait.
 
 ### Status
 
-The exit test passes on macOS arm64 and on Linux x86-64. `make m0` runs it
-from a clean checkout, and the [repository README](../../README.md) lists the
-prerequisites for each. Nothing found threatens the design, and the fallback
-VMM is not needed.
+The exit test passes on macOS arm64 and on Linux x86-64, both on bare metal.
+It also passes on Linux arm64, so far only in a VM under nested
+virtualization on Apple Silicon. `make m0` runs it from a clean checkout, and
+the [repository README](../../README.md) lists the prerequisites for each.
+Nothing found threatens the design, and the fallback VMM is not needed.
 
-Two machines produced the numbers below, both with libkrun 1.19 and a guest
-kernel from the Linux 6.12 series, in a release build. `scripts/m0-bench.py`
-reproduces every one of them.
+Two bare-metal machines produced the numbers in the table below, both with
+libkrun 1.19 and a guest kernel from the Linux 6.12 series, in a release
+build. `scripts/m0-bench.py` reproduces every one of them.
 
 - **macOS arm64.** An Apple M4 Max with macOS 26, libkrun 1.19.4 and libkrunfw
-  5.5.0, whose guest kernel is Linux 6.12.91. An M1 Max with libkrun 1.19.8
-  and libkrunfw 5.6.4 passes the exit test too.
+  5.5.0, whose guest kernel is Linux 6.12.91. An M1 Max with macOS 27.0.1 and
+  Homebrew's libkrun 1.19.8 and libkrunfw 5.6.4 passes the exit test too.
 - **Linux x86-64.** A Xeon E3-1245 v5 from 2015, bare metal, Debian 13 with a
-  6.17 kernel, libkrun 1.19.8 built from source and libkrunfw 5.6.4.
+  6.17 kernel, libkrun 1.19.8 built from source, libkrunfw 5.6.4 and
+  `erofs-utils` 1.8.6. Twenty more boots on 27 November 2026 gave a median
+  of 176.0 ms and 181.6 ms at the 90th percentile, which repeats the figure
+  in the table.
+
+A third host, a Linux arm64 VM under nested virtualization on Apple Silicon,
+ran the exit test and the boot benchmark. Its boot time is a nested one, so
+it has a row of its own in the table and a section of its own,
+[the Linux arm64 run](#the-linux-arm64-run).
 
 | Question | Answer | Detail |
 | --- | --- | --- |
 | Does `krun_set_root_disk_remount` boot a block root with our init? | Yes, on both. libkrun's own init still runs first, then execs ours as PID 1 | [Sandbox runtime](02-sandbox-runtime.md#boot-path) |
 | Does the stock libkrunfw kernel have EROFS, overlayfs, ext4? | Yes, all three built in, seen in running arm64 and x86-64 guests. No kernel build needed. EROFS has LZ4 only and needs 4 KiB blocks. The x86-64 kernel lacks squashfs and ext4 ACLs | [Storage](03-storage.md#what-the-guest-kernel-supports) |
 | Does virtio-net over a socket pair into smoltcp carry real traffic? | Yes. On macOS, 1.4 GB/s each way to a server on the host, and about three quarters of the host's own rate on a 395 MB download over the internet. 350 MB/s down and 260 MB/s up on the older Linux machine, with the kernel's stock limit on socket buffers | [Networking](04-networking.md#measured) |
-| How long from process start to the agent's hello? | 91 ms median on the M4 Max, 101 ms at the 90th percentile. 176 ms median on the Xeon, 183 ms at the 90th percentile. 50 boots each, bare metal only | [Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) |
+| How long from process start to the agent's hello? | 91 ms median on the M4 Max, 101 ms at the 90th percentile. 176 ms median on the Xeon, 183 ms at the 90th percentile. 50 boots each, both on bare metal | [Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) |
+| And under nested virtualization? | One kind is measured. On a Linux arm64 VM run by Virtualization.framework on an Apple M4 Max, 1392.8 ms median and 1414.2 ms at the 90th percentile, over 20 boots. That is about fifteen times the 91 ms the same machine takes natively. KVM inside KVM on x86-64 is not measured | [The Linux arm64 run](#the-linux-arm64-run) |
 | Does the same code boot on Apple Silicon? | Yes, once the binary is signed with the hypervisor entitlement | [Operations](06-operations.md#macos-on-apple-silicon) |
 | Which system calls does a running VMM need? | 52 from the point where a filter can go on, and 31 of those once the guest is up | [Security](07-security.md#shim-confinement) |
 
@@ -111,18 +121,99 @@ machine over SSH, runs a command there, and brings the reports back, so a
 second architecture is one command away from the machine the code is written
 on. `scripts/install-libkrun.sh` installs libkrun where no package exists.
 
-Still owed:
+### The Linux arm64 run
 
-1. A boot time under nested virtualization. Both machines were bare metal.
-2. Linux arm64. In a Debian 13 container the README's steps build libkrun,
-   the guest images and the shim, and every unit test passes. A container has
-   no KVM, so no Linux arm64 host has booted a guest.
+A Linux arm64 host booted a guest for the first time on 27 November 2026,
+and it was not a bare-metal host. It was an Ubuntu 24.04.4 VM with a 6.8
+kernel, 4 vCPUs and 8 GB, run by Apple's Virtualization.framework with
+nested virtualization on an Apple M4 Max under macOS 27.2.1. `/dev/kvm`
+exists in that VM. It had libkrun 1.19.8 built by
+`scripts/install-libkrun.sh`, the published aarch64 binary of libkrunfw
+5.6.4, and Ubuntu's `erofs-utils` 1.7.1. `make m0` passed the exit test and
+`make test` passed its 49 tests. The shim carries `DT_RPATH` to the library
+directory there, as it does on x86-64. No bare-metal Linux arm64 machine has
+run any of this.
+
+`scripts/m0-bench.py boot --runs 20`, on that VM with nothing else running,
+gave the first boot time under nested virtualization. From the start of the
+VM process, the agent's hello came after a median of 1392.8 ms, with
+1414.2 ms at the 90th percentile, and the guest was ready after a median of
+1486.7 ms. [Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) has
+the steps.
+
+That is about 1.4 seconds against a target of 150 ms. The same M4 Max boots
+the same guest natively through Hypervisor.framework in 91 ms, so nesting
+cost about fifteen times there. The figure covers one kind of nesting, a KVM
+guest inside a Virtualization.framework VM on Apple Silicon. KVM inside KVM
+on x86-64, which is what a rented x86 server gives, is not measured, and
+this figure does not predict it. It does show that a nested host can miss
+the 150 ms target by more than a second. A user who deploys to a virtual
+machine cannot count on the bare-metal figures until their kind of nesting
+has been measured.
+
+On the same day the project was built and run on six distributions, all on
+Linux arm64 and all inside that VM. Ubuntu 24.04 is the VM itself. The other
+five each ran in their own container, started by nerdctl as root with
+`--device /dev/kvm`. All six passed the exit test and the 49 tests. The
+table says nothing about x86-64, where Debian 13 is the only distribution
+that has run, and nothing about bare metal.
+
+| Distribution | glibc | `erofs-utils` | libkrun and libkrunfw | What it took beyond the README's steps |
+| --- | --- | --- | --- | --- |
+| Fedora 43 | 2.42 | 1.9.4 | Fedora's packages, libkrun 1.19.8 and libkrunfw 5.6.2 | Nothing. `dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl` was enough, with no `install-libkrun.sh` and no `LIBKRUN_LIB_DIR`. Fedora's libkrun has the block and network device functions. The install pulls about 130 packages, 633 MiB on a minimal system, because Fedora builds libkrun with GPU and sound support |
+| Debian 13 | 2.41 | 1.8.6 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The Rust target is `aarch64-unknown-linux-musl`, which the README's target line picks from `uname -m` |
+| Ubuntu 24.04, the VM itself | 2.39 | 1.7.1 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The same Rust target, and the README's apt line worked as written |
+| openSUSE Tumbleweed | 2.44 | 1.9.4 | openSUSE's packages, libkrun 1.19.7 and libkrunfw 5.5.0 | `zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl`. openSUSE installs `mkfs.erofs` in `/usr/sbin` and keeps that off a regular user's `PATH`, so `guest/build.sh` looks there and in `/sbin` too. That lookup was checked as a non-root user |
+| Debian 12 | 2.36 | 1.5 packaged, which is too old. 1.8.6 built from source | `install-libkrun.sh`, 1.19.8 and 5.6.4 | `erofs-utils` built from source. bookworm-backports has no newer package and the Debian 13 package does not install. The rest works with Debian 12's gcc 12.2 and libclang 14 |
+| Ubuntu 22.04 | 2.35 | 1.4 packaged, which is too old. 1.8.6 and 1.9.4 built from source | `install-libkrun.sh`, 1.19.8 and 5.6.4 | `erofs-utils` built from source. The rest works with gcc 11.4 and libclang 14 |
+
+A source build of `erofs-utils` needs zlib. Without it `mkfs.erofs` builds
+and then cannot read a `.tar.gz`, and `guest/build.sh` refuses such a binary
+and says why.
+
+The five containers booted while other builds ran in the same VM, so their
+boot times do not compare with each other or with the figure above. Medians
+of ten boots ranged from 1.30 to 1.62 s.
+
+Those five are also the first guests booted from inside a container. A guest
+boots there when the container is started with the KVM device and the
+process is root. Inside the containers the device's group ID was 994 with no
+group name, so the README's "join the kvm group" does not carry over to a
+container as written. Nobody tested a non-root user against that, with one
+exception. On Fedora the package install changed `/dev/kvm` inside the
+container to mode 0666, through Fedora's udev and tmpfiles rules, and an
+unprivileged user with no extra groups then booted the guest. Per-sandbox
+cgroups inside a container are still untested.
+
+Not tested:
+
+- Bare-metal Linux arm64.
+- x86-64 on any distribution other than Debian 13.
+- KVM nested inside KVM on x86-64, and any rented server.
+- A non-root user on most distributions, and inside a container on all but
+  Fedora.
+- `scripts/install-libkrun.sh` on Fedora and openSUSE, where the
+  distribution's packages were used.
+- Windows and Intel Macs. Neither is supported. libkrun on macOS runs on
+  Apple Silicon only, and the owner has said Windows is to be decided
+  later.
+
+### Still owed
+
+1. A boot time for KVM inside KVM on x86-64. The one nested boot time so far
+   comes from Linux arm64 in a VM on Apple Silicon, and it does not stand in
+   for this one.
+2. A guest booted on a bare-metal Linux arm64 host. Every Linux arm64 boot
+   so far ran in a VM under nested virtualization.
 3. The network benchmark on a Linux host with larger socket buffers, to
    compare like with like. See [Networking](04-networking.md#measured).
 
 [Milestone 2](#milestone-2-deploy) takes the first two, because deploy
 installs on rented machines, many of them virtual. Linux arm64 is not a
-deploy target until a real host has booted a guest.
+deploy target. Whether a guest booted in a VM under nested virtualization is
+enough to make it one is the owner's call, listed under
+[awaiting the owner](#awaiting-the-owner). Until the owner decides, the
+bare-metal run is what is owed.
 
 Every boot time and throughput figure above was measured with the network
 stack inside the process that runs the VM.
@@ -338,9 +429,11 @@ becomes a release platform, with the confinement these documents describe.
   refuses guest memory from 3073 to 3328 MiB, a size the Mac accepts.
   Admission returns that as an API error, and no computed default lands in
   the range.
-- **What milestone 0 still owes.** A boot time under nested virtualization.
-  A guest booted on a real Linux arm64 host, before arm64 becomes a deploy
-  target. Until then Linux arm64 is untested.
+- **What milestone 0 still owes.** A boot time for KVM inside KVM on x86-64,
+  which is what a rented x86 server gives. The one nested figure so far is
+  about 1.4 seconds, from a Linux arm64 VM on Apple Silicon. And a guest
+  booted on a bare-metal Linux arm64 host, before arm64 becomes a deploy
+  target. Linux arm64 has booted a guest only in that VM.
 - **A tested list of hosts.** Providers and plans that expose `/dev/kvm`,
   each checked by deploying to it, before deploy is advertised.
 
@@ -393,10 +486,16 @@ this milestone, as a second deploy path. Nothing of it is built before then.
 It would need no root installer and no glibc baseline, and a URL plus a
 token works from CI. Recreating the container ends every sandbox in it,
 which breaks the upgrade rule on that path, and it needs a network listener,
-so it waits for the tokens above. Three things about it are untested. Enclo
-has never booted a guest inside a container. Opening `/dev/kvm` as a
-non-root container user depends on a group ID that differs per host. Nobody
-has tried per-sandbox cgroups inside a container. D26 has the full account.
+so it waits for the tokens above. Of three open points about it, one is
+answered. A guest boots inside a container when the container is started
+with the KVM device and the process is root, which five distributions'
+containers showed on Linux arm64, inside a VM under nested virtualization.
+Opening `/dev/kvm` as a non-root container user worked once, on Fedora,
+where the package install set the device to mode 0666. Elsewhere it depends
+on a group ID, and nobody tried it. Nobody has tried per-sandbox cgroups
+inside a container.
+[The Linux arm64 run](#the-linux-arm64-run) has what was seen, and D26 has
+the full account.
 
 **Exit test.** Someone who has never seen the project completes the local
 quickstart on a Mac, runs `enclo deploy` against a fresh Linux host, and has
@@ -463,7 +562,8 @@ Ordered by how often people are likely to ask.
 
 | Risk | Likelihood | What we do |
 | --- | --- | --- |
-| libkrun cannot boot the layout we want | Low. It boots on macOS arm64 and on Linux x86-64. Linux arm64 is untested | Boot it on a real Linux arm64 host before arm64 becomes a deploy target, in milestone 2 or later. Milestone 6 needs it at the latest. The VMM sits behind one crate |
+| libkrun cannot boot the layout we want | Low. It boots on macOS arm64 and on Linux x86-64, both on bare metal, and on Linux arm64 in a VM under nested virtualization on Apple Silicon. No bare-metal Linux arm64 machine has run it | Boot it on a bare-metal Linux arm64 host before arm64 becomes a deploy target, in milestone 2 or later. Milestone 6 needs it at the latest. The VMM sits behind one crate |
+| A deployed host that is itself a VM boots guests far slower than the targets | Unknown for KVM inside KVM on x86-64, which is not measured. The one nested host measured, a Linux arm64 VM on Apple Silicon, took 1392.8 ms to the agent's hello against a 150 ms target | Milestone 2 measures KVM inside KVM, which milestone 0 still owes. Until then the boot figures in these documents are bare-metal figures and say so |
 | libkrun's C API keeps changing | High. Main already differs from 1.19 | Pin a release. One crate touches it. Releases carry the project's own build, so a Homebrew upgrade of libkrun cannot change the library under the shim |
 | We end up maintaining a libkrunfw kernel fork | Low. The stock kernel has every filesystem we need | Accept it if a later feature needs one. Keep the config small and rebase on upstream releases |
 | The project becomes the distributor of libkrun and libkrunfw | Certain from milestone 1, if the owner confirms bundling | A release CI job that builds a Linux kernel, since upstream publishes no macOS binary of libkrunfw. A source bundle with each release. Upstream security fixes tracked and shipped. A licence check by someone qualified before the first public artifact |
@@ -525,7 +625,12 @@ These need an answer before the milestone that depends on them.
 12. Can a hosted Apple Silicon CI runner boot a VM? Unverified. If not, the
     VM tests need a self-hosted Mac. Milestone 1.
 13. Does one Linux tarball run across the distributions we name, given the
-    glibc version each ships? Unverified. Milestone 2.
+    glibc version each ships? Unverified. A build from source passed the
+    exit test on each of them on Linux arm64, in one VM under nested
+    virtualization and in containers inside it, with glibc as old as 2.35
+    on Ubuntu 22.04. That says nothing about one binary carried between
+    them. [The Linux arm64 run](#the-linux-arm64-run) has the versions.
+    Milestone 2.
 14. How does deploy get root on a host where sudo asks for a password?
     `scripts/remote-run.sh` asks for a terminal for this. Milestone 2.
 15. How many API connections can share one SSH connection before sshd
@@ -539,8 +644,12 @@ These need an answer before the milestone that depends on them.
     size, a bundled `mke2fs`, or growing the filesystem in the guest?
     Milestone 3.
 18. Does a guest boot inside a container, with `/dev/kvm` opened by a
-    non-root user and a cgroup per sandbox? Never tried. Milestone 3, before
-    the container image is more than a candidate.
+    non-root user and a cgroup per sandbox? In part. It boots as root when
+    the container is started with the KVM device, seen on Linux arm64 in
+    five distributions' containers. A non-root user booted one once, on
+    Fedora, where the package install set the device to mode 0666. No other
+    non-root case was tried, and a cgroup per sandbox never was. Milestone
+    3, before the container image is more than a candidate.
 19. How does the supervisor notice that the host slept, on each platform, so
     it can send the agent the time? Not designed, and no test has put a host
     to sleep under a running guest. Milestone 1.
@@ -588,6 +697,9 @@ The documents assume an answer to each of these. None is a decision yet.
 8. What are the product name, the Homebrew tap and the release host? "Enclo"
    is a working name. The first published artifact fixes all three on users'
    machines and in their harness configuration.
+9. Does a guest booted in a VM under nested virtualization make Linux arm64
+   a deploy target? Assumed no. The only Linux arm64 boots ran in a VM on
+   Apple Silicon, and these documents count a bare-metal run as still owed.
 
 ## Project practices
 

@@ -164,9 +164,11 @@ Where the daemon runs depends on the context.
 - **Deployed host.** One daemon per machine, running as the systemd unit
   `enclod` that `enclo deploy` wrote. It is the only long-lived process the
   operator manages. The target is Linux x86-64 with KVM, in milestone 2.
-  Linux arm64 stays untested until a real host boots a guest. A user on a
-  deployed host who cannot open the system socket gets an error that names
-  the fix. A client never starts a per-user daemon beside a system one.
+  Linux arm64 is not a deploy target. It has booted a guest only in a VM
+  under nested virtualization on Apple Silicon, and a bare-metal run is
+  still owed. A user on a deployed host who cannot open the system socket
+  gets an error that names the fix. A client never starts a per-user daemon
+  beside a system one.
 
 D24 in the [decision log](09-decisions.md) records why local use is the same
 daemon and not a library inside the caller.

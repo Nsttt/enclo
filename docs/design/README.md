@@ -80,9 +80,12 @@ releases. Only the milestone 0 spike exists.
 Numbers, such as boot times and per-sandbox overhead, are targets or guesses
 unless they say they were measured. Milestone 0 in the
 [roadmap](08-roadmap.md#status) replaced the most important guesses with
-measurements on macOS arm64 and Linux x86-64. Each measured number names the
-machine it came from, and `scripts/m0-bench.py` reproduces it. The roadmap
-lists what is still owed.
+measurements on macOS arm64 and Linux x86-64, both on bare metal. It also
+has one boot time from Linux arm64, taken in a VM under nested
+virtualization on Apple Silicon. No bare-metal Linux arm64 machine has
+booted a guest. Each measured number names the machine it came from, and
+`scripts/m0-bench.py` reproduces it. The roadmap lists what is still owed
+and what was not tested.
 
 Those measurements were taken with the network stack inside the process that
 links libkrun, which is how the milestone 0 shim is built. The design puts the

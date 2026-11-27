@@ -388,8 +388,9 @@ while editing. A copy and the exit test take about three seconds when
 nothing needs rebuilding.
 
 **Cost.** It needs a machine. CI needs a KVM runner for Linux x86-64 from
-milestone 2 anyway, and one for Linux arm64 once that architecture has booted
-a guest on a real host.
+milestone 2 anyway, and one for Linux arm64 once a bare-metal host of that
+architecture has booted a guest. So far Linux arm64 has booted one only in a
+VM under nested virtualization on Apple Silicon.
 
 **Revisit if.** Nested virtualization becomes common on the machines
 contributors have, so the second architecture can run in a local VM.
@@ -538,10 +539,18 @@ binding to 127.0.0.1 by default and reaching the port through an SSH port
 forward, a mesh VPN address or a reverse proxy, each of which the user sets
 up.
 
-Three things about it are untested. Enclo has never booted a guest inside a
-container. Opening `/dev/kvm` as a non-root container user depends on a group
-ID that differs per host. Per-sandbox cgroups inside a container have not been
-tried.
+Of three open points about it, one is answered. A guest boots inside a
+container when the container is started with the KVM device and the process
+is root. That held on Linux arm64 in the containers of five distributions,
+run by nerdctl in a VM under nested virtualization on Apple Silicon. Opening
+`/dev/kvm` as a non-root container user is mostly untested. The device's
+group ID inside those containers was 994 with no group name, so joining the
+`kvm` group by name does not carry over. On Fedora the package install set
+the device to mode 0666 in the container, and an unprivileged user with no
+extra groups booted the guest. No other non-root case was tried. Per-sandbox
+cgroups inside a container have not been tried. None of those containers was
+the image this entry describes, since each built the project from source.
+The [roadmap](08-roadmap.md#the-linux-arm64-run) has the run.
 
 We also weighed deb and rpm packages. They need a build and a repository per
 distribution, and they leave the user to point a client at the host by hand.
@@ -562,22 +571,34 @@ The Linux release has a glibc baseline, and which distributions one build
 covers is not verified. The host needs systemd, cgroup v2 and `/dev/kvm`, and
 many rented servers have no `/dev/kvm`. Hetzner Cloud's documentation says
 nested virtualization is not possible on its cloud servers. AWS and Google
-Cloud offer it on some instance types, and only when it is switched on. Boot
-time under nested virtualization is still unmeasured.
+Cloud offer it on some instance types, and only when it is switched on.
+
+Boot time under nested virtualization is measured for one kind of nesting,
+and not the kind a rented x86 server gives. A Linux arm64 VM run by
+Virtualization.framework on an Apple M4 Max reached the agent's hello in a
+median of 1392.8 ms, about fifteen times the 91 ms the same machine takes
+without nesting, against a target of 150 ms. KVM inside KVM on x86-64 is
+still unmeasured. So a user who deploys to a virtual machine may get boots
+far slower than the bare-metal figures, and how much slower on a rented
+x86-64 VM is not known.
 
 systemd's manual advises against `KillMode=process`, because processes then
 escape the service manager. Here that escape is what keeps sandboxes alive
 across a daemon restart.
 
 **Revisit if.** Users turn up whose hosts give them no root, or run everything
-in containers. The compose path is the answer once its three untested points
-have been tried.
+in containers. The compose path is the answer once its two untested points
+have been tried, a non-root user beyond the one Fedora case and per-sandbox
+cgroups.
 
 ## D27. macOS on Apple Silicon is a shipped target
 
 **Decision.** macOS on Apple Silicon is a shipped target and the platform of
 milestone 1. Linux x86-64 with KVM is the deploy target and arrives in
-milestone 2. Linux arm64 stays untested until a real host has booted a guest.
+milestone 2. Linux arm64 is not a deploy target. It has booted a guest only
+in a VM under nested virtualization on Apple Silicon, and a bare-metal run
+is still owed. Whether the VM run is enough is the owner's call, and the
+[roadmap](08-roadmap.md#awaiting-the-owner) lists it.
 
 None of seccomp, Landlock, cgroups or the fence exists on macOS. Milestone 1
 opens with a time-boxed spike that boots libkrun under a deny-default Seatbelt
@@ -755,7 +776,10 @@ A sandbox gets the one disk size, whatever its workload needs.
 
 **Revisit if.** Upstream publishes a macOS build of libkrunfw, which removes
 the kernel build. Or libkrun's C API settles and distributions carry the
-versions we pin, so depending on them costs less than bundling.
+versions we pin, so depending on them costs less than bundling. On
+27 November 2026 Fedora 43 and openSUSE Tumbleweed packaged both libraries,
+and neither had the pinned pair of versions.
+[Operations](06-operations.md#what-a-release-holds) has what each carried.
 
 ## D30. The harness connects through a stdio command that holds no address and no secret
 

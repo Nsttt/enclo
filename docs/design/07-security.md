@@ -13,8 +13,9 @@ placement.
 | Local on Linux | Per user, started on demand | The logged-in user | Milestone 2 |
 | A deployed Linux host | `enclod` under systemd, installed by `enclo deploy` | The unprivileged `enclo` user | Milestone 2 |
 
-The deploy target is Linux x86-64 with KVM. Linux arm64 stays untested until
-a real host boots a guest.
+The deploy target is Linux x86-64 with KVM. Linux arm64 is not one. It has
+booted a guest only in a VM under nested virtualization on Apple Silicon,
+and a bare-metal run is still owed.
 
 Of the layers described here, milestone 0 built the VM boundary and the
 address check of the `public` policy. Everything else is an intention, and

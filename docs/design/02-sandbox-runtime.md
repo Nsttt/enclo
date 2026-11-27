@@ -221,9 +221,11 @@ links libkrun.
 
 ### Boot path
 
-Milestone 0 proved this path on macOS arm64 and on Linux x86-64. It is not
-quite the one these documents first assumed, because libkrun's own init
-cannot be skipped in the 1.19 release without also replacing it.
+Milestone 0 proved this path on macOS arm64 and on Linux x86-64. A Linux
+arm64 host boots through it too, so far only in a VM under nested
+virtualization on Apple Silicon. It is not quite the path these documents
+first assumed, because libkrun's own init cannot be skipped in the 1.19
+release without also replacing it.
 
 1. The kernel starts with a virtual virtio-fs root that libkrun creates. It
    holds one file, libkrun's init, and empty directories to mount on.
@@ -522,10 +524,12 @@ caller, and the caller is the one who can do something about it.
 The targets were set before any code existed. The measured columns are the
 median of 50 boots with 2 vCPUs and 1 GiB, from `scripts/m0-bench.py boot`.
 The macOS machine is an Apple M4 Max. The Linux machine is a Xeon E3-1245 v5
-from 2015 on bare metal, so it is the slow end of what a host is likely to be.
-Every figure in this section comes from the milestone 0 shim, where the
-network stack and libkrun share one process. The two-process shim starts a
-second process on this path and has to be measured again.
+from 2015 on bare metal, so it is the slow end of what a bare-metal host is
+likely to be. A host that is itself a VM is another matter, and the one
+measured so far has its own table below. Every figure in this section comes
+from the milestone 0 shim, where the network stack and libkrun share one
+process. The two-process shim starts a second process on this path and has
+to be measured again.
 
 | Step | Target | macOS arm64 | Linux x86-64 |
 | --- | --- | --- | --- |
@@ -550,6 +554,31 @@ size matters more. The guest was ready in 163 ms with one vCPU, 187 ms with
 two, 235 ms with four and 325 ms with eight, on a host with eight threads.
 With two vCPUs it was ready in 297 ms with 4 GiB and 342 ms with 8 GiB. Each
 of these is a single boot, not a median.
+
+Both measured columns above are bare metal. One boot time under nested
+virtualization exists, from 27 November 2026, and it stays out of that
+table. The host was an Ubuntu 24.04 VM with 4 vCPUs and 8 GB, run by
+Apple's Virtualization.framework with nested virtualization on the same M4
+Max, so the guest ran under KVM inside that VM. The figures are 20 boots
+from the same script, with nothing else running in the VM.
+
+| Step, on Linux arm64 under nested virtualization | Median of 20 boots |
+| --- | --- |
+| VM process start to agent hello | 1392.8 ms. 1414.2 ms at the 90th percentile, 1340.8 ms at the fastest and 1453.4 ms at the slowest |
+| VM process start to agent ready | 1486.7 ms |
+| Guest kernel start to the agent's main | 858.8 ms |
+| Mounting the overlay root, in the guest | 68.6 ms |
+| Configuring the network, in the guest | 19.4 ms |
+| Cloning the writable disk | 0.9 ms |
+
+Hello took about 1.4 seconds against the 150 ms target, about fifteen times
+the 91 ms the same machine needs without nesting. This is one kind of
+nesting, a KVM guest inside a Virtualization.framework VM on Apple Silicon.
+KVM inside KVM on x86-64, which is what a rented x86 server gives, is not
+measured, and no bare-metal Linux arm64 machine has booted a guest. For a
+user who deploys to a virtual machine, the bare-metal columns are not a
+promise. The one nested host measured missed the hello target by more than a
+second, and what KVM inside KVM costs is not known.
 
 One cost has no row. Under a per-user daemon, the first call after the daemon
 exited also pays for starting it. There is no target for that yet and no

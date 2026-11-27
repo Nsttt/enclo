@@ -4,10 +4,11 @@
 #
 #   scripts/install-libkrun.sh [prefix]
 #
-# Fedora 43 and later package both, and `dnf install libkrun-devel` should be
-# all it takes there. We have not run that. Debian and Ubuntu releases do not
-# package them, so this builds libkrun from its source release and unpacks
-# the libkrunfw binary its project publishes, which saves building a kernel.
+# Fedora 43 and openSUSE Tumbleweed package both. Their libkrun-devel package
+# was all it took there on arm64, in containers, and this script has not been
+# run on either. Debian and Ubuntu releases do not package them, so this
+# builds libkrun from its source release and unpacks the libkrunfw binary its
+# project publishes, which saves building a kernel.
 #
 # Both end up in <prefix>/lib64, with the header in <prefix>/include. The
 # default prefix is /usr/local, which needs root, and root needs cargo on its

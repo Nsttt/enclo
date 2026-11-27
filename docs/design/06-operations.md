@@ -56,13 +56,19 @@ limit to apply. `enclo doctor` says so.
 
 `enclo deploy` arrives in milestone 2. The host it installs onto needs:
 
-- Linux x86-64, kernel 5.15 or newer, with `/dev/kvm`. Linux arm64 stays
-  untested until a real arm64 host boots a guest, which milestone 0 still
-  owes. It is not a deploy target before that.
+- Linux x86-64, kernel 5.15 or newer, with `/dev/kvm`. Linux arm64 is not a
+  deploy target. An arm64 host has booted a guest only in a VM under nested
+  virtualization on Apple Silicon, and milestone 0 still owes a bare-metal
+  run.
 - systemd and cgroup v2.
 - glibc at or above the release baseline. The aim is one tarball that runs on
   Debian 12 and 13, Ubuntu 22.04 and 24.04, and Fedora. Nobody has checked
-  that.
+  that. A build from source has passed the milestone 0 exit test on each
+  of them, with Fedora 43 as the Fedora. That was on Linux arm64 only, in
+  one VM under nested virtualization and in containers inside it. The
+  oldest glibc among them was 2.35, on Ubuntu 22.04. That is not one
+  tarball carried between them. The
+  [roadmap](08-roadmap.md#the-linux-arm64-run) has the table.
 - `sh`, `tar` and `sha256sum`.
 - SSH access as root, or as a user with sudo. The first version has no
   rootless install.
@@ -80,8 +86,16 @@ That host runs a per-user daemon, with the limits of one.
 
 Many rented servers have no `/dev/kvm`, and a deploy to one of them ends at
 the preflight with the reason. The table below was read in each provider's
-documentation. None of it was run. Milestone 0 measured nothing under nested
-virtualization, since both of its machines were bare metal.
+documentation. None of it was run.
+
+Milestone 0 measured boot time on one nested host, and it was none of these
+providers. A Linux arm64 VM on an Apple M4 Max, run by
+Virtualization.framework, took about 1.4 seconds from process start to the
+agent's hello. The same machine takes 91 ms without nesting, and the target
+is 150 ms. KVM inside KVM on x86-64, which is what a rented x86 server
+gives, is not measured. So a guest on a rented VM may boot far slower than
+the bare-metal figures in these documents, and nobody knows yet by how
+much. The [roadmap](08-roadmap.md#the-linux-arm64-run) has the run.
 
 | Where | Nested virtualization |
 | --- | --- |
@@ -193,8 +207,12 @@ libkrunfw 5.6.4, the versions the milestone 0 Linux run used. Homebrew's core
 tap has both at those versions today, and a formula could depend on them the
 way krunkit's does. The release bundles its own builds for one reason.
 Homebrew upgrades libkrun without a pin, and libkrun's C API keeps changing.
-On Linux a release cannot count on a package at all. Debian 13 has none. D29
-in the [decision log](09-decisions.md) has the reasoning.
+On Linux a release cannot count on a package either. Debian 13 has none.
+Fedora 43 packages libkrun 1.19.8 with libkrunfw 5.6.2, and openSUSE
+Tumbleweed had 1.19.7 with 5.5.0 on 27 November 2026. Both pairs booted the
+milestone 0 guest on Linux arm64, in containers inside a VM under nested
+virtualization, and neither is the pair pinned here. D29 in the
+[decision log](09-decisions.md) has the reasoning.
 
 **What bundling costs in CI.** The libkrunfw project publishes no macOS
 binary. Release CI has to build `libkrunfw.5.dylib` itself, which means
@@ -584,14 +602,22 @@ What it costs:
   forward, a mesh VPN address or a reverse proxy, and each of those is
   something the user sets up.
 
-What is untested:
+What is tested and what is not. Everything tested here ran on Linux arm64,
+in containers started by nerdctl as root inside a VM under nested
+virtualization on Apple Silicon. Those containers built the project from
+source, so none of them is the image described above. The
+[roadmap](08-roadmap.md#the-linux-arm64-run) has the run.
 
-- Enclo has never booted a guest inside a container. The one container run
-  so far, on Linux arm64 in milestone 0, built the project and passed the
-  unit tests with no KVM.
-- Opening `/dev/kvm` as a non-root container user depends on a group ID that
-  differs per host.
-- Per-sandbox cgroups inside a container.
+- A guest boots inside a container when the container is started with the
+  KVM device and the process is root. That held in the containers of five
+  distributions.
+- Opening `/dev/kvm` as a non-root container user is mostly untested.
+  Inside the containers the device's group ID was 994 with no group name,
+  so joining the `kvm` group by name does not carry over. One non-root case
+  ran. On Fedora the package install changed the device to mode 0666 inside
+  the container, and an unprivileged user with no extra groups booted the
+  guest. Nobody tried a non-root user on any other distribution.
+- Per-sandbox cgroups inside a container are still untested.
 
 ## Configuration
 

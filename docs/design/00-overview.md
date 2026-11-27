@@ -88,7 +88,9 @@ commands. The design assumes that behavior.
    its own kernel, under KVM on Linux and Hypervisor.framework on Apple
    Silicon. macOS on Apple Silicon is a shipped target and the platform of
    milestone 1. Linux x86-64 with KVM is the deploy target and arrives in
-   milestone 2. Linux arm64 stays untested until a real host boots a guest.
+   milestone 2. Linux arm64 is not a deploy target. It has booted a guest
+   only in a VM under nested virtualization on Apple Silicon, and a
+   bare-metal run is still owed.
 4. **Operable by one person.** Locally there is nothing to operate. A deployed
    host is installed by `enclo deploy`, configured with files, upgraded in
    place, and watched through Prometheus metrics. A container image with a
