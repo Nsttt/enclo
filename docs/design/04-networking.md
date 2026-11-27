@@ -4,7 +4,9 @@ A sandbox runs code nobody has read. What that code can reach is the most
 important thing Enclo decides. This document describes the network path, the
 policy model, and the limits of each control.
 
-Diagram: [egress decision path](README.md#diagrams).
+Two flowcharts draw the egress decision path. One follows
+[a TCP connection](#the-checks-on-a-connection) and the other follows
+[a DNS query](#dns).
 
 ## Path of a packet
 
@@ -72,6 +74,67 @@ milestone 4.
 Because the guest's range exists only inside the supervisor, the stack never
 dials an address in it, under any policy. The same numbers on the host's side
 would be some unrelated machine.
+
+### The checks on a connection
+
+The flowchart follows one TCP connection from the guest's SYN to the
+supervisor's dial. Every check runs in the supervisor, and the supervisor
+opens no socket to the destination until the last check passes.
+[The floor](#the-floor), [the pin table](#dns) and
+[the three steps of a domain rule](#how-a-domain-rule-is-enforced) have their
+own sections below.
+
+```mermaid
+flowchart TD
+    guest(["Guest opens a<br/>TCP connection"])
+    vm["VM process<br/>libkrun passes the frame on"]
+    dest(["Destination"])
+    log[("Decision log")]
+
+    subgraph supervisor ["Supervisor process"]
+        floor{"Does the floor deny the<br/>address, or is it in the<br/>guest's own range?"}
+        policy{"Could any rule ever<br/>allow this address?"}
+        reset["Answer the SYN with<br/>a reset. The guest sees<br/>a refused connection"]
+        shake["Complete the handshake<br/>with the guest"]
+        tls{"Is it TLS under<br/>a domain rule?"}
+        sni{"Is the server name<br/>readable and allowed,<br/>and is the address<br/>pinned to it?"}
+        inspect{"Is the rule inspected?"}
+        mitm["Terminate TLS with a<br/>certificate from the<br/>per-sandbox CA and read<br/>the HTTP request"]
+        host{"Does Host or :authority<br/>equal the server name?"}
+        deny["Deny and dial nothing"]
+        relay["Open a real socket and<br/>copy bytes both ways"]
+        verified["Open a verified TLS<br/>connection and replace<br/>secret placeholders in<br/>the request headers"]
+        pins[("Pin table")]
+    end
+
+    guest -- "SYN on virtio-net" --> vm
+    vm -- "socket pair" --> floor
+    floor -- "yes" --> reset
+    floor -- "no" --> policy
+    policy -- "no" --> reset
+    policy -- "yes" --> shake
+    shake --> tls
+    tls -- "no" --> relay
+    tls -- "yes" --> sni
+    sni -- "no" --> deny
+    sni -- "yes" --> inspect
+    inspect -- "no" --> relay
+    inspect -- "yes" --> mitm
+    mitm --> host
+    host -- "no" --> deny
+    host -- "yes" --> verified
+    pins -. "pinned addresses" .-> policy
+    pins -. "pinned names" .-> sni
+    reset -- "denial record" --> log
+    deny -- "denial record" --> log
+    relay --> dest
+    verified --> dest
+```
+
+The flowchart leaves out ICMP echo, the rules for ports 53 and 853 that the
+[DNS](#dns) section states, the connection and bandwidth limits, and the
+[host fence](#the-host-fence), which works in the host kernel and not in the
+supervisor.
 
 ### How the link works
 
@@ -276,6 +339,47 @@ For each query the gateway:
 
 Step 3 is milestone 1 work. Steps 1 and 4 come with domain rules in
 milestone 4.
+
+The flowchart draws the rule about port 53 and then the four steps in order.
+The dotted path is the fallback that the next section describes.
+
+```mermaid
+flowchart TD
+    guest(["Guest sends a DNS<br/>query on port 53"])
+    upstream(["Configured upstream<br/>resolvers"])
+    system(["System resolvers"])
+
+    subgraph supervisor ["DNS gateway in the supervisor process"]
+        addr{"Is it addressed<br/>to the gateway?"}
+        name{"Does the policy<br/>allow the name?"}
+        refused["Denied"]
+        nx["Answer NXDOMAIN<br/>and log the denial"]
+        ask["Forward the query"]
+        range{"Does the answer point<br/>into a range the floor<br/>or the policy denies?"}
+        drop["Drop the answer"]
+        record["Record the name,<br/>the addresses and<br/>the time to live"]
+        pins[("Pin table")]
+        reply["Answer the guest"]
+    end
+
+    guest --> addr
+    addr -- "no" --> refused
+    addr -- "yes" --> name
+    name -- "no" --> nx
+    name -- "yes" --> ask
+    ask -- "query" --> upstream
+    ask -. "none answers,<br/>per-user daemon only" .-> system
+    upstream -- "answer" --> range
+    system -. "answer" .-> range
+    range -- "yes" --> drop
+    range -- "no" --> record
+    record --> pins
+    record --> reply
+```
+
+The flowchart leaves out DNS over TLS on port 853, which is denied. The pin
+table it fills is the one that
+[the checks on a connection](#the-checks-on-a-connection) read from.
 
 ### When the upstreams cannot be reached
 

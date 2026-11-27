@@ -3,8 +3,6 @@
 This document describes what a client sees: the resources, the HTTP API, who
 may do what, the database behind it, and the clients that ship with it.
 
-Diagram: [state store schema](README.md#diagrams).
-
 The API is the same wherever the daemon runs. On the user's own machine a
 per-user daemon serves it, and clients start that daemon on demand. On a
 deployed host the `enclod` systemd unit serves it. Both are the daemon role of
@@ -335,8 +333,8 @@ on purpose and shows up in a report.
 
 SQLite in WAL mode, one writer, in `state.db`. The file sits in the daemon's
 data directory, which is `~/.enclo/data` for a per-user daemon and
-`/var/lib/enclo` for a system one. The schema is in the diagram. The rules
-around it:
+`/var/lib/enclo` for a system one. [Schema](#schema) draws the tables. The
+rules around them:
 
 - The database records intent and last known state. The shim is the truth
   about whether a VM is alive. The reconciler closes the gap.
@@ -355,6 +353,149 @@ SQLite is enough because the write rate is low. A busy host creates a few
 sandboxes a second at most, and exec streams bypass the database. A multi-host
 future needs a controller with a networked database. Each node would keep its
 local file.
+
+### Schema
+
+Two diagrams draw the tables. The first shows scope, which is the project and
+the node a row belongs to. Each line from `project` is a `project_id` column,
+and each line from `node` is a `node_id` column.
+
+```mermaid
+erDiagram
+    project ||--o{ token : owns
+    project ||--o{ secret : owns
+    project |o..o{ network_policy : owns
+    project ||--o{ snapshot : owns
+    project ||--o{ event : logs
+    project ||--o{ sandbox : owns
+    project ||--o{ volume : owns
+    node ||--o{ sandbox : runs
+    node ||--o{ volume : holds
+    node ||--o{ image : caches
+
+    project {
+        text id PK
+        text name UK
+        text quotas "JSON"
+        text sandbox_defaults "JSON"
+    }
+    node {
+        text id PK
+        text name UK
+        text version
+        text capacity "JSON"
+    }
+```
+
+A dashed line is a key that can be empty, and a `network_policy` row with no
+project is an instance policy. `image` has no project, because all projects
+share the image cache. `exec` is not in this diagram. An exec belongs to a
+sandbox and reaches its project through it. One host has one `node` row. The
+`node_id` column is there so that a later controller can schedule across
+hosts, and [Architecture](01-architecture.md#what-multi-host-would-change)
+says what that would change. Only `project` and `node` show their columns
+here.
+
+The second diagram shows the other tables, the keys between them, and the
+columns that matter most. It lists `project_id` and `node_id` and does not
+draw their lines again.
+
+```mermaid
+erDiagram
+    image ||--o{ sandbox : boots
+    image ||--o{ snapshot : "sits under"
+    snapshot |o..o{ sandbox : seeds
+    network_policy ||--o{ sandbox : governs
+    token |o..o{ sandbox : created
+    token |o..o{ event : caused
+    sandbox ||--o{ exec : runs
+    sandbox }o..o{ volume : attaches
+
+    image {
+        text id PK
+        text node_id FK
+        text digest UK
+        text arch
+    }
+    snapshot {
+        text id PK
+        text project_id FK
+        text image_id FK
+        text name
+    }
+    network_policy {
+        text id PK
+        text project_id FK "empty for an instance policy"
+        text name
+        text default_action
+        text rules "JSON"
+    }
+    token {
+        text id PK
+        text project_id FK
+        text role
+        blob hash UK "SHA-256 of the token"
+        integer expires_at "optional"
+    }
+    sandbox {
+        text id PK
+        text project_id FK
+        text node_id FK
+        text image_id FK
+        text snapshot_id FK "optional"
+        text policy_id FK
+        text created_by FK "a token, optional"
+        text name "optional"
+        text state
+        text spec "JSON"
+        text shim_version
+        integer expires_at
+    }
+    exec {
+        text id PK
+        text sandbox_id FK
+        text argv "JSON"
+        text state
+        integer exit_code
+    }
+    volume {
+        text id PK
+        text project_id FK
+        text node_id FK
+        text name
+        integer size_bytes
+    }
+    event {
+        integer id PK
+        text project_id FK
+        text actor_token_id FK "optional"
+        text type
+        text resource_id
+        text detail "JSON"
+    }
+    secret {
+        text id PK
+        text project_id FK
+        text name
+        blob ciphertext
+        text hosts "JSON"
+    }
+```
+
+The dashed lines from `snapshot` and `token` are again keys that can be empty.
+A sandbox names a snapshot only if it was created from one. The two links to
+`token` can be empty, since a caller on a socket has no token. Nothing drawn
+here records which Unix user that caller was. `secret` has no line in this
+diagram, because a sandbox's spec refers to a secret by name.
+
+The dashed line between `sandbox` and `volume` is not a key on either table.
+A sandbox can attach more than one volume, and read-only attaches can share a
+volume, so one sandbox ID on the volume row could not hold them. The daemon
+records each attachment, and no table for that is drawn.
+
+Neither diagram lists every column. Most of what they leave out is timestamps
+and sizes. Neither draws a table for a template, which is a snapshot with a
+name and a default spec.
 
 ## Events
 

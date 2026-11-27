@@ -3,9 +3,9 @@
 This document covers one sandbox from boot to removal. It describes the shim,
 the guest agent, the protocol between them, and the lifecycle state machine.
 
-Diagrams: [lifecycle](README.md#diagrams) and
-[create and exec sequence](README.md#diagrams). The sequence diagram draws
-the shim as one participant. It is two processes, as the next section says.
+The state diagram is in the [lifecycle](#lifecycle) section. The create and
+exec sequence diagram is in the architecture document, under
+[Main flows](01-architecture.md#main-flows).
 
 ## The shim
 
@@ -394,7 +394,40 @@ server that failed to start.
 ## Lifecycle
 
 A sandbox is in exactly one state. The database holds it, and only the daemon
-changes it.
+changes it. The diagram shows the nine states and what moves a sandbox from
+one to the next. The table under it says what each state means.
+
+```mermaid
+stateDiagram-v2
+    [*] --> creating: create
+    creating --> running: agent ready
+    creating --> failed: failure
+    running --> paused: pause
+    paused --> running: resume
+    running --> stopping: stop or timeout
+    paused --> stopping: stop
+    running --> failed: shim died or host restarted
+    stopping --> stopped: guest exit or kill after grace period
+    stopping --> removing: ephemeral
+    stopped --> starting: start
+    stopped --> removing: remove or retention expiry
+    starting --> running: agent ready
+    starting --> failed: failure
+    failed --> starting: start if disks are intact
+    failed --> removing: remove
+    running --> removing: remove
+    paused --> removing: remove
+    removing --> removed: disks and directory deleted
+    removed --> [*]: row purged
+```
+
+The diagram is simpler than the rules below it. A host restart fails every
+row that should have a shim, and the arrow for it leaves `running` only.
+"Timeout" on the arrow out of `running` covers both the idle timeout and the
+hard time to live. The reconciler removes a sandbox that stopped at its time
+to live, and that removal has no arrow of its own. The table lists remove as
+a way out of `running` and `paused` without saying whether the sandbox passes
+through `stopping` first, so those two arrows go straight to `removing`.
 
 | State | Meaning | Leaves by |
 | --- | --- | --- |

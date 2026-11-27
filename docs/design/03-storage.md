@@ -3,7 +3,51 @@
 Enclo stores four kinds of thing on disk: image layers, root images, sandbox
 disks, and volumes. This document says how each is built, shared, and deleted.
 
-Diagram: [image and storage pipeline](README.md#diagrams).
+The diagram follows those files from a registry or the release to the block
+devices a guest sees. Dashed arrows are snapshots and volumes, which arrive
+later than the rest, in milestone 5.
+
+```mermaid
+flowchart TD
+    registry["OCI registry<br/>manifest, config<br/>and layer blobs"]
+    blobs["blobs/<br/>addressed by sha256"]
+    images["images/<br/>one EROFS root image<br/>per manifest digest"]
+    rel_alpine["Release<br/>Alpine root image, EROFS"]
+    rel_system["Release<br/>system image, EROFS"]
+    rel_template["Release<br/>disk template,<br/>compressed ext4"]
+    templates["templates/<br/>pre-formatted<br/>empty ext4 disk"]
+    upper["sandboxes/<br/>one writable upper.ext4<br/>per sandbox"]
+    volumes["volumes/<br/>named ext4 disks"]
+    snapshots["snapshots/<br/>frozen clones<br/>of a writable disk"]
+
+    subgraph guest_devices ["Guest"]
+        vda["vda, read-only<br/>system image, the agent<br/>runs from it as PID 1"]
+        vdb["vdb, read-only<br/>root image"]
+        vdc["vdc, read-write<br/>private to the sandbox"]
+        workload_root["Workload root<br/>overlayfs"]
+        extra["Further block devices<br/>mounted where<br/>the spec says"]
+    end
+
+    registry -->|"resolve the tag, pull,<br/>verify each digest"| blobs
+    blobs -->|"flatten with mkfs.erofs,<br/>publish by rename"| images
+    images -->|"shared by every sandbox<br/>of the image"| vdb
+    rel_alpine -->|"the root image for doctor<br/>and the smoke tests"| vdb
+    rel_system -->|"pinned when the sandbox<br/>is created"| vda
+    rel_template -->|"unpack on first need"| templates
+    templates -->|"clone on create, no mkfs"| upper
+    upper -->|"attached as"| vdc
+    vda -->|"the agent chroots each<br/>command into it"| workload_root
+    vdb -->|"lower layer"| workload_root
+    vdc -->|"upper and work directories"| workload_root
+    volumes -.->|"one writer at a time"| extra
+    upper -..->|"freeze, clone, thaw"| snapshots
+    snapshots -.->|"clone as the writable disk<br/>of a new sandbox"| upper
+```
+
+The boxes whose names end in a slash are directories from the
+[layout](#layout) below. The diagram leaves out `state.db` and `tmp/`, the
+directory where a pull or a build sits until it finishes. It also leaves out
+the garbage collector and host mounts.
 
 ## Layout
 

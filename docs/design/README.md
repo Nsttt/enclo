@@ -25,27 +25,22 @@ document matches your question.
 
 ## Diagrams
 
-Each diagram is a standalone HTML file. Open it in a browser. The sources are
-the `candidate.json` files next to them, so a design change is a JSON edit and a
-re-render.
+The diagrams are Mermaid blocks inside the documents they belong to. GitHub
+renders them on the page, and a design change edits the diagram in the same
+commit as the text around it.
 
-| Diagram | Shows | Goes with |
+| Diagram | Shows | Where |
 | --- | --- | --- |
-| [System architecture](../../.archify/architecture-enclo-system-20261125-162621/enclo-system.html) | Every component, the trust boundaries, and the main call path | [01](01-architecture.md) |
-| [Create and exec sequence](../../.archify/sequence-create-and-exec-20261125-162621/create-and-exec.html) | The messages between harness, daemon, shim, and agent | [01](01-architecture.md), [02](02-sandbox-runtime.md) |
-| [Sandbox lifecycle](../../.archify/lifecycle-sandbox-states-20261125-162621/sandbox-states.html) | The nine states and what moves a sandbox between them | [02](02-sandbox-runtime.md) |
-| [Image and storage pipeline](../../.archify/dataflow-image-pipeline-20261125-162621/image-pipeline.html) | From OCI layers to the guest's root filesystem and back to snapshots | [03](03-storage.md) |
-| [Egress decision path](../../.archify/dataflow-egress-decision-20261125-162621/egress-decision.html) | How a DNS query and a TCP connection are checked before anything leaves the host | [04](04-networking.md) |
-| [State store schema](../../.archify/erd-state-store-20261125-162621/state-store.html) | The SQLite tables and their keys | [05](05-control-plane-api.md) |
+| System architecture, local | Every part when sandboxes run on the user's own machine, with the trust boundaries and the call path | [01](01-architecture.md#on-the-users-own-machine) |
+| System architecture, deployed | A laptop that targets a deployed host over SSH | [01](01-architecture.md#from-a-laptop-to-a-deployed-host) |
+| Create and exec sequence | The messages between harness, `enclo mcp`, daemon, supervisor, VM process and agent | [01](01-architecture.md#create-and-exec-sequence) |
+| Sandbox lifecycle | The nine states and what moves a sandbox between them | [02](02-sandbox-runtime.md#lifecycle) |
+| Image and storage pipeline | From OCI layers to the guest's root filesystem and back to snapshots | [03](03-storage.md) |
+| Egress decision path, connections | How a TCP connection from the guest is checked before anything leaves the host | [04](04-networking.md#the-checks-on-a-connection) |
+| Egress decision path, DNS | How a DNS query from the guest is answered | [04](04-networking.md#dns) |
+| State store schema | The SQLite tables and their keys, in two parts | [05](05-control-plane-api.md#schema) |
 
-The lifecycle diagram leaves out one transition to stay readable. Stop works
-from `paused` as it does from `running`. The schema diagram draws the hub
-relationships and omits the `project_id` link from every project-scoped table.
-
-The diagrams draw one arrangement, with HTTPS and a token between the harness
-and the daemon, a Linux host, and the shim as one box. That is the opt-in
-listener of milestone 3. They do not draw the local socket, the SSH
-transport, or the two processes of a shim.
+Each diagram is followed by a sentence that says what it leaves out.
 
 ## Vocabulary
 

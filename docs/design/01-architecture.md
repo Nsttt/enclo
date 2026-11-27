@@ -1,10 +1,9 @@
 # Architecture
 
-Diagram: [system architecture](README.md#diagrams). It draws one arrangement,
-a Linux host reached over HTTPS with a token, and it draws the shim as one
-box. That arrangement is the opt-in listener of milestone 3. This document
-also covers the two ways a client reaches the daemon before that, and the two
-processes of a shim.
+This document names the parts of Enclo, the processes they run as, the
+protocols between them, and the trust boundaries. [Parts](#parts) draws the
+system twice, once for each kind of place sandboxes run.
+[Main flows](#main-flows) draws the messages of a create and an exec.
 
 ## Parts
 
@@ -43,6 +42,114 @@ server. Harness configuration holds no address, no certificate and no token,
 so moving sandboxes to another context changes nothing in it. SDKs for
 TypeScript and Python wrap the same API when they arrive. Nothing else talks
 to the shim or the agent.
+
+### On the user's own machine
+
+This is the `local` context, where every process runs in the user's account.
+The nested boxes follow the [trust boundaries](#trust-boundaries). Thick
+arrows are the call path of one command, and dotted arrows are the guest's
+network traffic.
+
+```mermaid
+flowchart TB
+    registry["OCI registry"]
+    subgraph account ["The user's account on the user's own machine"]
+        harness["Agent harness<br/>Claude Code, Codex"]
+        mcp["enclo mcp<br/>MCP server on stdio"]
+        cli["enclo<br/>CLI"]
+        daemon["enclo daemon<br/>the enclod role, one per<br/>user, started on demand<br/>API, admission, images,<br/>reconciler"]
+        statedb[("state.db<br/>SQLite, WAL mode")]
+        store[("Images and disks<br/>EROFS root images,<br/>ext4 disks")]
+        subgraph sandbox ["One sandbox, two enclo-shim processes"]
+            sup["Supervisor<br/>network stack, secrets,<br/>policy engine,<br/>DNS gateway, TLS proxy,<br/>control and agent socket"]
+            subgraph vmproc ["VM process, the only one that calls libkrun"]
+                krun["libkrun VM<br/>virtio devices"]
+                subgraph guest ["Guest behind Hypervisor.framework or KVM"]
+                    agent["enclo-agent<br/>PID 1"]
+                    workload["Workload<br/>untrusted code"]
+                end
+            end
+        end
+    end
+    internet["Internet"]
+
+    harness ==>|"MCP on stdio"| mcp
+    mcp ==>|"HTTP /v1 on<br/>~/.enclo/run/enclod.sock"| daemon
+    cli -->|"same requests,<br/>same socket"| daemon
+    daemon -->|"intent and last known state"| statedb
+    daemon -->|"pull, build, clone"| store
+    daemon -->|"pulls OCI layers"| registry
+    daemon ==>|"spawns with a spec file,<br/>then protobuf on<br/>the control socket"| sup
+    sup -->|"starts the VM process"| krun
+    krun -->|"opens the root image<br/>and the writable disk"| store
+    sup ==>|"agent protocol,<br/>protobuf on vsock"| agent
+    agent ==>|"runs"| workload
+    workload -.->|"every packet,<br/>virtio-net on a socket pair"| sup
+    sup -.->|"sockets the policy allows"| internet
+```
+
+`enclo mcp`, the CLI and the daemon are one `enclo` binary. Whichever client
+finds no daemon on the socket starts it. The picture has no cgroup and no
+host fence because this arrangement has neither. On Linux each shim process
+has a seccomp filter and Landlock rules. On macOS, until a Seatbelt profile
+ships, nothing confines either one. The edges of the sandbox box and the VM
+process box stop nothing there, and a guest escape lands in the user's
+account.
+
+### From a laptop to a deployed host
+
+Here the harness and `enclo mcp` stay on the laptop, and the daemon runs on a
+Linux host as the `enclod` systemd unit. The requests are the same. SSH
+carries them to the host's system socket. On the host both shim processes
+are confined and share a cgroup, and the optional host fence sits between
+the supervisor and the network.
+
+```mermaid
+flowchart TB
+    subgraph laptop ["The user's laptop"]
+        harness["Agent harness<br/>Claude Code, Codex"]
+        mcp["enclo mcp<br/>MCP server on stdio"]
+        cli["enclo<br/>CLI"]
+        ssh["ssh<br/>one shared connection<br/>per host"]
+    end
+    subgraph host ["Deployed host, Linux x86-64 with KVM"]
+        sshd["sshd<br/>the dedicated key runs<br/>the bridge command<br/>and nothing else"]
+        dial["enclo dial-stdio<br/>copies bytes both ways"]
+        daemon["enclo daemon --system<br/>the enclod systemd unit,<br/>user enclo<br/>socket mode 0660,<br/>group enclo"]
+        subgraph sandbox ["One sandbox, two enclo-shim processes, user enclo, one cgroup"]
+            sup["Supervisor<br/>network stack, secrets,<br/>policy engine,<br/>DNS gateway, TLS proxy<br/>seccomp and Landlock,<br/>keeps IP sockets"]
+            subgraph vmproc ["VM process, seccomp and Landlock, no IP sockets"]
+                krun["libkrun VM<br/>virtio devices"]
+                subgraph guest ["Guest behind KVM"]
+                    agent["enclo-agent<br/>PID 1"]
+                    workload["Workload<br/>untrusted code"]
+                end
+            end
+        end
+        fence["Host fence, optional<br/>nftables rules on sockets<br/>from the sandbox cgroups"]
+    end
+    internet["Internet"]
+
+    harness ==>|"MCP on stdio"| mcp
+    mcp ==>|"HTTP /v1 on<br/>stdin and stdout"| ssh
+    cli -->|"same requests"| ssh
+    ssh ==>|"SSH"| sshd
+    sshd ==>|"runs"| dial
+    dial ==>|"/run/enclo/enclod.sock"| daemon
+    daemon ==>|"spawns in a cgroup,<br/>then protobuf on<br/>the control socket"| sup
+    sup -->|"starts the VM process"| krun
+    sup ==>|"agent protocol,<br/>protobuf on vsock"| agent
+    agent ==>|"runs"| workload
+    workload -.->|"every packet,<br/>virtio-net on a socket pair"| sup
+    sup -.->|"sockets the policy allows"| fence
+    fence -.->|"allowed egress"| internet
+```
+
+This diagram leaves out `state.db`, the image and disk store and the
+registry, which sit beside the daemon as in the first one. It also leaves
+out a client on the host itself, which opens the system socket with no SSH
+hop. Neither diagram draws the exposed form, HTTPS with a token on a TCP
+port, which is an opt-in of milestone 3.
 
 ## Process model
 
@@ -222,7 +329,10 @@ trusted. Losing the agent means losing convenience, never isolation.
 
 ## Trust boundaries
 
-There are four, from outside in.
+There are four, from outside in. In the two diagrams under [Parts](#parts)
+the first is the edge of the account box locally and the SSH hop to a
+deployed host. The second is the edge of the sandbox box, the third the edge
+of the guest box, and the fourth the dotted arrows.
 
 1. **Client to API.** This boundary has three forms, one for each way of
    reaching the daemon.
@@ -262,8 +372,8 @@ crosses it.
 ## Main flows
 
 Creating a sandbox and running a command touches every part. The
-[create and exec sequence diagram](README.md#diagrams) shows it from the
-client's first request. In words:
+[sequence diagram](#create-and-exec-sequence) below draws the messages. In
+words:
 
 1. A harness starts `enclo mcp`. It resolves its context and answers the
    harness's `initialize` and `tools/list` requests without contacting the
@@ -288,6 +398,79 @@ A command can run longer than a harness lets one tool call take. The MCP
 `run` tool waits a bounded time, returns an exec ID with the output so far,
 and accepts that ID to continue.
 [Exec sessions](02-sandbox-runtime.md#exec-sessions) has the reasons.
+
+### Create and exec sequence
+
+The diagram follows one harness session from the start of `enclo mcp` to the
+exit code of a command that outlasts the first wait. `enclo mcp` reaches the
+daemon on the per-user socket in the local context and through SSH on a
+deployed host. The messages are the same in both.
+
+```mermaid
+sequenceDiagram
+    participant H as Harness
+    participant M as enclo mcp
+    participant D as Daemon
+    participant S as Supervisor
+    participant V as VM process
+    participant A as enclo-agent
+
+    H->>M: start on stdio,<br/>initialize, tools/list
+    M->>M: resolve the context
+    M-->>H: answers, daemon<br/>not contacted
+
+    Note over H,A: Create
+    H->>M: tools/call create
+    opt local context and no daemon running
+        M->>D: start enclo daemon,<br/>wait for GET /v1/node
+    end
+    M->>D: POST /v1/sandboxes
+    D->>D: check who is on the<br/>socket and capacity,<br/>write row creating
+    D->>D: root image from the<br/>cache, or pull and build
+    D->>D: make sandbox directory,<br/>writable disk, spec file
+    D->>S: spawn enclo-shim with<br/>the sandbox directory
+    S->>S: read spec, bind control<br/>socket and agent socket
+    S->>V: start, with one end<br/>of the socket pair and<br/>of the console pipe
+    Note over S,V: each process applies<br/>its own confinement
+    S->>S: start the network stack
+    V->>A: configure libkrun, boot<br/>the guest, agent is PID 1
+    Note over S,A: one vsock connection, carried by the VM process
+    A->>S: hello, protocol version and capabilities
+    S->>A: configure, network, mounts, env
+    A-->>S: ready, root mounted and network up
+    S-->>D: sandbox ready, on<br/>the control socket
+    D->>D: mark row running
+    D-->>M: sandbox in state running
+    M-->>H: sandbox ID, context,<br/>guest architecture
+
+    Note over H,A: Run one command
+    H->>M: tools/call run<br/>with a command
+    M->>D: POST /v1/sandboxes/{id}/run
+    D->>S: start exec
+    S->>A: exec.start on a new stream
+    A-->>S: exec.output
+    Note over S: ring buffer keeps the last<br/>megabyte of output per exec
+    S-->>D: output so far
+    D-->>M: exec ID, output so far,<br/>next offset
+    M-->>H: exec ID, output so far,<br/>after about 45 seconds
+    A-->>S: more exec.output, then exec.exit
+    loop until a result carries an exit code
+        H->>M: tools/call run with the<br/>exec ID and no command
+        M->>D: GET .../output?offset=N
+        D->>S: read the buffer<br/>from offset N
+        S-->>D: bytes after N, exit code<br/>once the process ended
+        D-->>M: output, next offset,<br/>exit code if it ended
+        M-->>H: output since the last<br/>call, exit code if it ended
+    end
+```
+
+If the command ends inside the first wait, the first result carries the exit
+code and the loop never runs. The diagram leaves out the progress reports of
+an image pull, a create that returns while the sandbox is still `creating`,
+the cgroup the supervisor starts in on a system install on Linux, and the
+WebSocket stream of milestone 2. A harness can skip the create call, because
+`run` with no sandbox ID creates the session's sandbox on first use, as the
+[API document](05-control-plane-api.md#mcp-server) says.
 
 ## Repository layout
 

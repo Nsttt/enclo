@@ -4,16 +4,6 @@
 # Guest artifacts built by guest/build.sh (images, downloaded rootfs, run dirs)
 /guest/out/
 
-# Diagram build reports. Only candidate.json and the rendered HTML are source;
-# the reports record absolute paths from the machine that rendered them.
-/.archify/*/*.browser-check.json
-/.archify/*/*.delivery.json
-/.archify/*/*.finalize.json
-/.archify/*/*.finalize-summary.json
-/.archify/*/finalize.stdout.json
-/.archify/*/finalize.stderr.txt
-/.archify/*/review-*/
-
 # Local tooling
 .DS_Store
 .tracedecay/
