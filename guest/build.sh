@@ -14,10 +14,6 @@
 
 set -euo pipefail
 
-ALPINE_VERSION=3.24.4
-ALPINE_SHA256_aarch64=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
-ALPINE_SHA256_x86_64=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
-
 # Size of the milestone 0 spike's writable disk. It is sparse, so this is a
 # ceiling, not a cost. A sandbox keeps what an agent installs and builds, so
 # its disk gets more room: guest/mkimage.sh has that size.
@@ -62,15 +58,6 @@ mkfs_erofs=$(PATH="$PATH:/usr/sbin:/sbin" command -v mkfs.erofs) ||
     die "mkfs.erofs not found, install erofs-utils"
 # Too old, or built without zlib: say so now, before the agent is compiled.
 "$here/mkimage.sh" check "$mkfs_erofs"
-command -v curl >/dev/null || die "curl not found"
-
-sha256() {
-    if command -v sha256sum >/dev/null; then
-        sha256sum "$1" | cut -d' ' -f1
-    else
-        shasum -a 256 "$1" | cut -d' ' -f1
-    fi
-}
 
 mkdir -p "$out" "$cache"
 
@@ -96,18 +83,11 @@ install -m 0755 "$agent" "$staging/enclo-agent"
     -U 00000000-0000-0000-0000-000000000001 "$out/system.erofs.tmp" "$staging"
 mv "$out/system.erofs.tmp" "$out/system.erofs"
 
-echo "==> rootfs.erofs (Alpine $ALPINE_VERSION $arch)"
-tarball=alpine-minirootfs-$ALPINE_VERSION-$arch.tar.gz
-expected_var=ALPINE_SHA256_$arch
-expected=${!expected_var}
-if [ ! -f "$cache/$tarball" ] || [ "$(sha256 "$cache/$tarball")" != "$expected" ]; then
-    curl -fsSL -o "$cache/$tarball.tmp" \
-        "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/$arch/$tarball"
-    actual=$(sha256 "$cache/$tarball.tmp")
-    [ "$actual" = "$expected" ] || die "$tarball has sha256 $actual, expected $expected"
-    mv "$cache/$tarball.tmp" "$cache/$tarball"
-fi
-"$here/mkimage.sh" rootfs "$mkfs_erofs" "$cache/$tarball" "$out/rootfs.erofs"
+echo "==> rootfs.erofs"
+# The version of Alpine and its checksum are pinned in mkimage.sh.
+tarball=$cache/alpine-minirootfs-$arch.tar.gz
+"$here/mkimage.sh" alpine "$tarball"
+"$here/mkimage.sh" rootfs "$mkfs_erofs" "$tarball" "$out/rootfs.erofs"
 
 # Both writable disks are built with the same options, so a sandbox's disk
 # differs from the spike's only in how large it may grow.

@@ -3,17 +3,29 @@
 # root image and an empty writable disk.
 #
 #   guest/mkimage.sh check  MKFS_EROFS
-#   guest/mkimage.sh rootfs MKFS_EROFS ALPINE_TARBALL OUT
+#   guest/mkimage.sh alpine TARBALL
+#   guest/mkimage.sh rootfs MKFS_EROFS TARBALL OUT
 #   guest/mkimage.sh disk   MKE2FS OUT [SIZE]
+#   guest/mkimage.sh all    MKFS_EROFS MKE2FS DIR
+#
+# `alpine` makes TARBALL the pinned Alpine minirootfs for this machine's
+# architecture: it downloads it from Alpine unless the file is already there
+# with the right checksum. `rootfs` turns that tarball into the root image.
+# `all` does the three steps for an install: it leaves `rootfs.erofs` and
+# `sandbox-template.ext4` in DIR and keeps no tarball.
 #
 # `guest/build.sh` calls this, and a release carries a copy of it. So an
-# install from a release, such as the Homebrew formula, makes these images
-# with the same options as a build from source does, and the release itself
-# holds no part of Alpine. The script reads nothing else from this
-# repository, and the caller names the tools because they are not always on
-# PATH.
+# install from a release, such as the one Homebrew does, makes these images
+# from the same Alpine and with the same options as a build from source,
+# and the release itself holds no part of Alpine. The script reads nothing
+# else from this repository, and the caller names mkfs.erofs and mke2fs
+# because they are not always on PATH.
 
 set -euo pipefail
+
+ALPINE_VERSION=3.24.4
+ALPINE_SHA256_aarch64=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
+ALPINE_SHA256_x86_64=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
 
 # mkfs.erofs defaults to the build host's page size, which is 16K on Apple
 # Silicon. The guest kernel uses 4K pages and cannot mount a larger block, so
@@ -29,8 +41,16 @@ die() {
 }
 
 usage() {
-    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '5,9p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
+}
+
+sha256() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
 }
 
 # The block size option and tar mode both arrived in erofs-utils 1.7, and a
@@ -61,6 +81,33 @@ case $action in
         [ $# -eq 1 ] || usage
         check_erofs "$1"
         ;;
+    alpine)
+        [ $# -eq 1 ] || usage
+        tarball=$1
+        case "$(uname -m)" in
+            arm64 | aarch64) arch=aarch64 ;;
+            x86_64 | amd64) arch=x86_64 ;;
+            *) die "unsupported host architecture $(uname -m)" ;;
+        esac
+        expected_var=ALPINE_SHA256_$arch
+        expected=${!expected_var}
+        if [ -f "$tarball" ] && [ "$(sha256 "$tarball")" = "$expected" ]; then
+            exit 0
+        fi
+        command -v curl >/dev/null || die "curl not found"
+        name=alpine-minirootfs-$ALPINE_VERSION-$arch.tar.gz
+        echo "==> Alpine $ALPINE_VERSION $arch, from dl-cdn.alpinelinux.org"
+        rm -f "$tarball.tmp"
+        curl -fsSL -o "$tarball.tmp" \
+            "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/$arch/$name" ||
+            die "downloading $name from dl-cdn.alpinelinux.org failed"
+        actual=$(sha256 "$tarball.tmp")
+        if [ "$actual" != "$expected" ]; then
+            rm -f "$tarball.tmp"
+            die "$name has sha256 $actual, expected $expected"
+        fi
+        mv "$tarball.tmp" "$tarball"
+        ;;
     rootfs)
         [ $# -eq 3 ] || usage
         mkfs_erofs=$1 tarball=$2 out=$3
@@ -89,6 +136,16 @@ case $action in
             -E root_owner=0:0,lazy_itable_init=1,lazy_journal_init=1 \
             "$out.tmp" "$size"
         mv "$out.tmp" "$out"
+        ;;
+    all)
+        [ $# -eq 3 ] || usage
+        mkfs_erofs=$1 mke2fs=$2 dir=$3
+        [ -d "$dir" ] || die "$dir is not a directory"
+        tarball=$dir/alpine-minirootfs.tar.gz
+        "$0" alpine "$tarball"
+        "$0" rootfs "$mkfs_erofs" "$tarball" "$dir/rootfs.erofs"
+        rm -f "$tarball"
+        "$0" disk "$mke2fs" "$dir/sandbox-template.ext4"
         ;;
     *)
         usage

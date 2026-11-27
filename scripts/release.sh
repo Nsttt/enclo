@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds the release tarball the Homebrew formula installs:
+# Builds the release tarball the Homebrew cask installs:
 #
 #   scripts/release.sh
 #
 # It writes target/dist/enclo-<version>-darwin-arm64.tar.gz and prints its
-# SHA-256, which is what the formula in the tap needs. The version is the
+# SHA-256, which is what the cask in the tap needs. The version is the
 # workspace's, from Cargo.toml. Nothing is uploaded and nothing is tagged.
 #
 #   enclo-<version>-darwin-arm64/
@@ -16,9 +16,9 @@
 #     libexec/enclo/mkimage.sh     makes the two images below on install
 #
 # The tarball holds enclo's own code and nothing else. The Alpine root image
-# and the sandbox disk template are made on the machine that installs it,
-# with guest/mkimage.sh: the formula downloads Alpine's tarball from Alpine
-# and takes mkfs.erofs and mke2fs from Homebrew. libkrun comes from Homebrew
+# and the sandbox disk template are made on the machine that installs it, by
+# `mkimage.sh all`: it downloads Alpine's tarball from Alpine, and the cask
+# hands it Homebrew's mkfs.erofs and mke2fs. libkrun comes from Homebrew
 # too, and the shim is linked against the copy there.
 #
 # Only the macOS arm64 release is defined so far. The tree has to be clean,
@@ -63,15 +63,15 @@ shim=$repo/target/release/enclo-shim
 cli=$repo/target/release/enclo
 [ "$("$cli" version)" = "enclo $version" ] ||
     die "$cli says \"$("$cli" version)\", expected \"enclo $version\""
-# The formula does not sign anything, so the shim has to arrive signed.
+# The cask does not sign anything, so the shim has to arrive signed.
 entitlements=$(codesign -d --entitlements - "$shim" 2>&1) ||
     die "$shim is not signed"
 case $entitlements in
     *com.apple.security.hypervisor*) ;;
     *) die "$shim is signed without the hypervisor entitlement" ;;
 esac
-# A release shim loads libkrun from Homebrew's stable path, which a formula
-# that depends on libkrun can count on. A path with a version in it would
+# A release shim loads libkrun from Homebrew's stable path, which a cask
+# that depends on the libkrun formula can count on. A path with a version in it would
 # break at the next upgrade.
 otool -L "$shim" | grep -q '/opt/homebrew/opt/libkrun/lib/libkrun\.1\.dylib' ||
     die "$shim does not link /opt/homebrew/opt/libkrun/lib/libkrun.1.dylib: $(otool -L "$shim" | grep -i krun)"
@@ -105,7 +105,7 @@ size=$(wc -c <"$dist/$name.tar.gz" | tr -d ' ')
 echo
 echo "$name.tar.gz  $size bytes"
 echo
-echo "For the formula:"
+echo "For the cask:"
 echo
 echo "  version \"$version\""
 echo "  sha256 \"$sha\""
