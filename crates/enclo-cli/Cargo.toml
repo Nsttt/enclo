@@ -1,0 +1,28 @@
+[package]
+name = "enclo-cli"
+description = "The enclo command: sandboxes a harness can create, run commands in and remove"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "enclo_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "enclo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Only to check, in a test, that the largest command this crate accepts fits
+# in one frame of the agent protocol.
+enclo-proto.workspace = true
+prost.workspace = true

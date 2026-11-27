@@ -78,6 +78,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "enclo-cli"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "enclo-proto",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "enclo-net"
 version = "0.0.0"
 dependencies = [

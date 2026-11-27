@@ -1,0 +1,383 @@
+//! `enclo doctor`: can this machine run a sandbox, and if not, what to do.
+//!
+//! Three checks, in the order they depend on each other:
+//!
+//! 1. the shim and the guest images are where the dist says they are,
+//! 2. the hypervisor will let the shim create a VM: on macOS the shim must
+//!    carry the hypervisor entitlement, on Linux `/dev/kvm` must open,
+//! 3. a throwaway sandbox boots and runs `echo ok`.
+//!
+//! Each check is one line, and a failure names the fix. `enclo setup` runs
+//! the same checks before it registers anything, which is why they are a
+//! function that returns its findings and not only something that prints.
+//!
+//! A check that passed may add one line of advice. The boot check does when
+//! the boot was slow, which is what a host that is itself a virtual machine
+//! looks like: every command pays for a boot, so it is worth saying how to
+//! make one cheaper.
+//!
+//! What it does not check: the network. A sandbox with no route to the
+//! internet still boots, and whether one is wanted is not for this to say.
+
+use std::fs;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use crate::exec::{self, CommandSpec, Offsets, Request};
+use crate::home::{Dist, Home};
+use crate::id::SandboxId;
+use crate::store::{self, CreateOptions};
+
+/// How long the boot check gives the one command it runs.
+const BOOT_COMMAND_TIMEOUT_SECS: u64 = 30;
+
+/// A boot that takes longer than this is called slow. On hardware that runs
+/// the guest directly a boot takes a few hundred milliseconds.
+const SLOW_BOOT_MS: f64 = 2000.0;
+/// The memory the advice for a slow host names. Measured on a Linux arm64
+/// guest of a Mac, a sandbox booted in under a second up to this size and in
+/// seven seconds and more above it.
+const FAST_BOOT_MEMORY_MIB: u32 = 1024;
+
+/// The entitlement macOS wants on a binary that creates a VM.
+#[cfg(target_os = "macos")]
+const HYPERVISOR_ENTITLEMENT: &str = "com.apple.security.hypervisor";
+
+/// The outcome of one check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub name: &'static str,
+    pub ok: bool,
+    /// What was found, or what is wrong and how to fix it. One line.
+    pub detail: String,
+    /// Advice that goes with a check that passed. One line.
+    pub note: Option<String>,
+}
+
+impl Check {
+    fn new(name: &'static str, outcome: Result<String>) -> Check {
+        let (ok, detail) = match outcome {
+            Ok(detail) => (true, detail),
+            Err(err) => (false, format!("{err:#}")),
+        };
+        Check {
+            name,
+            ok,
+            detail: one_line(&detail),
+            note: None,
+        }
+    }
+
+    /// The line `enclo doctor` prints for this check.
+    pub fn line(&self) -> String {
+        let mark = if self.ok { "ok   " } else { "FAIL " };
+        format!("{mark} {}: {}", self.name, self.detail)
+    }
+
+    /// The line that follows it when the check has advice to give. It
+    /// starts with its own mark, so counting the `ok` lines still counts
+    /// the checks.
+    pub fn note_line(&self) -> Option<String> {
+        let note = self.note.as_ref()?;
+        Some(format!("note  {}: {note}", self.name))
+    }
+}
+
+/// Folds a message onto one line. Errors here can carry the end of a log.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Runs every check, handing each to `report` as soon as it is known, and
+/// returns whether all of them passed. A check that cannot run because an
+/// earlier one failed is skipped, not reported as a second failure.
+pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
+    let dist = Dist::find(home);
+    let files = Check::new(
+        "runtime files",
+        dist.as_ref()
+            .map(|dist| {
+                // An install keeps them side by side. A source tree does not.
+                let images = dist.root_image.parent().unwrap_or(&dist.root_image);
+                format!(
+                    "the shim is {} and the guest images are in {}",
+                    dist.shim.display(),
+                    images.display()
+                )
+            })
+            .map_err(|err| anyhow::anyhow!("{err:#}")),
+    );
+    report(&files);
+    let Ok(dist) = dist else {
+        return false;
+    };
+
+    let hypervisor = Check::new("hypervisor", hypervisor(&dist));
+    report(&hypervisor);
+    if !hypervisor.ok {
+        return false;
+    }
+
+    let booted = boot(home, &dist);
+    let note = booted.as_ref().ok().and_then(Booted::slow_note);
+    let mut boot = Check::new("boot", booted.map(|booted| booted.detail()));
+    boot.note = note;
+    report(&boot);
+    boot.ok
+}
+
+/// What the boot check measured when it passed.
+#[derive(Clone, Copy, Debug)]
+struct Booted {
+    /// From the start of the shim to the guest being ready for a command.
+    boot_ms: f64,
+    /// The whole run of the one command, boot and shutdown included.
+    total_ms: u64,
+    /// The memory of the sandbox that was booted, which is the default one.
+    memory_mib: u32,
+}
+
+impl Booted {
+    fn detail(self) -> String {
+        format!(
+            "a sandbox booted in {:.0} ms and ran a command, {} ms in all",
+            self.boot_ms, self.total_ms
+        )
+    }
+
+    /// The advice for a host that boots slowly, and nothing for one that
+    /// does not. The check has passed either way: slow is not broken.
+    fn slow_note(&self) -> Option<String> {
+        if self.boot_ms <= SLOW_BOOT_MS {
+            return None;
+        }
+        let slow = "this host boots slowly. On a virtual machine boot time grows with the \
+                    sandbox's memory";
+        Some(if self.memory_mib > FAST_BOOT_MEMORY_MIB {
+            format!(
+                "{slow}, and {}={FAST_BOOT_MEMORY_MIB} makes new sandboxes boot faster",
+                store::MEMORY_VAR
+            )
+        } else {
+            // Already at or under what the advice would name, so there is
+            // no variable to offer, only the reason.
+            format!("{slow}, and this one had {} MiB", self.memory_mib)
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hypervisor(dist: &Dist) -> Result<String> {
+    use std::process::Command;
+
+    let fix = format!(
+        "Sign it with `scripts/sign-macos.sh {}` from the enclo source tree, or run \
+         `make install` again",
+        dist.shim.display()
+    );
+    let output = match Command::new("codesign")
+        .args(["-d", "--entitlements", "-"])
+        .arg(&dist.shim)
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => bail!("could not run codesign to read the shim's signature: {err}"),
+    };
+    // Depending on the macOS release the entitlements come out on stdout or
+    // on stderr, so look in both.
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        bail!(
+            "{} is not signed, and macOS only lets a signed binary create a VM. {fix}",
+            dist.shim.display()
+        );
+    }
+    if !text.contains(HYPERVISOR_ENTITLEMENT) {
+        bail!(
+            "{} is signed without the {HYPERVISOR_ENTITLEMENT} entitlement, so \
+             Hypervisor.framework will refuse it. {fix}",
+            dist.shim.display()
+        );
+    }
+    Ok(format!(
+        "the shim carries the {HYPERVISOR_ENTITLEMENT} entitlement"
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hypervisor(_dist: &Dist) -> Result<String> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+    {
+        Ok(_) => Ok("/dev/kvm opens for reading and writing".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "/dev/kvm does not exist. Enable virtualization in the firmware, or nested \
+             virtualization if this machine is itself a VM, and load the kvm module"
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => bail!(
+            "/dev/kvm cannot be opened by this user. Add the user to the kvm group with \
+             `sudo usermod -aG kvm $USER` and log in again"
+        ),
+        Err(err) => bail!("/dev/kvm cannot be opened: {err}"),
+    }
+}
+
+/// Boots a sandbox made for the purpose, runs one command, and removes it.
+fn boot(home: &Home, dist: &Dist) -> Result<Booted> {
+    let options = CreateOptions {
+        label: Some("doctor".to_owned()),
+        ..CreateOptions::default()
+    };
+    let meta = store::create(home, dist, &options)?;
+    let id = SandboxId::parse(&meta.id)?;
+
+    let outcome = run_probe(home, dist, &id).map(|(boot_ms, total_ms)| Booted {
+        boot_ms,
+        total_ms,
+        memory_mib: meta.memory_mib,
+    });
+    if outcome.is_err() {
+        // The sandbox is about to go, and its log is the evidence.
+        if let Ok(Some(number)) = exec::numbers(&home.sandbox(&id)).map(|n| n.last().copied()) {
+            let _ = fs::copy(
+                home.sandbox(&id).exec(number).shim_log(),
+                home.root().join("doctor.log"),
+            );
+        }
+    }
+    let removed = store::remove(home, &id, true);
+    let booted = outcome?;
+    removed?;
+    Ok(booted)
+}
+
+/// Runs `echo ok` in a sandbox. Returns how long the boot took and how long
+/// the whole run did, both in milliseconds.
+fn run_probe(home: &Home, dist: &Dist, id: &SandboxId) -> Result<(f64, u64)> {
+    let mut command = CommandSpec::shell("echo ok");
+    command.timeout_secs = BOOT_COMMAND_TIMEOUT_SECS;
+    let number = exec::start(home, dist, id, &Request::one(command))?;
+    // The runner bounds the shim, so this wait ends. The deadline is a
+    // second guard, generous enough never to cut a slow machine short.
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let progress = exec::wait_with_output(home, id, number, Offsets::default(), deadline, 4096)?;
+    let log = home.root().join("doctor.log");
+    let fix = format!(
+        "The shim's log is kept in {}. If it names libkrun, install it with \
+         scripts/install-libkrun.sh, then run `make install` again",
+        log.display()
+    );
+    let Some(result) = progress.result else {
+        exec::stop(home, id)?;
+        bail!("a sandbox did not finish `echo ok` in three minutes. {fix}");
+    };
+    if let Some(error) = &result.error {
+        bail!("a sandbox did not boot: {error}. {fix}");
+    }
+    let printed = progress.stdout.to_text();
+    if !result.succeeded() || printed != "ok\n" {
+        bail!(
+            "a sandbox booted but `echo ok` exited with status {} and printed {:?}. {fix}",
+            result.exit_code,
+            printed.chars().take(80).collect::<String>()
+        );
+    }
+    Ok((result.boot_ms.unwrap_or(0.0), result.total_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn a_check_is_one_line_whatever_the_error_holds() {
+        let check = Check::new(
+            "boot",
+            Err(anyhow::anyhow!(
+                "no report.\n  Its log ends with:\n  line one\n  line two"
+            )),
+        );
+        assert!(!check.ok);
+        assert_eq!(
+            check.line(),
+            "FAIL  boot: no report. Its log ends with: line one line two"
+        );
+        let check = Check::new("boot", Ok("fine".to_owned()));
+        assert_eq!(check.line(), "ok    boot: fine");
+        assert_eq!(check.note_line(), None);
+    }
+
+    #[test]
+    fn a_slow_boot_passes_and_is_told_how_to_be_faster() {
+        let booted = |boot_ms, memory_mib| Booted {
+            boot_ms,
+            total_ms: boot_ms as u64 + 700,
+            memory_mib,
+        };
+        // What this is for: 13 seconds on a virtual machine, with the default
+        // 2048 MiB.
+        let slow = booted(13_012.4, 2048);
+        assert_eq!(
+            slow.detail(),
+            "a sandbox booted in 13012 ms and ran a command, 13712 ms in all"
+        );
+        let note = slow.slow_note().unwrap();
+        assert_eq!(
+            note,
+            "this host boots slowly. On a virtual machine boot time grows with the sandbox's \
+             memory, and ENCLO_MEMORY_MIB=1024 makes new sandboxes boot faster"
+        );
+        let mut check = Check::new("boot", Ok(slow.detail()));
+        check.note = Some(note);
+        assert!(check.ok);
+        assert!(check.line().starts_with("ok    boot: a sandbox booted"));
+        let line = check.note_line().unwrap();
+        assert!(
+            line.starts_with("note  boot: this host boots slowly"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'));
+
+        // A fast host hears nothing, at the limit included.
+        assert_eq!(booted(180.0, 2048).slow_note(), None);
+        assert_eq!(booted(SLOW_BOOT_MS, 4096).slow_note(), None);
+        // A sandbox already as small as the advice is not told to shrink.
+        for memory_mib in [1024, 512] {
+            let note = booted(2500.0, memory_mib).slow_note().unwrap();
+            assert!(note.starts_with("this host boots slowly"), "{note}");
+            assert!(!note.contains("ENCLO_MEMORY_MIB"), "{note}");
+            assert!(note.contains(&format!("{memory_mib} MiB")), "{note}");
+        }
+        assert!(
+            booted(2500.0, 1025)
+                .slow_note()
+                .unwrap()
+                .contains("ENCLO_MEMORY_MIB=1024")
+        );
+    }
+
+    #[test]
+    fn a_missing_install_stops_at_the_first_check_and_names_the_fix() {
+        let tmp = TempDir::new("doctor-missing");
+        let home = Home::at(tmp.path());
+        // An empty dist directory: found, and incomplete.
+        fs::create_dir_all(tmp.path().join("dist/current")).unwrap();
+
+        let mut seen = Vec::new();
+        let passed = run(&home, &mut |check| seen.push(check.clone()));
+        assert!(!passed);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "runtime files");
+        assert!(
+            seen[0].detail.contains("make install"),
+            "{}",
+            seen[0].detail
+        );
+        assert!(!seen[0].detail.contains('\n'));
+    }
+}

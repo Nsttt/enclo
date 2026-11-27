@@ -1,0 +1,510 @@
+//! Where things are on disk: `ENCLO_HOME`, the sandboxes in it, and the
+//! installed shim and guest images, which together are called the dist.
+//!
+//! ```text
+//! $ENCLO_HOME/
+//!   dist/current -> dist/dev        what `make install` writes
+//!   bin/enclo
+//!   current                         id of the last sandbox created
+//!   sandboxes/<id>/
+//!     meta.json  disk.ext4  lock  runner.pid
+//!     run/                          the shim's run directory
+//!     execs/<n>/                    one directory per command
+//! ```
+//!
+//! This file only builds paths and finds the dist. It creates nothing except
+//! the home directory itself, and it never takes an id from a string: every
+//! path under `sandboxes` is built from a [`SandboxId`], which has already
+//! been checked.
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::id::SandboxId;
+
+/// The files of a dist, by the names `make install` gives them.
+pub const SHIM: &str = "enclo-shim";
+pub const SYSTEM_IMAGE: &str = "system.erofs";
+pub const ROOT_IMAGE: &str = "rootfs.erofs";
+pub const TEMPLATE: &str = "sandbox-template.ext4";
+
+/// The root of everything enclo keeps: `ENCLO_HOME`, or `~/.enclo`.
+#[derive(Clone, Debug)]
+pub struct Home {
+    root: PathBuf,
+}
+
+impl Home {
+    /// Reads `ENCLO_HOME`, falling back to `.enclo` in the home directory.
+    pub fn from_env() -> Result<Home> {
+        let root = match env::var_os("ENCLO_HOME").filter(|v| !v.is_empty()) {
+            Some(root) => PathBuf::from(root),
+            None => {
+                let home = env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!("neither ENCLO_HOME nor HOME is set, set ENCLO_HOME to a directory")
+                    })?;
+                PathBuf::from(home).join(".enclo")
+            }
+        };
+        // The shim and the detached runner change directory, so every path
+        // handed to them has to be absolute.
+        let root = if root.is_absolute() {
+            root
+        } else {
+            env::current_dir()
+                .context("finding the working directory")?
+                .join(root)
+        };
+        Ok(Home { root })
+    }
+
+    /// A home at a given directory. Tests use this, so they never read the
+    /// environment and never see the real `~/.enclo`.
+    pub fn at(root: impl Into<PathBuf>) -> Home {
+        Home { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn sandboxes(&self) -> PathBuf {
+        self.root.join("sandboxes")
+    }
+
+    /// The file that holds the id `current` stands for.
+    pub fn current_file(&self) -> PathBuf {
+        self.root.join("current")
+    }
+
+    pub fn sandbox(&self, id: &SandboxId) -> SandboxPaths {
+        SandboxPaths {
+            dir: self.sandboxes().join(id.as_str()),
+        }
+    }
+
+    /// Creates the home and its `sandboxes` directory, readable by the owner
+    /// only: command output and disks can hold secrets.
+    pub fn ensure(&self) -> Result<()> {
+        let sandboxes = self.sandboxes();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&sandboxes)
+            .with_context(|| format!("creating {}", sandboxes.display()))?;
+        self.check_private()
+    }
+
+    /// Refuses a home that someone else could rearrange.
+    ///
+    /// A directory that was already there keeps the owner and the mode it
+    /// had. Each sandbox is private whatever those are, so nobody else can
+    /// read a disk or a command's output. But whoever can write to the home
+    /// or to `sandboxes` can rename what is in them, and enclo later starts
+    /// the program a sandbox's files name. So both must belong to this user
+    /// and be writable by this user only. A directory that does not exist
+    /// yet passes: there is nothing in it to rearrange.
+    pub fn check_private(&self) -> Result<()> {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        for dir in [self.root.clone(), self.sandboxes()] {
+            let meta = match fs::metadata(&dir) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("looking at {}", dir.display())),
+            };
+            if meta.uid() != me {
+                bail!(
+                    "{} belongs to another user, so enclo will not keep sandboxes in it. Set \
+                     ENCLO_HOME to a directory of your own",
+                    dir.display()
+                );
+            }
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & 0o022 != 0 {
+                bail!(
+                    "{} can be written to by other users, its mode is {mode:o}, so enclo will \
+                     not keep sandboxes in it. Run `chmod 0700 {}`, or set ENCLO_HOME to a \
+                     directory of enclo's own",
+                    dir.display(),
+                    dir.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The paths inside one sandbox's directory.
+#[derive(Clone, Debug)]
+pub struct SandboxPaths {
+    dir: PathBuf,
+}
+
+impl SandboxPaths {
+    /// For a sandbox that is being assembled somewhere other than its final
+    /// place.
+    pub fn at(dir: impl Into<PathBuf>) -> SandboxPaths {
+        SandboxPaths { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn meta(&self) -> PathBuf {
+        self.dir.join("meta.json")
+    }
+
+    pub fn disk(&self) -> PathBuf {
+        self.dir.join("disk.ext4")
+    }
+
+    pub fn lock(&self) -> PathBuf {
+        self.dir.join("lock")
+    }
+
+    /// Holds the process id of the detached runner while a command runs.
+    pub fn runner_pid(&self) -> PathBuf {
+        self.dir.join("runner.pid")
+    }
+
+    /// The shim's run directory: agent socket, console log, report.
+    pub fn run_dir(&self) -> PathBuf {
+        self.dir.join("run")
+    }
+
+    pub fn execs(&self) -> PathBuf {
+        self.dir.join("execs")
+    }
+
+    pub fn exec(&self, number: u64) -> ExecPaths {
+        ExecPaths {
+            dir: self.execs().join(number.to_string()),
+        }
+    }
+}
+
+/// The files of one command.
+#[derive(Clone, Debug)]
+pub struct ExecPaths {
+    dir: PathBuf,
+}
+
+impl ExecPaths {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The spec the shim is started with.
+    pub fn spec(&self) -> PathBuf {
+        self.dir.join("spec.json")
+    }
+
+    /// What the detached runner needs besides the spec.
+    pub fn job(&self) -> PathBuf {
+        self.dir.join("job.json")
+    }
+
+    pub fn stdout(&self) -> PathBuf {
+        self.dir.join("stdout")
+    }
+
+    pub fn stderr(&self) -> PathBuf {
+        self.dir.join("stderr")
+    }
+
+    /// The shim's own messages, and the runner's.
+    pub fn shim_log(&self) -> PathBuf {
+        self.dir.join("shim.log")
+    }
+
+    /// Appears, by a rename, when the command is over. Nothing is ever
+    /// written to it afterwards.
+    pub fn result(&self) -> PathBuf {
+        self.dir.join("result.json")
+    }
+
+    /// Made just before a command is stopped by force, so that whoever then
+    /// finds it without a result knows why there is none.
+    pub fn stopped(&self) -> PathBuf {
+        self.dir.join("stopped")
+    }
+}
+
+/// The shim and the three images a sandbox boots from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dist {
+    pub shim: PathBuf,
+    pub system_image: PathBuf,
+    pub root_image: PathBuf,
+    /// The empty, formatted disk every new sandbox starts as a copy of.
+    pub template: PathBuf,
+}
+
+impl Dist {
+    /// A dist whose four files sit side by side in `dir`.
+    pub fn in_dir(dir: &Path) -> Dist {
+        Dist {
+            shim: dir.join(SHIM),
+            system_image: dir.join(SYSTEM_IMAGE),
+            root_image: dir.join(ROOT_IMAGE),
+            template: dir.join(TEMPLATE),
+        }
+    }
+
+    /// The layout of a source tree: the shim from cargo, the images from
+    /// `guest/build.sh`.
+    fn in_repo(repo: &Path) -> Dist {
+        let out = repo.join("guest").join("out");
+        Dist {
+            shim: repo.join("target").join("release").join(SHIM),
+            system_image: out.join(SYSTEM_IMAGE),
+            root_image: out.join(ROOT_IMAGE),
+            template: out.join(TEMPLATE),
+        }
+    }
+
+    pub fn files(&self) -> [&Path; 4] {
+        [
+            &self.shim,
+            &self.system_image,
+            &self.root_image,
+            &self.template,
+        ]
+    }
+
+    fn missing(&self) -> Vec<String> {
+        self.files()
+            .into_iter()
+            .filter(|path| !path.is_file())
+            .map(|path| path.display().to_string())
+            .collect()
+    }
+
+    /// Finds the dist the way the running `enclo` should: `ENCLO_DIST`, then
+    /// the installed one, then the source tree this binary was built in.
+    pub fn find(home: &Home) -> Result<Dist> {
+        // Made absolute, like the home: these paths go into a spec that is
+        // read by a process with a different working directory.
+        let from_env = env::var_os("ENCLO_DIST")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|dir| match env::current_dir() {
+                Ok(cwd) if dir.is_relative() => cwd.join(dir),
+                _ => dir,
+            });
+        let exe = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+        Dist::locate(from_env.as_deref(), home, exe.as_deref())
+    }
+
+    /// The search itself, with everything it depends on passed in.
+    pub fn locate(from_env: Option<&Path>, home: &Home, exe: Option<&Path>) -> Result<Dist> {
+        if let Some(dir) = from_env {
+            let dist = Dist::in_dir(dir);
+            let missing = dist.missing();
+            if !missing.is_empty() {
+                bail!(
+                    "ENCLO_DIST is {} but {} is missing. Run `make install` in the enclo \
+                     source tree, or unset ENCLO_DIST",
+                    dir.display(),
+                    missing.join(", ")
+                );
+            }
+            return Ok(dist);
+        }
+
+        let installed = home.root().join("dist").join("current");
+        if installed.exists() {
+            let dist = Dist::in_dir(&installed);
+            let missing = dist.missing();
+            if !missing.is_empty() {
+                bail!(
+                    "the install at {} is incomplete: {} is missing. Run `make install` in \
+                     the enclo source tree",
+                    installed.display(),
+                    missing.join(", ")
+                );
+            }
+            return Ok(dist);
+        }
+
+        // A development fallback: `cargo build` followed by `target/release/enclo`
+        // works without an install.
+        if let Some(repo) = exe.and_then(repo_of) {
+            let dist = Dist::in_repo(&repo);
+            let missing = dist.missing();
+            if !missing.is_empty() {
+                bail!(
+                    "this enclo runs from the source tree {} and {} is missing. Run \
+                     `make guest shim` there, or `make install`",
+                    repo.display(),
+                    missing.join(", ")
+                );
+            }
+            return Ok(dist);
+        }
+
+        bail!(
+            "the enclo runtime is not installed: {} does not exist. Run `make install` in \
+             the enclo source tree, or point ENCLO_DIST at a directory with {SHIM}, \
+             {SYSTEM_IMAGE}, {ROOT_IMAGE} and {TEMPLATE}",
+            installed.display()
+        )
+    }
+}
+
+/// The source tree a binary at `<repo>/target/{release,debug}/<name>` belongs
+/// to, if that is where it sits.
+fn repo_of(exe: &Path) -> Option<PathBuf> {
+    let profile = exe.parent()?;
+    let name = profile.file_name()?.to_str()?;
+    if name != "release" && name != "debug" {
+        return None;
+    }
+    let target = profile.parent()?;
+    if target.file_name()?.to_str()? != "target" {
+        return None;
+    }
+    Some(target.parent()?.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    fn fill(dist: &Dist) {
+        for file in dist.files() {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn enclo_dist_wins_and_a_missing_file_is_named() {
+        let tmp = TempDir::new("dist-env");
+        let home = Home::at(tmp.path().join("home"));
+        let dir = tmp.path().join("custom");
+        fs::create_dir_all(&dir).unwrap();
+
+        let err = Dist::locate(Some(&dir), &home, None).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("enclo-shim"), "{text}");
+        assert!(text.contains("make install"), "{text}");
+
+        fill(&Dist::in_dir(&dir));
+        // An installed dist exists too, and is not the one chosen.
+        fill(&Dist::in_dir(&home.root().join("dist/current")));
+        assert_eq!(
+            Dist::locate(Some(&dir), &home, None).unwrap(),
+            Dist::in_dir(&dir)
+        );
+    }
+
+    #[test]
+    fn the_installed_dist_is_found_under_the_home() {
+        let tmp = TempDir::new("dist-home");
+        let home = Home::at(tmp.path());
+        let current = tmp.path().join("dist/current");
+        fill(&Dist::in_dir(&current));
+        let dist = Dist::locate(None, &home, None).unwrap();
+        assert_eq!(dist.template, current.join("sandbox-template.ext4"));
+
+        fs::remove_file(current.join("rootfs.erofs")).unwrap();
+        let text = format!("{:#}", Dist::locate(None, &home, None).unwrap_err());
+        assert!(
+            text.contains("rootfs.erofs") && text.contains("make install"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_binary_in_a_source_tree_falls_back_to_that_tree() {
+        let tmp = TempDir::new("dist-repo");
+        let home = Home::at(tmp.path().join("home"));
+        let repo = tmp.path().join("repo");
+        let exe = repo.join("target/debug/enclo");
+        fill(&Dist::in_repo(&repo));
+
+        let dist = Dist::locate(None, &home, Some(&exe)).unwrap();
+        // Always the release shim, whichever profile the CLI was built in.
+        assert_eq!(dist.shim, repo.join("target/release/enclo-shim"));
+        assert_eq!(dist.root_image, repo.join("guest/out/rootfs.erofs"));
+
+        // A binary anywhere else gets no fallback.
+        let elsewhere = tmp.path().join("bin/enclo");
+        let text = format!(
+            "{:#}",
+            Dist::locate(None, &home, Some(&elsewhere)).unwrap_err()
+        );
+        assert!(text.contains("make install"), "{text}");
+    }
+
+    #[test]
+    fn a_home_others_can_write_to_is_refused_and_a_private_one_is_made() {
+        let tmp = TempDir::new("home-private");
+        let home = Home::at(tmp.path().join("fresh"));
+        // Nothing there yet: nothing to object to, and then it is made.
+        home.check_private().unwrap();
+        home.ensure().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(home.root()), 0o700);
+        assert_eq!(mode(&home.sandboxes()), 0o700);
+
+        // A home that is readable by others is fine. Sandboxes are private.
+        fs::set_permissions(home.root(), fs::Permissions::from_mode(0o755)).unwrap();
+        home.ensure().unwrap();
+
+        for (dir, mode) in [
+            (home.root().to_path_buf(), 0o777),
+            (home.root().to_path_buf(), 0o775),
+            (home.sandboxes(), 0o777),
+            (home.sandboxes(), 0o702),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let text = format!("{:#}", home.ensure().unwrap_err());
+            assert!(text.contains("written to by other users"), "{text}");
+            assert!(text.contains("chmod 0700"), "{text}");
+            assert!(text.contains(&dir.display().to_string()), "{text}");
+            assert_eq!(text, format!("{:#}", home.check_private().unwrap_err()));
+            // Refused, and left as it was found.
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        home.ensure().unwrap();
+    }
+
+    #[test]
+    fn nothing_found_names_make_install() {
+        let tmp = TempDir::new("dist-none");
+        let home = Home::at(tmp.path());
+        let text = format!("{:#}", Dist::locate(None, &home, None).unwrap_err());
+        assert!(text.contains("make install"), "{text}");
+    }
+
+    #[test]
+    fn sandbox_paths_follow_the_layout() {
+        let home = Home::at("/h");
+        let id = SandboxId::parse("sb_abcdefgh").unwrap();
+        let sandbox = home.sandbox(&id);
+        assert_eq!(
+            sandbox.disk(),
+            Path::new("/h/sandboxes/sb_abcdefgh/disk.ext4")
+        );
+        assert_eq!(sandbox.run_dir(), Path::new("/h/sandboxes/sb_abcdefgh/run"));
+        assert_eq!(
+            sandbox.exec(7).result(),
+            Path::new("/h/sandboxes/sb_abcdefgh/execs/7/result.json")
+        );
+    }
+}
