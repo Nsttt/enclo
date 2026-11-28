@@ -58,15 +58,16 @@ running VM needs. That includes connecting to a Unix socket, so the filter
 on the VM process can deny the IP socket families and has to leave the Unix
 one. libkrunfw is loaded earlier, in `krun_create_ctx`.
 
-This arrangement inverts milestone 0. In the spike, `enclo-shim vm` binds
-`agent.sock`, creates the socket pair, runs the network stack and the agent
-session, and enters libkrun, all in one process. `enclo-shim run` only
-starts that process and reads its report. Moving the stack, the agent socket
-and the session into the supervisor, and passing the VM end of the socket
-pair across the exec, is a rewrite of the shim. Every boot and throughput
-figure in these documents was measured with the stack inside the VM process
-and has to be measured again. D28 in the [decision log](09-decisions.md) has
-the reasons for the split.
+This arrangement inverted milestone 0, where `enclo-shim vm` bound
+`agent.sock`, ran the network stack and the agent session, and entered
+libkrun, all in one process. Since D34 it is built: the supervisor binds
+`agent.sock` and `run/ctl.sock`, runs the session, the stack and the console
+capture, and passes the VM end of the network socket pair and a lifeline
+pipe to `enclo-shim vm`, which runs libkrun and nothing else. A VM process
+whose supervisor dies powers off by itself within 30 s. On an M1 Max boot to
+ready stayed about 142 ms and throughput about 930 MB/s each way. D28 in the
+[decision log](09-decisions.md) has the reasons for the split, and D34 how
+the interim command uses it.
 
 Both processes change into the sandbox directory and use relative names from
 then on. Unix socket paths are limited to about a hundred bytes, and a data
@@ -147,9 +148,10 @@ shim that is gone is `failed` unless the supervisor said the guest was
 stopping, over the control socket or in `report.json`. The report is for the
 case where no daemon was running when the sandbox ended.
 
-The milestone 0 spike has no daemon, so `enclo-shim run` plays that part. It
-starts the real shim of the spike, `enclo-shim vm`, as a child and judges the
-run by the report the child writes before it asks the guest to stop.
+There is no daemon yet. `enclo-shim run` plays that part for one-shot runs,
+and `enclo-shim serve` for a sandbox that stays up: each starts
+`enclo-shim vm` as a child and writes the report or `run/last.json` itself,
+so a result is recorded however the child ends.
 
 The console log deserves the same suspicion. In milestone 0 libkrun writes it
 straight from the guest's console with no limit, so a guest can make it as

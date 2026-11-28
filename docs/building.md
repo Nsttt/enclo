@@ -62,9 +62,15 @@ which defaults to `~/.enclo`. It is safe to run again. Run it in place of
 
 Milestone 0, "prove the boot path", passes on macOS arm64 and on Linux
 x86-64. On Linux arm64 it has passed only in a VM under nested
-virtualization. The `enclo` command and both of its end-to-end suites pass
-on macOS arm64, and on Linux arm64 in that same kind of VM. Linux x86-64 has
-not run the `enclo` command.
+virtualization. Version 0.1.0 of the `enclo` command and both of its
+end-to-end suites passed on macOS arm64, and on Linux arm64 in that same
+kind of VM. Version 0.2.0, which keeps sandboxes up, has passed only on
+macOS arm64. Its Linux host code is checked with
+`cargo clippy --target aarch64-unknown-linux-musl` and has not run: the
+`SO_PEERCRED` peer check of the control socket, the `/proc` listing of a
+process group that `enclo stop` uses on a stuck supervisor, and
+`cp --reflink` of a frozen disk. Linux x86-64 has not run the `enclo`
+command.
 
 Tested with libkrun 1.19.4, 1.19.7 and 1.19.8, libkrunfw 5.5.0, 5.6.2 and
 5.6.4, erofs-utils 1.7.1, 1.8.6 and 1.9.4, and Rust 1.98 to 1.100. The Linux
@@ -163,9 +169,22 @@ groups then booted the guest.
 
 ## Run enclo-shim by hand
 
-`enclo-shim` is the process that boots one microVM. The `enclo` command
-starts it for every command it runs, and you can start it yourself, which is
-how milestone 0 works.
+`enclo-shim` is the process that boots one microVM. It has four modes:
+
+- `enclo-shim serve --lock-fd N SPEC` is the supervisor of a sandbox that
+  stays up. The `enclo` command starts it at a sandbox's first command. It
+  holds the agent session, the network stack and the console, and answers
+  on `run/ctl.sock`.
+- `enclo-shim vm SPEC` is its child, the VM process, which runs libkrun and
+  nothing else. Only `serve` and `run` start it.
+- `enclo-shim run SPEC` boots, runs the spec's commands once, shuts down
+  and writes `report.json`. This is how milestone 0 works, and how you run
+  it by hand.
+- `enclo-shim ctl RUN_DIR status | exec | kill | shutdown | stream | freeze`
+  is a debugging client of a running supervisor's control socket.
+
+The guest's agent also runs as a helper, `/enclo-agent fs tar-in DEST` and
+`fs tar-out PATH`, which is how `enclo push` and `enclo pull` move files.
 
 A spec file says what one sandbox boots and runs. Copy the example next to
 itself, because the paths in a spec are relative to the spec file, and change
@@ -288,7 +307,8 @@ measurements:
 | `scripts/release.sh` | macOS arm64 only. Builds `target/dist/enclo-<version>-darwin-arm64.tar.gz` from a clean tree and prints its SHA-256. [Making a release](#making-a-release) has the rest |
 | `./target/release/enclo-shim run examples/m0/spec.json` | Boots the spec. It needs a writable disk at `guest/out/upper.ext4`, which is a copy of the template |
 | `make test` | Unit tests, and the network stack's end-to-end tests, which need no VM |
-| `make e2e` | End to end tests of the `enclo` command and of its MCP server, `scripts/e2e-cli.sh` and `scripts/e2e-mcp.py`. They install into a temporary `ENCLO_HOME` and boot real VMs, so they need a machine that can, and a network. The second needs `python3` and takes a minute and a half |
+| `make smoke` | `scripts/serve-smoke.sh`: drives one `enclo-shim serve` through its control socket on a real VM, with stand-in specs and no install |
+| `make e2e` | The smoke test, then end to end tests of the `enclo` command and of its MCP server, `scripts/e2e-cli.sh` and `scripts/e2e-mcp.py`. They install into a temporary `ENCLO_HOME` and boot real VMs, so they need a machine that can, and a network. The MCP suite needs `python3`. On an M1 Max the whole run took 207 s. Each suite stops every VM of every home it made and ends by checking that no process of its temporary directory is left |
 | `make bench` | The boot time and throughput measurements quoted in the design documents |
 | `scripts/m0-bench.py syscalls` | Linux only, needs `strace`. The system calls one sandbox makes, for the seccomp filter |
 | `scripts/m0-bench.py mem` | Linux only. The host memory an idle guest holds |
@@ -329,7 +349,9 @@ scripts/remote-run.sh user@kvm-host env LIBKRUN_LIB_DIR=/home/user/.local/enclo/
 ```
 crates/
   enclo-cli     the `enclo` command and its MCP server
-  enclo-shim    the per-sandbox host process
+  enclo-ctl     the control protocol between the command and a supervisor
+  enclo-tar     tar streams, and an extractor that trusts no archive
+  enclo-shim    the per-sandbox host processes, supervisor and VM
   enclo-vmm     the only crate that links libkrun
   enclo-net     the userspace network stack
   enclo-proto   the protocol between shim and agent

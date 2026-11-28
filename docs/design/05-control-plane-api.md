@@ -153,7 +153,11 @@ running process.
   that stopped waiting can poll.
 - **Errors** carry a stable machine code, a human message, and a request ID.
   `quota_exceeded`, `host_full`, `image_not_found`, `policy_denied`,
-  `not_supported`, and `conflict` are the ones clients branch on.
+  `not_supported`, and `conflict` are the ones clients branch on. The
+  interim command of D34 already uses `conflict`, `not_found`,
+  `invalid_argument`, `unavailable`, `quota_exceeded`, `not_supported`,
+  `image_not_found` and `internal`, and adds `insufficient_storage` and
+  `unsafe_path`, in its `--json` output.
 - **Same request, different host.** A guest has the architecture of its host,
   so a request that works in one context can fail in another. An image with
   no manifest for the host's architecture fails with `image_not_found`. An

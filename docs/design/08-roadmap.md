@@ -233,38 +233,51 @@ an `enclo` command, in `crates/enclo-cli`, that an agent harness can use.
 It is not milestone 1, and no daemon stands behind it. D32 in the
 [decision log](09-decisions.md) records why it was built first.
 
-A sandbox is a private disk under `~/.enclo`. Each command boots a microVM
-on that disk with the milestone 0 shim, runs, and shuts the VM down. Files
-and installed packages persist between commands. Processes do not.
+A sandbox is a private disk under `~/.enclo`. Since version 0.2.0, D34 in
+the decision log, its first command boots a microVM on that disk and the VM
+stays up, with a supervisor process beside it, until it is stopped or has
+had no command for 15 minutes. Files and packages always persist, and
+processes persist while the sandbox is up. Version 0.1.0 booted a VM for
+every command and kept no process.
 
 What it does:
 
 - `enclo setup` registers the MCP server with Claude Code and Codex through
   each harness's own command. `enclo mcp` is that server, on stdio, with
-  seven tools: run, create, write_file, read_file, list, remove and stop.
-- `enclo new`, `exec`, `run`, `ls`, `rm` and `doctor` work from a terminal.
+  nine tools: run, create, write_file, read_file, push, list, remove, stop
+  and shutdown.
+- `enclo new`, `exec`, `run`, `push`, `pull`, `kill`, `stop`, `ls`, `rm`,
+  `prune`, `config` and `doctor` work from a terminal, each with `--json`.
+- Several commands run in one sandbox at once. A sandbox can have a name,
+  can be copied while it runs, and new harness sessions can start from a
+  configured base.
 - The guest is Alpine Linux 3.24.4, by default with 2 vCPUs, 2048 MiB of
-  memory and an 8 GiB sparse disk. A fresh sandbox takes about 5 MB on the
-  host.
+  memory and a 64 GiB sparse disk. A fresh sandbox takes about 5.5 MB on
+  the host.
 - The network is milestone 0's `public` mode, or no network device.
-- One boot per command costs about 0.2 s on Apple silicon.
+- A cold command costs about 0.25 s on Apple silicon with the boot, and a
+  warm one about 5 ms.
 
 What it does not do:
 
-- No process outlives its command, so a dev server or a watcher cannot be
-  left running in a sandbox.
-- A command that times out or is stopped loses what it wrote in its last
-  seconds, because the VM is ended with the disk mounted. The sandbox stays
-  usable.
-- Nothing removes old sandboxes. There is no time to live, and each harness
-  session that uses a tool leaves one behind until `enclo rm`.
-- The guest is Alpine only, and no host directory is shared with it. Code
-  gets in with `git clone` or `write_file`.
+- There is no admission control: each running sandbox holds its memory
+  until it idles out.
+- The guest is Alpine only, no host directory is shared with it, and Docker
+  does not run inside it.
 - On Linux the install is `make install` from source. On an Apple Silicon
   Mac it is a Homebrew cask, which D33 describes. That cask is not the
   release of milestone 1: it bundles no libkrun and no CI builds it.
-- It has no daemon, API, context, deploy, two-process shim or confinement
-  of the VM process. Milestones 1 and 2 still build all of those.
+- It has no daemon, API, context, deploy or confinement of the VM process.
+  The two-process shim of D28 is built, as a supervisor per sandbox.
+  Milestones 1 and 2 still build the rest.
+
+Version 0.2.0 was checked on 28 November 2026 on the same M1 Max: the unit
+tests pass, and `make e2e` passes the serve smoke test, 372 CLI checks and
+178 MCP checks on real VMs, leaving no process behind. Its Linux host code
+is compiled and linted and has not run, and no harness session has used
+it yet. D34 lists what else was not tried.
+
+The runs below are of version 0.1.0.
 
 It was verified by hand on 27 November 2026, on one Apple M1 Max with macOS
 27.0.1:
@@ -727,11 +740,14 @@ These need an answer before the milestone that depends on them.
    and a profile the shim applies to itself are not tried. Milestone 1, and
    answered before the daemon work.
 9. What are boot time and throughput with the network stack in the
-   supervisor? Milestone 1.
+   supervisor? Answered for the interim shim of D34 on an M1 Max: about
+   142 ms to ready and 930 MB/s each way, the same as with the stack in
+   the VM process. Milestone 1 measures its own.
 10. Which size is the one writable-disk size? The example request in the API
     document asks for 8 GiB and the only template measured in milestone 0
-    is 1 GiB. The interim command uses an 8 GiB sparse one, and a fresh
-    sandbox on it takes about 5 MB on the host. Milestone 1.
+    is 1 GiB. The interim command uses a 64 GiB sparse one since version
+    0.2.0, D34, and a fresh sandbox on it takes about 5.5 MB on the host.
+    Milestone 1.
 11. What does a client do when the daemon is newer than it is? The
     one-minor-back rule covers the other direction. A `brew upgrade` under a
     running `enclo mcp` produces this case, so milestone 1.

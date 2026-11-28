@@ -1015,8 +1015,172 @@ D29's version of that question is still open, because its release also
 bundles the libraries. No other Mac and no earlier macOS has run it.
 
 `brew upgrade` replaces the directory sandboxes run from. What that does to
-a command that is running at the time is untested.
+a command that is running at the time is untested. Since D34 a sandbox
+stays up between commands, so the advice is `enclo stop --all` before an
+upgrade; a VM that is up keeps the runtime it booted with until it stops.
 
 **Revisit if.** The owner has a Developer ID. The release is then signed and
 notarized, and the cask drops the step that removes the quarantine
 attribute. Also when milestone 1's release exists, which replaces this one.
+
+## D34. Interim sandboxes stay up between commands, with a supervisor per sandbox and no daemon
+
+**Decision.** In version 0.2.0 a sandbox's first command boots its VM and
+the VM stays up. Files, packages and processes persist while it is up, and
+it shuts down cleanly after 15 minutes with no command running. Commands
+run side by side, files move in and out as tar streams, sandboxes have
+names, defaults live in `enclo config`, and new disks are 64 GiB.
+
+This changes the interim command of D32. It does not reverse D24, D28 or
+D29: the daemon, its API and the release layout are still the plan. Part of
+D28 is now built. A running sandbox is two processes: the supervisor
+`enclo-shim serve`, which runs the agent session, the network stack and the
+console and records every result, and the VM process `enclo-shim vm`, which
+runs libkrun and nothing else. A VM that hangs or dies can be killed and
+its commands still get a result.
+
+**The listener.** Each running sandbox has a control socket,
+`run/ctl.sock`, mode 0600, bound by relative name so a long home path still
+fits. The supervisor checks the peer's uid against its own on every
+connection and closes a mismatch. A frame is a big-endian length, a kind
+byte and a payload: `J` for one JSON object, `D` for raw stream bytes. This
+is an interim protocol against 01 §Three protocols, and the daemon's API is
+expected to replace it. Every request carries `"v": 1`. The `status` and
+`shutdown` requests, and the `ok`, `code` and `message` reply fields, are
+frozen: fields may be added and none removed, so a newer `enclo` can always
+ask an older supervisor what it is and stop it.
+
+**Starting and finding a VM.** There is no start command: a command that
+finds the sandbox stopped boots it. Whoever takes the sandbox's free lock is
+the one starter, so callers that arrive together share one boot. A stale
+socket from a killed supervisor is removed by the next starter, and the lock
+says whether a VM is up, since the kernel frees it when both processes are
+gone. `enclo ls` reads the state from the lock and `run/vm.json` without
+opening a connection: stopped, starting, running with its command count,
+stopping, or busy for a lock held by a copy or a removal.
+
+**Several commands.** Up to 32 commands run at once in one sandbox; the
+33rd is `quota_exceeded`. Each runs in its own process group, and a command
+ends when its first process exits. A background process it left keeps
+running, and what it prints later is discarded unless redirected.
+
+**Two kinds of stop.** At the command line `enclo kill` ends a command and
+leaves the sandbox up, and `enclo stop` shuts the sandbox down. In the MCP
+tools `stop` keeps its 0.1.0 meaning, ending a command, and a new tool,
+`shutdown`, powers off. The names differ because a model that called
+`stop` in 0.1.0 meant "end my command", and keeping that meaning costs a
+harness nothing.
+
+**The shutdown sequence.** Every shutdown goes the same way, whether asked
+for, from the idle timer, a signal or a removed home. Running commands get
+SIGTERM, then SIGKILL after a grace of 5 s (0 for `rm` and `run`). The agent
+syncs and unmounts the disk, or remounts it read-only when unmount fails,
+and says whether that worked. The supervisor waits for that answer at most
+grace plus 20 s, then 10 s for the VM process, then kills it. The worst case
+is 35 s with the default grace, and the disk is clean in every case that
+does not end in that kill. A supervisor that is killed leaves the VM
+process 30 s to notice and power off on its own. A command's timeout ends
+that command and never the VM.
+
+**Idle.** A sandbox is idle when no command runs and no stream or freeze is
+held. The default is 15 minutes, against the 20 minutes the design names
+for the daemon, because nothing else bounds how many VMs a user leaves up.
+`--idle-timeout 0` means never. A server that is still serving does not
+count as activity, since enclo cannot see inside one. Host sleep does not
+advance the timer, and the supervisor sets the guest clock when it finds the
+two clocks more than 2 s apart. There is no time to live.
+
+**Agent capabilities.** The agent announces `exec.multi`, `exec.signal`,
+`exec.stdin`, `poweroff.grace`, `fs.freeze`, `clock` and `fs.tar`. The
+protocol version stays 1. A new shim refuses a guest image that lacks a
+capability it needs before the disk is mounted, and says to reinstall. A
+sandbox made by 0.1.0 boots on the new runtime with its disk as it is.
+
+**Config.** `$ENCLO_HOME/config.json`, mode 0600, holds five keys:
+`sandbox.defaults.cpus`, `sandbox.defaults.memory`,
+`sandbox.defaults.idle_timeout`, `session.base` and `prune.older_than`. A
+flag wins over `ENCLO_CPUS`, `ENCLO_MEMORY_MIB` and
+`ENCLO_IDLE_TIMEOUT_SECS`, which win over the file, which wins over the
+built-in defaults. No MCP tool writes the file. `session.base` names a
+sandbox that every new harness session starts as a copy of, running or not,
+and `prune.older_than` sets the age of the start-up prune. `enclo setup`
+carries the three variables into the harness registration when they are
+set.
+
+**Error codes.** Every failure carries one of the codes of 05 §Conventions.
+`conflict`, `not_found`, `invalid_argument`, `unavailable`, `quota_exceeded`
+and `internal` keep their meanings. `not_supported`, `insufficient_storage`,
+`image_not_found` and `unsafe_path` are added, the last for an archive
+member the extractor refused. `host_full` and `policy_denied` stay reserved.
+`--json` on every command gives the code as `error_code`.
+
+**Disk.** New sandboxes get a 64 GiB sparse disk, the interim answer to
+open question 10. mke2fs would give that size a 512 MiB journal, which the
+guest fills in on the host as it writes, so the journal is fixed at 64 MiB,
+what an 8 GiB disk gets. The upper filesystem is mounted with
+`noinit_itable`, so the inode tables are not zeroed in the background. An
+empty disk takes 5,568 KiB on the host, and a running sandbox that did
+nothing for 20 minutes, with an idle timeout of 30, took 5,744 KiB, the
+same as after 5 minutes and after it stopped, measured on an M1 Max. Sandboxes made
+before keep their disk and its size, and so do their copies. An install
+rebuilds the template only when it is missing or of the wrong length, which
+needs no network.
+
+**Names and prune.** A name is a lowercase letter, then up to 31 lowercase
+letters, digits and hyphens, not ending in a hyphen, and not `current` or
+`all`. Names have no underscore, so a name is never an id. `enclo prune`
+and the MCP server's start-up prune remove only unnamed sandboxes that
+`enclo run`, `enclo doctor` or the MCP server made, unused for 14 days, and
+never the session base, `current` or one that is running. A name is the
+interim form of the design's `persistent` flag: what has one is kept.
+
+**Considered.** The daemon of D24 first. It would also keep sandboxes up,
+and it needs a start-on-demand daemon, its API and adoption of running VMs
+before any of this works. A supervisor per sandbox gives the same lifetime
+to the same harness calls, and the daemon can adopt the supervisors later
+since each already answers on its own socket.
+
+**Cost.** A running sandbox holds its memory until it idles out, and there
+is no admission control: a user can start more VMs than the machine has
+memory for. `enclo stop --all` is the remedy.
+
+Each sandbox keeps a console log, capped, and a supervisor log under
+`run/`.
+
+On macOS the supervisor and the VM process run as the user with no
+sandbox profile, as in 0.1.0, but they now live for minutes instead of one
+command.
+
+The MCP tools have no `pull`. Nothing a model asks for writes files to the
+user's machine; `enclo pull` is for a person at a terminal.
+
+Two workspace crates were added, `enclo-ctl` for the control protocol and
+`enclo-tar` for the tar streams and the extractor.
+
+**What was run and what was not.** On an Apple M1 Max with macOS 27.0.1:
+`make e2e` passed with the serve smoke test, 372 CLI checks and 178 MCP
+checks, ending with no process of either temporary home left. A cold
+command takes about 0.25 s, a warm one 5 ms, a 70 MiB push 0.27 s and its
+pull 0.15 s, boot to ready about 142 ms, and the network about 930 MB/s each
+way, the same as before the shim split. A reinstall while a sandbox was up
+kept it running on the supervisor it had, with its processes, and it then
+stopped cleanly. That the next boot uses the new runtime follows from
+the boot reading the dist each time, and no run checked it.
+
+Not run: the Linux host code, which is compiled and linted for
+aarch64-unknown-linux-musl only, among it the `SO_PEERCRED` peer check, the
+`/proc` listing of a process group, `cp --reflink` of a frozen disk and the
+`POLLHUP` rule for a client that went away. Host sleep with a sandbox up was
+not tried, so the clock resync has been tested only with an injected clock.
+A real `brew upgrade` from 0.1.0 to 0.2.0 was not tried. The low-disk
+shutdown was tested with an injected free-space figure. No real Claude Code
+or Codex session has used 0.2.0 yet.
+
+The first three work packages of the plan each had a separate tester
+and code reviewer, and the fourth a code reviewer. Packages 5 to 10 were
+built and checked by one engineer, with no separate review; see the
+branch's commit messages.
+
+**Revisit if.** The daemon exists. It takes over starting and adopting
+supervisors, its API replaces the control socket for clients, and a new
+entry closes this one.

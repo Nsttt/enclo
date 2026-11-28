@@ -202,8 +202,8 @@ The release ships one disk template and no `mke2fs`, so milestones 1 and 2
 have one writable-disk size, and a create request that asks for another is
 refused. `GET /v1/node` and `enclo doctor` report the size. Which size it is
 has not been chosen. Milestone 0 measured a 1 GiB template, described under
-[Storage](03-storage.md#sandbox-disks), and the interim command uses an
-8 GiB one.
+[Storage](03-storage.md#sandbox-disks), and the interim command uses a
+64 GiB sparse one since D34.
 
 The install downloads nothing beyond the release. The first image pull
 happens in `enclo setup`.

@@ -659,14 +659,22 @@ can run today. So these gaps are open now, and not in a later milestone.
   refuses loopback, private ranges and the cloud metadata address, or it has
   no network device. There is no floor computed from the host's interfaces
   and no other policy to choose.
-- **Sandboxes pile up.** There is no time to live and no idle timeout. Each
-  harness session that uses a tool leaves a sandbox behind until `enclo rm`,
-  with a sparse disk that can grow to 8 GiB.
+- **Sandboxes pile up, more slowly.** There is no time to live. A VM shuts
+  down after 15 minutes with no command running, and the MCP server removes
+  unnamed session sandboxes unused for 14 days when it starts, but the disks
+  of the rest stay until `enclo rm` or `enclo prune`, each sparse and able
+  to grow to 64 GiB.
 - **Memory is capped per sandbox only.** One sandbox gets at most the host's
-  cores as vCPUs and half its memory. Nothing counts across sandboxes.
-- **A stopped command loses its last writes.** A timeout or the stop tool
-  ends the VM with the disk mounted. The sandbox stays usable, and what the
-  command wrote in its last seconds is gone.
+  cores as vCPUs and half its memory. Nothing counts across sandboxes, and
+  since D34 a sandbox holds its memory for as long as its VM stays up.
+- **The VM processes live longer.** On macOS the supervisor and the VM
+  process still run unconfined as the user, and since D34 they run for
+  minutes between commands instead of for one command.
+- **A hard stop loses the last writes.** Since D34 a timeout or the stop
+  tool ends only the command, and a shutdown unmounts the disk. Only a VM
+  process that has to be killed, after 35 s, or a host that loses power
+  leaves the disk mounted, and then what was written in the last seconds
+  is gone.
 
 ## Side channels
 

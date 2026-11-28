@@ -186,8 +186,9 @@ milestone 2, so until then the comparison favors Microsandbox.
 
 None of the three is built as designed. What exists is milestone 0 and an
 interim `enclo` command with an MCP server and `enclo setup`. It has no
-daemon and boots a VM for each command, so a sandbox's disk outlives the
-harness session and its processes do not. It refuses private networks with
+daemon. Since D34 a sandbox's VM stays up between commands, with a
+supervisor process of its own, and shuts down after 15 minutes with no
+command running. Its disk outlives the harness session. It refuses private networks with
 milestone 0's fixed list of ranges. The
 [roadmap](08-roadmap.md#the-interim-command) says what it does and what it
 lacks.

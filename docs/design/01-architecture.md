@@ -211,11 +211,13 @@ network only through the supervisor's stack. On macOS no such filter exists.
 Unless a Seatbelt profile ships there, the split contains nothing, and a
 guest escape lands in the user's account. D28 records the choice.
 
-The split inverts milestone 0. There `enclo-shim vm` holds the network stack
-and enters libkrun in the same process, and `enclo-shim run` only starts it
-and reads its report. Moving the stack out is a rewrite of the shim. The boot
-and throughput figures in these documents were measured before it and have to
-be measured again.
+The split inverted milestone 0, where `enclo-shim vm` held the network stack
+and entered libkrun in the same process. It is built since D34: the
+supervisor, `enclo-shim serve` or the one-shot `enclo-shim run`, holds the
+agent session, the network stack and the console, and `enclo-shim vm` runs
+libkrun and nothing else. On an M1 Max boot to ready and throughput did not
+change, about 142 ms and 930 MB/s each way. No seccomp filter or Seatbelt
+profile ships yet, so on both platforms the split contains nothing so far.
 
 libkrun's 1.19 release makes one process per VM close to mandatory anyway.
 `krun_start_enter` takes over the calling process and returns only when the
