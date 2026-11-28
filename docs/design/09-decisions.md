@@ -1173,8 +1173,18 @@ aarch64-unknown-linux-musl only, among it the `SO_PEERCRED` peer check, the
 `POLLHUP` rule for a client that went away. Host sleep with a sandbox up was
 not tried, so the clock resync has been tested only with an injected clock.
 A real `brew upgrade` from 0.1.0 to 0.2.0 was not tried. The low-disk
-shutdown was tested with an injected free-space figure. No real Claude Code
-or Codex session has used 0.2.0 yet.
+shutdown was tested with an injected free-space figure.
+
+Two real harness sessions used 0.2.0 on 28 November 2026, each given the
+server on its command line with a temporary `ENCLO_HOME`, so nothing was
+registered in its configuration. Claude Code 2.1.332 installed python3,
+started `python3 -m http.server` with nohup in one call, fetched it in a
+later call, ran two commands at once, shut the sandbox down and found the
+server gone and python3 still installed after the next boot, in 67 s.
+Codex CLI 0.172.0 did the same server, shutdown and check in 28 s. The
+Claude Code session found that `localhost` in the guest resolves to `::1`
+first, so a server that listens on IPv4 only is reached at `127.0.0.1`,
+and busybox `wget` does not fall back.
 
 The first three work packages of the plan each had a separate tester
 and code reviewer, and the fourth a code reviewer. Packages 5 to 10 were
