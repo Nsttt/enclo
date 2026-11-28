@@ -1005,9 +1005,14 @@ for it. That check is still due before the first release that bundles them.
 The install needs Alpine's download server. If that server is down, the
 install fails.
 
-It was installed and run on the Mac that built it, and on no other. D29's
-open question, whether a shim signed on one Mac runs on a second, is still
-open.
+It has run on two Macs. On 28 November 2026 the release was installed from
+the tap on the M1 Max that built it, with macOS 27.0.1, and on an M4 Max
+with macOS 27.2.1 and Homebrew 7.0.16 that had never built the project. On
+both, `enclo doctor` passed, the shim still carried the hypervisor
+entitlement, and a sandbox installed a package from the network. So a shim
+signed ad hoc on one Mac does run on a second, which was an open question.
+D29's version of that question is still open, because its release also
+bundles the libraries. No other Mac and no earlier macOS has run it.
 
 `brew upgrade` replaces the directory sandboxes run from. What that does to
 a command that is running at the time is untested.

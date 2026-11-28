@@ -294,6 +294,17 @@ It was verified by hand on 27 November 2026, on one Apple M1 Max with macOS
   pre-approved with `default_tools_approval_mode = "approve"` in Codex's
   configuration. An interactive Codex session was not tried.
 
+The Homebrew install of D33 was verified on 28 November 2026. With the code
+of release 0.1.0, `make test` passes 247 unit tests and `make e2e` passes
+the same 339 checks. `brew install nsttt/enclo/enclo` from the public tap
+was run on that M1 Max and on an M4 Max with macOS 27.2.1 that had never
+built the project. On both, `enclo doctor` printed three ok lines and
+`enclo run` installed a package from the network in a sandbox. On the M1
+Max the installed command also answered MCP tool calls and registered
+itself as `/opt/homebrew/bin/enclo` with `claude` and `codex` pointed at
+temporary configuration directories. No harness session has used the
+Homebrew install, and it was uninstalled from both Macs afterwards.
+
 Every run above was on macOS arm64. On Linux the command ran in one place,
 an Ubuntu 24.04 arm64 VM under nested virtualization on Apple Silicon, the
 same kind of host as the Linux arm64 run of milestone 0. There the unit
@@ -364,8 +375,9 @@ the milestone depends on the answers.
    signature and the hypervisor entitlement, bundle libkrun and libkrunfw
    with their install names changed and their signatures redone, and boot a
    guest on a Mac that has never built the project. Other projects built on
-   libkrun ship binaries signed this way. Nobody has run ours on a second
-   machine.
+   libkrun ship binaries signed this way. The cask release of D33, signed
+   ad hoc by hand and with no bundled libraries, ran on a second Mac. The
+   CI build with bundled libraries has not been tried.
 
 ### The work
 

@@ -256,9 +256,10 @@ machine that made it. Two shipping projects sign this way on one machine and
 run on another. krunkit signs ad hoc with the entitlement at build time and
 Homebrew's core tap distributes the result as bottles. Microsandbox's tap
 formula installs a prebuilt binary that carries the entitlement, and reports
-describe its signature as ad hoc. Nobody has run an Enclo binary signed on
-one Mac on a second one. That test comes before the daemon work in
-milestone 1.
+describe its signature as ad hoc. The cask release of D33 was signed this
+way on an M1 Max and ran on an M4 Max that had never built the project. That
+release bundles no libraries, so the same test with bundled ones still comes
+before the daemon work in milestone 1.
 
 Homebrew can sign a binary again when it installs one. Its current source
 keeps the entitlements when it does, and the formula installs the shim as a

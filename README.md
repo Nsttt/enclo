@@ -145,8 +145,9 @@ enclo rm current                # current is the last one `enclo new` made
   a file unless it is notarized, so the cask takes that mark off enclo's
   own files. You are trusting the tap and the checksum in it, as you would
   with a Homebrew formula from any tap.
-- The release was built, installed and run on one Mac. Nobody has installed
-  it on a second one yet.
+- The release was built on one Mac and installed from the tap on two, an M1
+  Max with macOS 27.0.1 and an M4 Max with macOS 27.2.1. No other Mac and no
+  earlier macOS has run it.
 - It is tested on macOS arm64, and on Linux arm64 in a virtual machine. On
   a Linux host that is itself a virtual machine, boot is slow and grows with
   the sandbox's memory: about 15 s at the default 2048 MiB and under 2 s at
