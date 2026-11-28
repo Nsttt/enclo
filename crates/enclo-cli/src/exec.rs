@@ -37,9 +37,11 @@
 //! group, itself included, so that no VM outlives the command it was for.
 //!
 //! What this file leaves out: stdin, a terminal for the command, and keeping
-//! processes alive between commands. The agent protocol has none of them.
-//! It also cannot stop a command gently: a timeout or a [`stop`] ends the VM
-//! with the disk mounted, and the next boot replays the ext4 journal.
+//! processes alive between commands. A command that runs out of time is
+//! ended inside the guest, and the shim then powers the guest off as after
+//! any other command, with the disk unmounted. A [`stop`] is rougher: it
+//! ends the shim and its VM where they stand, and the next boot replays the
+//! ext4 journal.
 
 use std::error::Error;
 use std::fmt;
@@ -1936,6 +1938,7 @@ mod tests {
                 argv: command.argv.clone(),
                 env: command.env.clone(),
                 cwd: command.cwd.clone(),
+                ..Default::default()
             }),
         );
         assert!(prost::Message::encoded_len(&frame) <= enclo_proto::MAX_FRAME_LEN);
@@ -1949,6 +1952,7 @@ mod tests {
                 argv: command.argv.clone(),
                 env: command.env.clone(),
                 cwd: command.cwd.clone(),
+                ..Default::default()
             }),
         );
         assert!(prost::Message::encoded_len(&frame) <= enclo_proto::MAX_FRAME_LEN);

@@ -1,5 +1,9 @@
 //! The shim's side of the agent link: wait for the guest to dial in, configure
 //! it, run the spec's commands, and ask it to power off.
+//!
+//! A command that runs out of time is ended inside the guest, with SIGTERM
+//! and then SIGKILL to its process group, and the guest is powered off like
+//! after any other command. The disk is unmounted either way.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -11,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use enclo_proto::{
-    Body, Configure, ExecStart, Frame, Hello, Network, PROTOCOL_VERSION, Poweroff, Ready,
-    RootMount, capability, read_frame, write_frame,
+    Body, Bye, CONTROL_STREAM, Configure, ExecExit, ExecSignal, ExecStart, Frame, Hello, Network,
+    PROTOCOL_VERSION, Poweroff, Ready, RootMount, capability, read_frame, write_frame,
 };
 
 use crate::spec::{ExecSpec, Spec};
@@ -252,11 +256,25 @@ impl Sink {
     }
 }
 
+/// What an agent must offer beyond `exec` for this shim to use it: commands
+/// it can signal, and a power-off that says whether the disk was unmounted.
+/// An agent without them is the one from 0.1.0.
+const REQUIRED_CAPABILITIES: [&str; 3] = [
+    capability::EXEC_MULTI,
+    capability::EXEC_SIGNAL,
+    capability::POWEROFF_GRACE,
+];
+
+/// How long a command gets between SIGTERM and SIGKILL once its time is up,
+/// and how long the shim then waits for the kill to show.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+
 pub struct Session {
     stream: UnixStream,
     pub marks: BootMarks,
     pub hello: Hello,
     pub ready: Ready,
+    kill_grace: Duration,
 }
 
 /// Blocks until `fd` is readable or the deadline passes.
@@ -354,15 +372,22 @@ fn kind(frame: &Frame) -> &'static str {
         Some(Body::ExecStart(_)) => "exec start",
         Some(Body::ExecOutput(_)) => "exec output",
         Some(Body::ExecExit(_)) => "exec exit",
+        Some(Body::ExecSignal(_)) => "exec signal",
+        Some(Body::ExecStdin(_)) => "exec stdin",
+        Some(Body::ExecWindow(_)) => "exec window",
         Some(Body::Poweroff(_)) => "poweroff",
         Some(Body::Bye(_)) => "bye",
+        Some(Body::FsFreeze(_)) => "fs freeze",
+        Some(Body::FsThaw(_)) => "fs thaw",
+        Some(Body::FsState(_)) => "fs state",
+        Some(Body::Clock(_)) => "clock",
         None => "an empty frame",
     }
 }
 
 /// Text from the agent, cut down to something safe to put in an error
 /// message: no control characters, and not much of it.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
@@ -411,6 +436,16 @@ impl Session {
         }
         if !hello.capabilities.iter().any(|c| c == capability::EXEC) {
             bail!("agent does not offer the {:?} capability", capability::EXEC);
+        }
+        // Refused here, before configure, so an agent this shim cannot end
+        // cleanly never gets to mount the writable disk.
+        for needed in REQUIRED_CAPABILITIES {
+            if !hello.capabilities.iter().any(|c| c == needed) {
+                bail!(
+                    "the guest image is older than this enclo-shim: it lacks {needed}. \
+                     Reinstall enclo, or run `make guest`"
+                );
+            }
         }
 
         let clock_unix_ns = SystemTime::now()
@@ -473,16 +508,16 @@ impl Session {
             },
             hello,
             ready,
+            kill_grace: KILL_GRACE,
         })
     }
 
     /// Runs one command and copies its output, as it arrives, to the files
     /// the spec names or to this process's stdout and stderr.
     ///
-    /// A command that runs out of time is a result, not an error. The agent
-    /// is still inside that command and reads nothing until it ends, so after
-    /// a timeout this session can run no more commands and cannot be powered
-    /// off. The caller has to stop the VM.
+    /// A command that runs out of time is a result, not an error. Its
+    /// process group is ended first, so the session can go on to power the
+    /// guest off. See [`Session::end_command`].
     pub fn exec(
         &mut self,
         stream_id: u32,
@@ -497,6 +532,9 @@ impl Session {
             argv: exec.argv.clone(),
             env: exec.env.clone(),
             cwd: exec.cwd.clone(),
+            stdin: false,
+            helper: String::new(),
+            out_window: 0,
         };
         let timeout = |stdout: &Sink, stderr: &Sink| ExecResult {
             argv: shown_argv(&exec.argv),
@@ -516,62 +554,85 @@ impl Session {
             &Frame::on(stream_id, Body::ExecStart(start)),
         ) {
             Ok(()) => {}
+            // The agent never took the whole frame, so there is no command
+            // to end.
             Err(e) if timed_out(&e) => return Ok(timeout(&stdout, &stderr)),
             Err(e) => return Err(e).context("sending exec"),
         }
 
+        let mut sinks = Sinks {
+            stream_id,
+            argv: &exec.argv,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        };
         loop {
-            let frame = match read_frame_until(&self.stream, deadline) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => bail!(
-                    "the agent hung up while running {:?}",
-                    shown_argv(&exec.argv)
-                ),
-                Err(e) if timed_out(&e) => return Ok(timeout(&stdout, &stderr)),
+            let exit = match read_frame_until(&self.stream, deadline) {
+                Ok(frame) => sinks.take(frame)?,
+                Err(e) if timed_out(&e) => {
+                    self.end_command(&mut sinks)?;
+                    return Ok(timeout(&stdout, &stderr));
+                }
                 Err(e) => return Err(e).context("reading from the agent"),
             };
-            if frame.stream != stream_id {
-                bail!(
-                    "agent sent a frame for stream {} while only {stream_id} is open",
-                    frame.stream
-                );
-            }
-            match frame.body {
-                Some(Body::ExecOutput(output)) => {
-                    let sink = if output.fd == 2 {
-                        &mut stderr
+            if let Some(exit) = exit {
+                return Ok(ExecResult {
+                    argv: shown_argv(&exec.argv),
+                    outcome: if exit.signal != 0 {
+                        Outcome::Signaled
                     } else {
-                        &mut stdout
-                    };
-                    sink.write(&output.data);
-                }
-                Some(Body::ExecExit(exit)) => {
-                    return Ok(ExecResult {
-                        argv: shown_argv(&exec.argv),
-                        outcome: if exit.signal != 0 {
-                            Outcome::Signaled
-                        } else {
-                            Outcome::Exited
-                        },
-                        code: Some(exit.code),
-                        signal: exit.signal,
-                        guest_duration: Duration::from_nanos(exit.duration_ns),
-                        host_duration: started.elapsed(),
-                        stdout_bytes: stdout.seen,
-                        stderr_bytes: stderr.seen,
-                        stdout_truncated: stdout.truncated(),
-                        stderr_truncated: stderr.truncated(),
-                    });
-                }
-                _ => bail!("unexpected {} during exec", kind(&frame)),
+                        Outcome::Exited
+                    },
+                    code: Some(exit.code),
+                    signal: exit.signal,
+                    guest_duration: Duration::from_nanos(exit.duration_ns),
+                    host_duration: started.elapsed(),
+                    stdout_bytes: stdout.seen,
+                    stderr_bytes: stderr.seen,
+                    stdout_truncated: stdout.truncated(),
+                    stderr_truncated: stderr.truncated(),
+                });
             }
         }
     }
 
-    /// Asks the agent to sync, unmount, and stop, and waits for it to confirm
-    /// the disks are clean. After this returns the guest stops as soon as the
-    /// session is dropped.
-    pub fn poweroff(&mut self, timeout: Duration) -> Result<()> {
+    /// Ends a command whose time is up: SIGTERM to its process group, then
+    /// SIGKILL if it has not exited within the grace, then the same wait
+    /// once more. What the command prints on its way out is kept.
+    ///
+    /// It returns when the agent reports the exit, and also when it never
+    /// does. The caller records a timeout either way and powers the guest
+    /// off, which ends whatever is left.
+    fn end_command(&self, sinks: &mut Sinks) -> Result<()> {
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let deadline = Instant::now() + self.kill_grace;
+            let frame = Frame::on(sinks.stream_id, Body::ExecSignal(ExecSignal { signal }));
+            match write_frame_until(&self.stream, deadline, &frame) {
+                Ok(()) => {}
+                Err(e) if timed_out(&e) => return Ok(()),
+                Err(e) => return Err(e).context("sending a signal for the command"),
+            }
+            loop {
+                match read_frame_until(&self.stream, deadline) {
+                    Ok(frame) => {
+                        if sinks.take(frame)?.is_some() {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) if timed_out(&e) => break,
+                    Err(e) => return Err(e).context("reading from the agent"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the agent to end every process, giving them `grace_ms` between
+    /// SIGTERM and SIGKILL, then to sync, unmount, and stop. Returns the
+    /// agent's last word, which says whether the writable disk was
+    /// unmounted. After this returns the guest stops as soon as the session
+    /// is dropped.
+    pub fn poweroff(&mut self, grace_ms: u32, timeout: Duration) -> Result<Bye> {
         let deadline = Instant::now() + timeout;
         let late = || {
             anyhow!(
@@ -582,21 +643,72 @@ impl Session {
         match write_frame_until(
             &self.stream,
             deadline,
-            &Frame::control(Body::Poweroff(Poweroff {})),
+            &Frame::control(Body::Poweroff(Poweroff { grace_ms })),
         ) {
             Ok(()) => {}
             Err(e) if timed_out(&e) => return Err(late()),
             Err(e) => return Err(e).context("sending poweroff"),
         }
-        match read_frame_until(&self.stream, deadline) {
-            Ok(Some(Frame {
-                body: Some(Body::Bye(_)),
-                ..
-            })) => Ok(()),
-            Ok(Some(other)) => Err(anyhow!("expected bye, got {}", kind(&other))),
-            Ok(None) => Err(anyhow!("the agent hung up before saying bye")),
-            Err(e) if timed_out(&e) => Err(late()),
-            Err(e) => Err(e).context("waiting for the agent's bye"),
+        loop {
+            match read_frame_until(&self.stream, deadline) {
+                Ok(Some(Frame {
+                    body: Some(Body::Bye(bye)),
+                    ..
+                })) => return Ok(bye),
+                // The last frames of a command that was given up on. The
+                // power-off is what ended it, so they arrive ahead of the
+                // bye, and nobody is waiting for them any more.
+                Ok(Some(Frame {
+                    stream,
+                    body: Some(Body::ExecOutput(_) | Body::ExecExit(_)),
+                })) if stream != CONTROL_STREAM => {}
+                Ok(Some(other)) => return Err(anyhow!("expected bye, got {}", kind(&other))),
+                Ok(None) => return Err(anyhow!("the agent hung up before saying bye")),
+                Err(e) if timed_out(&e) => return Err(late()),
+                Err(e) => return Err(e).context("waiting for the agent's bye"),
+            }
+        }
+    }
+}
+
+/// Where the frames of the one command in progress go.
+struct Sinks<'a> {
+    stream_id: u32,
+    argv: &'a [String],
+    stdout: &'a mut Sink,
+    stderr: &'a mut Sink,
+}
+
+impl Sinks<'_> {
+    /// Takes what a read returned: writes output to its sink, and returns
+    /// the exit when the frame is one. Anything else from the agent while a
+    /// command runs is a broken session.
+    fn take(&mut self, frame: Option<Frame>) -> Result<Option<ExecExit>> {
+        let Some(frame) = frame else {
+            bail!(
+                "the agent hung up while running {:?}",
+                shown_argv(self.argv)
+            );
+        };
+        if frame.stream != self.stream_id {
+            bail!(
+                "agent sent a frame for stream {} while only {} is open",
+                frame.stream,
+                self.stream_id
+            );
+        }
+        match frame.body {
+            Some(Body::ExecOutput(output)) => {
+                let sink = if output.fd == 2 {
+                    &mut *self.stderr
+                } else {
+                    &mut *self.stdout
+                };
+                sink.write(&output.data);
+                Ok(None)
+            }
+            Some(Body::ExecExit(exit)) => Ok(Some(exit)),
+            _ => bail!("unexpected {} during exec", kind(&frame)),
         }
     }
 }
@@ -605,13 +717,15 @@ impl Session {
 mod tests {
     use std::thread;
 
-    use enclo_proto::{Bye, write_frame};
+    use std::sync::mpsc::{Receiver, channel};
+
+    use enclo_proto::{ExecOutput, write_frame};
 
     use super::*;
 
     fn bye_bytes() -> Vec<u8> {
         let mut wire = Vec::new();
-        write_frame(&mut wire, &Frame::control(Body::Bye(Bye {}))).unwrap();
+        write_frame(&mut wire, &Frame::control(Body::Bye(Bye::default()))).unwrap();
         wire
     }
 
@@ -620,7 +734,7 @@ mod tests {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.write_all(&bye_bytes()).unwrap();
         let frame = read_frame_until(&ours, Instant::now() + Duration::from_secs(5)).unwrap();
-        assert_eq!(frame, Some(Frame::control(Body::Bye(Bye {}))));
+        assert_eq!(frame, Some(Frame::control(Body::Bye(Bye::default()))));
     }
 
     #[test]
@@ -715,8 +829,7 @@ mod tests {
             1,
             Body::ExecStart(ExecStart {
                 argv: vec!["x".repeat(900 * 1024)],
-                env: Vec::new(),
-                cwd: String::new(),
+                ..ExecStart::default()
             }),
         );
 
@@ -857,6 +970,10 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Short, so a test that goes through SIGTERM and SIGKILL takes a
+    /// fraction of a second.
+    const TEST_KILL_GRACE: Duration = Duration::from_millis(150);
+
     /// A stand-in agent on the other end of a socket pair: it reads the exec
     /// start, plays `frames` back, then keeps the connection open and says
     /// nothing until the shim hangs up, as an agent does while a command is
@@ -883,7 +1000,54 @@ mod tests {
             },
             hello: Hello::default(),
             ready: Ready::default(),
+            kill_grace: TEST_KILL_GRACE,
         }
+    }
+
+    /// A stand-in agent that answers each frame the shim sends: `answer`
+    /// gets the frame and returns what to send back. Every frame it was
+    /// sent also comes out of the receiver, so a test can say what the shim
+    /// asked for and in which order.
+    fn session_with_scripted_agent(
+        mut answer: impl FnMut(&Frame) -> Vec<Frame> + Send + 'static,
+    ) -> (Session, Receiver<Frame>) {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (seen, asked) = channel();
+        thread::spawn(move || {
+            while let Ok(Some(frame)) = read_frame(&mut theirs) {
+                let replies = answer(&frame);
+                let _ = seen.send(frame);
+                for reply in replies {
+                    if write_frame(&mut theirs, &reply).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let now = Instant::now();
+        let session = Session {
+            stream: ours,
+            marks: BootMarks {
+                agent_connected: now,
+                hello: now,
+                ready: now,
+            },
+            hello: Hello::default(),
+            ready: Ready::default(),
+            kill_grace: TEST_KILL_GRACE,
+        };
+        (session, asked)
+    }
+
+    /// The signals among the frames a scripted agent was sent, in order.
+    fn signals(asked: &Receiver<Frame>) -> Vec<i32> {
+        asked
+            .try_iter()
+            .filter_map(|frame| match frame.body {
+                Some(Body::ExecSignal(signal)) => Some(signal.signal),
+                _ => None,
+            })
+            .collect()
     }
 
     fn exec_spec(name: &str, timeout_secs: u64) -> ExecSpec {
@@ -966,6 +1130,255 @@ mod tests {
             b"part"
         );
         cleanup(&spec);
+    }
+
+    #[test]
+    fn a_command_over_its_time_gets_sigterm_and_then_sigkill() {
+        let spec = exec_spec("ladder", 1);
+        // A command that prints, shrugs off SIGTERM with one more line, and
+        // goes only when it is killed.
+        let (mut session, asked) = session_with_scripted_agent(|frame| match &frame.body {
+            Some(Body::ExecStart(_)) => vec![output(1, b"partial ")],
+            Some(Body::ExecSignal(signal)) if signal.signal == libc::SIGTERM => {
+                vec![output(1, b"told to stop ")]
+            }
+            Some(Body::ExecSignal(_)) => vec![output(2, b"killed"), exit(137, 9)],
+            _ => Vec::new(),
+        });
+        let started = Instant::now();
+        let result = session.exec(1, &spec, None).unwrap();
+        let took = started.elapsed();
+
+        assert_eq!((result.outcome, result.code), (Outcome::TimedOut, None));
+        assert_eq!(signals(&asked), [libc::SIGTERM, libc::SIGKILL]);
+        // One second of timeout, then the whole grace after SIGTERM.
+        assert!(
+            took >= Duration::from_secs(1) + TEST_KILL_GRACE,
+            "took {took:?}"
+        );
+        // What it printed on the way out is kept with the rest.
+        assert_eq!(
+            std::fs::read(spec.stdout_file.as_ref().unwrap()).unwrap(),
+            b"partial told to stop "
+        );
+        assert_eq!(
+            std::fs::read(spec.stderr_file.as_ref().unwrap()).unwrap(),
+            b"killed"
+        );
+        assert_eq!((result.stdout_bytes, result.stderr_bytes), (21, 6));
+        cleanup(&spec);
+    }
+
+    #[test]
+    fn a_command_that_goes_at_sigterm_is_not_killed() {
+        let spec = exec_spec("gentle", 1);
+        let (mut session, asked) = session_with_scripted_agent(|frame| match &frame.body {
+            Some(Body::ExecSignal(_)) => vec![exit(143, 15)],
+            _ => Vec::new(),
+        });
+        let result = session.exec(1, &spec, None).unwrap();
+        // Still a timeout: the command did not end by itself.
+        assert_eq!((result.outcome, result.code), (Outcome::TimedOut, None));
+        assert_eq!(signals(&asked), [libc::SIGTERM]);
+        cleanup(&spec);
+    }
+
+    #[test]
+    fn a_command_that_survives_sigkill_is_given_up_on_and_still_a_timeout() {
+        let spec = exec_spec("stuck", 1);
+        let (mut session, asked) = session_with_scripted_agent(|frame| match &frame.body {
+            Some(Body::ExecStart(_)) => vec![output(1, b"kept")],
+            _ => Vec::new(),
+        });
+        let started = Instant::now();
+        let result = session.exec(1, &spec, None).unwrap();
+        let took = started.elapsed();
+        assert_eq!((result.outcome, result.code), (Outcome::TimedOut, None));
+        assert_eq!(signals(&asked), [libc::SIGTERM, libc::SIGKILL]);
+        // The grace once after each signal, and it does not wait for ever.
+        assert!(
+            took >= Duration::from_secs(1) + 2 * TEST_KILL_GRACE,
+            "took {took:?}"
+        );
+        assert!(took < Duration::from_secs(4), "took {took:?}");
+        assert_eq!(
+            std::fs::read(spec.stdout_file.as_ref().unwrap()).unwrap(),
+            b"kept"
+        );
+        cleanup(&spec);
+    }
+
+    #[test]
+    fn poweroff_names_the_grace_and_skips_the_last_frames_of_a_command() {
+        let (mut session, asked) = session_with_scripted_agent(|frame| match &frame.body {
+            // A command the shim gave up on is ended by the power-off, and
+            // its last output and its exit come before the bye.
+            Some(Body::Poweroff(_)) => vec![
+                output(1, b"late"),
+                exit(137, 9),
+                Frame::control(Body::Bye(Bye {
+                    clean: true,
+                    detail: String::new(),
+                })),
+            ],
+            _ => Vec::new(),
+        });
+        let bye = session.poweroff(5000, Duration::from_secs(5)).unwrap();
+        assert!(bye.clean);
+        let sent: Vec<Frame> = asked.try_iter().collect();
+        assert_eq!(
+            sent,
+            [Frame::control(Body::Poweroff(Poweroff { grace_ms: 5000 }))]
+        );
+    }
+
+    #[test]
+    fn poweroff_hands_back_a_bye_that_says_the_disk_is_not_clean() {
+        let (mut session, _asked) = session_with_scripted_agent(|frame| match &frame.body {
+            Some(Body::Poweroff(_)) => vec![Frame::control(Body::Bye(Bye {
+                clean: false,
+                detail: "umount /run/enclo/rw: Device or resource busy".to_owned(),
+            }))],
+            _ => Vec::new(),
+        });
+        let bye = session.poweroff(0, Duration::from_secs(5)).unwrap();
+        assert!(!bye.clean);
+        assert!(bye.detail.contains("busy"), "{}", bye.detail);
+    }
+
+    #[test]
+    fn poweroff_still_refuses_a_frame_that_has_no_place_there() {
+        let (mut session, _asked) = session_with_scripted_agent(|frame| match &frame.body {
+            // Output on the control stream belongs to no command.
+            Some(Body::Poweroff(_)) => vec![Frame::control(Body::ExecOutput(ExecOutput {
+                fd: 1,
+                data: Vec::new(),
+            }))],
+            _ => Vec::new(),
+        });
+        let err = session.poweroff(0, Duration::from_secs(5)).unwrap_err();
+        assert!(format!("{err:#}").contains("expected bye, got exec output"));
+    }
+
+    /// A spec with the shortest boot timeout, for a handshake that is over
+    /// in milliseconds.
+    fn boot_spec(name: &str) -> (Spec, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("enclo-hs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for image in ["system", "root", "disk"] {
+            std::fs::write(dir.join(image), b"").unwrap();
+        }
+        let text = r#"{ "system_image": "system", "root_image": "root", "writable_disk": "disk",
+                        "boot_timeout_secs": 5, "exec": [{ "argv": ["true"] }] }"#;
+        std::fs::write(dir.join("spec.json"), text).unwrap();
+        (Spec::load(&dir.join("spec.json")).unwrap(), dir)
+    }
+
+    /// Plays an agent that says hello with `capabilities` and then reports
+    /// every frame the shim sends it until the shim hangs up.
+    fn establish_with(name: &str, capabilities: &[&str]) -> (Result<Session>, Vec<Frame>) {
+        let (spec, dir) = boot_spec(name);
+        // The directory's own path can be longer than a socket's may be.
+        let socket =
+            std::path::PathBuf::from(format!("/tmp/enclo-hs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let hello = Frame::control(Body::Hello(Hello {
+            protocol: PROTOCOL_VERSION,
+            capabilities: capabilities.iter().map(|&c| c.to_owned()).collect(),
+            agent_version: "0.1.0".to_owned(),
+            agent_start_boot_ns: 0,
+            hello_boot_ns: 0,
+        }));
+        let agent = {
+            let socket = socket.clone();
+            thread::spawn(move || {
+                let mut stream = UnixStream::connect(socket).unwrap();
+                write_frame(&mut stream, &hello).unwrap();
+                let mut sent = Vec::new();
+                while let Ok(Some(frame)) = read_frame(&mut stream) {
+                    let configure = matches!(frame.body, Some(Body::Configure(_)));
+                    sent.push(frame);
+                    if configure {
+                        let ready = Frame::control(Body::Ready(Ready::default()));
+                        write_frame(&mut stream, &ready).unwrap();
+                    }
+                }
+                sent
+            })
+        };
+        let session = Session::establish(&listener, &spec);
+        // The agent thread ends when the shim's end of the socket closes,
+        // which for a session that was made is when it is dropped.
+        let (session, sent) = match session {
+            Ok(session) => {
+                let stream = session.stream.try_clone().unwrap();
+                stream.shutdown(std::net::Shutdown::Both).unwrap();
+                (Ok(session), agent.join().unwrap())
+            }
+            Err(err) => (Err(err), agent.join().unwrap()),
+        };
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        (session, sent)
+    }
+
+    #[test]
+    fn an_agent_from_an_older_image_is_refused_before_it_is_configured() {
+        // What the agent of 0.1.0 announces.
+        let (session, sent) = establish_with("old", &[capability::EXEC]);
+        let err = format!("{:#}", session.err().expect("an old agent was accepted"));
+        assert!(
+            err.contains("the guest image is older than this enclo-shim: it lacks exec.multi"),
+            "{err}"
+        );
+        assert!(
+            err.contains("Reinstall enclo, or run `make guest`"),
+            "{err}"
+        );
+        // No configure went out, so the old agent mounted nothing.
+        assert_eq!(sent, []);
+
+        // One capability short is refused the same way, by its name.
+        let (session, sent) = establish_with(
+            "short",
+            &[
+                capability::EXEC,
+                capability::EXEC_MULTI,
+                capability::EXEC_SIGNAL,
+            ],
+        );
+        let err = format!(
+            "{:#}",
+            session.err().expect("accepted without poweroff.grace")
+        );
+        assert!(err.contains("it lacks poweroff.grace"), "{err}");
+        assert_eq!(sent, []);
+    }
+
+    #[test]
+    fn an_agent_with_what_the_shim_needs_is_configured() {
+        let (session, sent) = establish_with(
+            "new",
+            &[
+                capability::EXEC,
+                capability::EXEC_MULTI,
+                capability::EXEC_SIGNAL,
+                capability::EXEC_STDIN,
+                capability::POWEROFF_GRACE,
+                capability::FS_FREEZE,
+                capability::CLOCK,
+            ],
+        );
+        assert!(session.is_ok(), "{:#}", session.err().unwrap());
+        assert!(matches!(
+            sent.as_slice(),
+            [Frame {
+                body: Some(Body::Configure(_)),
+                ..
+            }]
+        ));
     }
 
     #[test]

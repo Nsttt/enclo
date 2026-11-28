@@ -307,10 +307,17 @@ run "$enclo" exec current "apk add --no-cache jq"
 same "apk add installs a package from the network" "$status" 0
 run "$enclo" exec current "echo '{\"answer\": 42}' | jq .answer"
 same "the package is still there in the next exec" "$out" 42
-# The background process gives up the command's output pipes. An exec lasts
-# until every holder of those pipes is gone, not only the command itself.
+# An exec ends when the command itself does. A process it leaves behind may
+# keep the command's output pipes open for as long as it likes: what it
+# prints from then on is dropped, and it holds nothing up.
+run "$enclo" exec current "sleep 300 & echo started"
+same "a command that leaves a process behind returns" "$out$status" started0
+number=$(newest_exec "$id")
+job_ms=$(sed -n 's/.*"total_ms": *\([0-9][0-9]*\).*/\1/p' "$sandboxes/$id/execs/$number/result.json" 2>/dev/null)
+check "and at once: ${job_ms:-?} ms, where a command alone takes $one_ms ms and 2000 more are allowed" \
+    test "${job_ms:-999999}" -lt "$((${one_ms:-15000} + 2000))"
 run "$enclo" exec current "sleep 300 >/dev/null 2>&1 & echo started"
-same "a command that leaves a process behind still returns" "$out$status" started0
+same "so does one whose process gave the pipes up" "$out$status" started0
 run "$enclo" exec current "pgrep sleep || echo none"
 same "and the process does not survive into the next exec" "$out" none
 
@@ -333,13 +340,23 @@ same "a command over its timeout gives 124" "$status" 124
 same "its output up to then was delivered" "$out" before
 holds "enclo says it timed out" "$err" 'timed out after 2s'
 # The timeout counts from when the command starts in the guest. The whole
-# exec is a boot, those two seconds, and the end of the VM, with room for a
-# boot that is slower this time. The command itself would run for 120.
+# exec is a boot, those two seconds, and a shutdown, with room for a boot
+# that is slower this time. The command itself would run for 120.
 allowed=$((2 + 6 + 2 * one_s))
 check "it stopped at the timeout, not later (took ${took}s, ${allowed}s allowed)" \
     test "$took" -le "$allowed"
 holds "the result records a timeout" "$(cat "$sandboxes/$id/execs/$(newest_exec "$id")/result.json")" \
     '"timed_out": true'
+# The command was ended inside the guest, which then unmounted its disk like
+# after any other command. Nothing is left for a journal to replay.
+holds "the shim's report says the guest was shut down cleanly" \
+    "$(tr -d '\n ' <"$sandboxes/$id/run/report.json" 2>/dev/null)" '"shutdown":"clean"'
+if [ -n "$e2fsck" ]; then
+    check "and the disk is clean at once, before any other boot" \
+        "$e2fsck" -fn "$sandboxes/$id/disk.ext4"
+else
+    echo "  skip  the disk is clean at once: e2fsck not found"
+fi
 run "$enclo" exec current "cat /root/note; jq --version >/dev/null && echo jq-ok"
 same "the sandbox boots again, with its files and packages" "$(echo $out)" "kept jq-ok"
 same "and that exec succeeds" "$status" 0

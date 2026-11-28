@@ -3,11 +3,19 @@
 //! One vsock connection carries length-prefixed protobuf frames. Each frame
 //! names a stream. Stream zero is control, and each exec gets its own stream.
 //!
-//! Milestone 0 scope: the message set is the minimum needed to boot, run
-//! commands one at a time, and power off. There is no flow control, no stdin,
-//! no PTY, and no file transfer yet. The messages are hand-written prost
-//! structs so the build needs no `protoc`. A `.proto` file becomes the source
-//! of truth once a second language has to speak this.
+//! The message set covers a boot, commands that run side by side and can be
+//! signalled, a byte stream into and out of a command with credit in both
+//! directions, a freeze of the writable disk, a clock correction, and a
+//! power-off that says whether the disk was unmounted. There is no PTY. The
+//! messages are hand-written prost structs so the build needs no `protoc`. A
+//! `.proto` file becomes the source of truth once a second language has to
+//! speak this.
+//!
+//! The version stays at 1 for all of that. Each addition is a capability the
+//! agent announces in its hello, and the agent sends a new kind of frame only
+//! in answer to a new kind of request, so a shim that knows none of them
+//! still works with this agent. The tags are fixed: a later change may add
+//! tags and must not renumber one.
 
 use std::io::{self, Read, Write};
 
@@ -30,17 +38,41 @@ pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 /// Upper bound on the payload of one `ExecOutput`, so a frame always fits.
 pub const MAX_OUTPUT_CHUNK: usize = 64 * 1024;
 
+/// The credit one side of a byte stream starts with, and the most it may
+/// have outstanding. The agent grants this much for a command's stdin, and
+/// the shim names it as `ExecStart::out_window` for a command's stdout.
+pub const STREAM_WINDOW: u64 = 1 << 20;
+
 /// Capability strings an agent can announce in its hello.
 pub mod capability {
-    /// Runs one command at a time and relays stdout and stderr.
+    /// Runs commands and relays stdout and stderr.
     pub const EXEC: &str = "exec";
+    /// Runs several commands at once, each on its own stream and in its own
+    /// process group, and ends a command when its first process exits.
+    pub const EXEC_MULTI: &str = "exec.multi";
+    /// Takes `ExecSignal` for a running command.
+    pub const EXEC_SIGNAL: &str = "exec.signal";
+    /// Takes `ExecStdin` with credit, and honours `ExecStart::out_window`.
+    pub const EXEC_STDIN: &str = "exec.stdin";
+    /// Honours `Poweroff::grace_ms` and reports in its `Bye` whether the
+    /// writable disk was unmounted.
+    pub const POWEROFF_GRACE: &str = "poweroff.grace";
+    /// Takes `FsFreeze` and `FsThaw`.
+    pub const FS_FREEZE: &str = "fs.freeze";
+    /// Takes `Clock`.
+    pub const CLOCK: &str = "clock";
+    /// Runs the `tar-in` and `tar-out` helpers named in `ExecStart::helper`.
+    pub const FS_TAR: &str = "fs.tar";
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Frame {
     #[prost(uint32, tag = "1")]
     pub stream: u32,
-    #[prost(oneof = "Body", tags = "10, 11, 12, 13, 20, 21, 22, 30, 31")]
+    #[prost(
+        oneof = "Body",
+        tags = "10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35"
+    )]
     pub body: Option<Body>,
 }
 
@@ -67,13 +99,39 @@ pub enum Body {
     /// agent -> shim, the process is gone. Last frame on the stream.
     #[prost(message, tag = "22")]
     ExecExit(ExecExit),
-    /// shim -> agent, sync, unmount, and stop the guest.
+    /// shim -> agent, on a command's stream: signal its process group.
+    #[prost(message, tag = "23")]
+    ExecSignal(ExecSignal),
+    /// shim -> agent, on a command's stream: bytes for its stdin.
+    #[prost(message, tag = "24")]
+    ExecStdin(ExecStdin),
+    /// Both ways, on a command's stream: credit. From the agent it is room
+    /// for more stdin, from the shim it is room for more stdout.
+    #[prost(message, tag = "25")]
+    ExecWindow(ExecWindow),
+    // Tag 26 is reserved.
+    /// shim -> agent, end every process, sync, unmount, and stop the guest.
     #[prost(message, tag = "30")]
     Poweroff(Poweroff),
-    /// agent -> shim, disks are synced and unmounted. The agent stops the
-    /// guest when the shim closes the connection, or after a short wait.
+    /// agent -> shim, the workload is gone, and the frame says whether the
+    /// writable disk was unmounted. The agent stops the guest when the shim
+    /// closes the connection, or after a short wait.
     #[prost(message, tag = "31")]
     Bye(Bye),
+    /// shim -> agent, on the control stream: stop writes to the writable
+    /// disk so that a copy of it is consistent.
+    #[prost(message, tag = "32")]
+    FsFreeze(FsFreeze),
+    /// shim -> agent, on the control stream: let writes go on.
+    #[prost(message, tag = "33")]
+    FsThaw(FsThaw),
+    /// agent -> shim, the answer to each `FsFreeze` and `FsThaw`.
+    #[prost(message, tag = "34")]
+    FsState(FsState),
+    /// shim -> agent, on the control stream: set the guest's clock. There is
+    /// no reply.
+    #[prost(message, tag = "35")]
+    Clock(Clock),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -176,6 +234,20 @@ pub struct ExecStart {
     /// Empty means `/`.
     #[prost(string, tag = "3")]
     pub cwd: String,
+    /// Give the command a pipe as stdin and feed it with `ExecStdin`. False
+    /// means stdin is `/dev/null`.
+    #[prost(bool, tag = "4")]
+    pub stdin: bool,
+    /// Empty for a command in the workload root. Otherwise the name of a
+    /// helper built into the agent, `tar-in` or `tar-out`, and `argv` holds
+    /// that helper's arguments.
+    #[prost(string, tag = "5")]
+    pub helper: String,
+    /// The credit stdout starts with. The agent then sends no more stdout
+    /// than `ExecWindow` frames from the shim allow. Zero means no limit.
+    /// Stderr is never limited.
+    #[prost(uint64, tag = "6")]
+    pub out_window: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -201,11 +273,81 @@ pub struct ExecExit {
     pub duration_ns: u64,
 }
 
+/// The agent sends this to the command's process group for as long as the
+/// command's first process has not been collected, and drops it afterwards.
 #[derive(Clone, PartialEq, Message)]
-pub struct Poweroff {}
+pub struct ExecSignal {
+    #[prost(int32, tag = "1")]
+    pub signal: i32,
+}
 
 #[derive(Clone, PartialEq, Message)]
-pub struct Bye {}
+pub struct ExecStdin {
+    /// At most `MAX_OUTPUT_CHUNK` bytes, and no more than the agent granted.
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: Vec<u8>,
+    /// Close the command's stdin once `data` is written.
+    #[prost(bool, tag = "2")]
+    pub eof: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExecWindow {
+    /// Bytes the receiver may send on top of what it was granted before.
+    #[prost(uint64, tag = "1")]
+    pub bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Poweroff {
+    /// How long processes get between SIGTERM and SIGKILL. Zero means
+    /// SIGKILL at once, which is also what a shim from 0.1.0 asks for.
+    #[prost(uint32, tag = "1")]
+    pub grace_ms: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Bye {
+    /// The writable disk was unmounted, or made read-only when it could not
+    /// be. False means its journal has work to replay at the next mount.
+    #[prost(bool, tag = "1")]
+    pub clean: bool,
+    /// What went wrong on the way down, or empty.
+    #[prost(string, tag = "2")]
+    pub detail: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FsFreeze {
+    /// The agent thaws by itself after this long, so a shim that dies while
+    /// it holds a freeze cannot leave the guest stuck.
+    #[prost(uint32, tag = "1")]
+    pub timeout_ms: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FsThaw {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FsState {
+    /// Whether the disk is frozen now.
+    #[prost(bool, tag = "1")]
+    pub frozen: bool,
+    /// In answer to a thaw: the agent had already thawed at the freeze's
+    /// timeout, so a copy taken meanwhile is not to be trusted.
+    #[prost(bool, tag = "2")]
+    pub auto_thawed: bool,
+    /// Why the request failed, or empty.
+    #[prost(string, tag = "3")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Clock {
+    /// Host wall clock, nanoseconds since the Unix epoch.
+    #[prost(uint64, tag = "1")]
+    pub unix_ns: u64,
+}
 
 impl Frame {
     pub fn control(body: Body) -> Self {
@@ -301,13 +443,230 @@ mod tests {
         );
         assert_eq!(roundtrip(&output), output);
 
-        let bye = Frame::control(Body::Bye(Bye {}));
+        let bye = Frame::control(Body::Bye(Bye::default()));
         assert_eq!(roundtrip(&bye), bye);
     }
 
     #[test]
+    fn every_addition_roundtrips() {
+        let frames = [
+            Frame::on(
+                3,
+                Body::ExecStart(ExecStart {
+                    argv: vec!["/root".into()],
+                    env: vec!["A=b".into()],
+                    cwd: "/tmp".into(),
+                    stdin: true,
+                    helper: "tar-in".into(),
+                    out_window: STREAM_WINDOW,
+                }),
+            ),
+            Frame::on(3, Body::ExecSignal(ExecSignal { signal: 15 })),
+            Frame::on(
+                3,
+                Body::ExecStdin(ExecStdin {
+                    data: vec![0, 255, 10],
+                    eof: true,
+                }),
+            ),
+            Frame::on(3, Body::ExecWindow(ExecWindow { bytes: u64::MAX })),
+            Frame::control(Body::Poweroff(Poweroff { grace_ms: 5000 })),
+            Frame::control(Body::Bye(Bye {
+                clean: true,
+                detail: "umount /run/enclo/rw: busy".into(),
+            })),
+            Frame::control(Body::FsFreeze(FsFreeze {
+                timeout_ms: 120_000,
+            })),
+            Frame::control(Body::FsThaw(FsThaw {})),
+            Frame::control(Body::FsState(FsState {
+                frozen: true,
+                auto_thawed: true,
+                error: "no".into(),
+            })),
+            Frame::control(Body::Clock(Clock {
+                unix_ns: 1_800_000_000_000_000_000,
+            })),
+        ];
+        for frame in frames {
+            assert_eq!(roundtrip(&frame), frame);
+        }
+    }
+
+    /// The frame set of 0.1.0, redeclared, so the tests below can speak as
+    /// a shim or an agent of that version does.
+    mod v010 {
+        use prost::Message;
+
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Frame {
+            #[prost(uint32, tag = "1")]
+            pub stream: u32,
+            #[prost(oneof = "Body", tags = "20, 30, 31")]
+            pub body: Option<Body>,
+        }
+
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum Body {
+            #[prost(message, tag = "20")]
+            ExecStart(ExecStart),
+            #[prost(message, tag = "30")]
+            Poweroff(Poweroff),
+            #[prost(message, tag = "31")]
+            Bye(Bye),
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        pub struct ExecStart {
+            #[prost(string, repeated, tag = "1")]
+            pub argv: Vec<String>,
+            #[prost(string, repeated, tag = "2")]
+            pub env: Vec<String>,
+            #[prost(string, tag = "3")]
+            pub cwd: String,
+        }
+
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Poweroff {}
+
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Bye {}
+    }
+
+    #[test]
+    fn frames_of_the_old_version_decode_with_defaults() {
+        let old = [
+            v010::Frame {
+                stream: 0,
+                body: Some(v010::Body::Poweroff(v010::Poweroff {})),
+            },
+            v010::Frame {
+                stream: 0,
+                body: Some(v010::Body::Bye(v010::Bye {})),
+            },
+            v010::Frame {
+                stream: 4,
+                body: Some(v010::Body::ExecStart(v010::ExecStart {
+                    argv: vec!["true".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                })),
+            },
+        ];
+        let new: Vec<Frame> = old
+            .iter()
+            .map(|frame| Frame::decode(frame.encode_to_vec().as_slice()).unwrap())
+            .collect();
+        // No grace: an old shim gets the SIGKILL at once that it always got.
+        assert_eq!(
+            new[0],
+            Frame::control(Body::Poweroff(Poweroff { grace_ms: 0 }))
+        );
+        assert_eq!(
+            new[1],
+            Frame::control(Body::Bye(Bye {
+                clean: false,
+                detail: String::new(),
+            }))
+        );
+        assert_eq!(
+            new[2],
+            Frame::on(
+                4,
+                Body::ExecStart(ExecStart {
+                    argv: vec!["true".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    stdin: false,
+                    helper: String::new(),
+                    out_window: 0,
+                }),
+            )
+        );
+    }
+
+    #[test]
+    fn the_old_version_reads_new_frames_and_drops_what_it_does_not_know() {
+        let decode = |frame: &Frame| v010::Frame::decode(frame.encode_to_vec().as_slice()).unwrap();
+
+        let poweroff = decode(&Frame::control(Body::Poweroff(Poweroff { grace_ms: 5000 })));
+        assert_eq!(poweroff.body, Some(v010::Body::Poweroff(v010::Poweroff {})));
+        let bye = decode(&Frame::control(Body::Bye(Bye {
+            clean: true,
+            detail: "all unmounted".into(),
+        })));
+        assert_eq!(bye.body, Some(v010::Body::Bye(v010::Bye {})));
+        let start = decode(&Frame::on(
+            2,
+            Body::ExecStart(ExecStart {
+                argv: vec!["true".into()],
+                env: Vec::new(),
+                cwd: String::new(),
+                stdin: true,
+                helper: "tar-out".into(),
+                out_window: 9,
+            }),
+        ));
+        assert_eq!(
+            start.body,
+            Some(v010::Body::ExecStart(v010::ExecStart {
+                argv: vec!["true".into()],
+                env: Vec::new(),
+                cwd: String::new(),
+            }))
+        );
+
+        // A body the old version has no tag for is a frame with no body,
+        // which it logs and ignores. The stream number still comes through.
+        let signal = decode(&Frame::on(2, Body::ExecSignal(ExecSignal { signal: 9 })));
+        assert_eq!((signal.stream, signal.body), (2, None));
+    }
+
+    #[test]
+    fn an_unknown_tag_still_decodes_to_no_body() {
+        // Field 1 is the stream. Field 26, the reserved tag, and field 99
+        // each hold an empty message. Neither is a body this version knows.
+        for tag in [26u32, 99] {
+            let mut wire = vec![0x08, 0x05];
+            prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, &mut wire);
+            wire.push(0);
+            let frame = Frame::decode(wire.as_slice()).unwrap();
+            assert_eq!((frame.stream, frame.body), (5, None), "tag {tag}");
+        }
+    }
+
+    #[test]
+    fn the_tags_are_the_ones_the_protocol_fixed() {
+        // The first byte after the stream field is the key of the body: the
+        // tag shifted left by three, with wire type 2. A tag over 15 takes a
+        // second byte. Renumbering a body would break every installed guest
+        // image, so each tag is pinned here.
+        let tag_of = |body: Body| {
+            let wire = Frame::on(1, body).encode_to_vec();
+            let mut rest = &wire[2..];
+            prost::encoding::decode_key(&mut rest).unwrap().0
+        };
+        assert_eq!(tag_of(Body::Hello(Hello::default())), 10);
+        assert_eq!(tag_of(Body::Configure(Configure::default())), 11);
+        assert_eq!(tag_of(Body::Ready(Ready::default())), 12);
+        assert_eq!(tag_of(Body::Error(Error::default())), 13);
+        assert_eq!(tag_of(Body::ExecStart(ExecStart::default())), 20);
+        assert_eq!(tag_of(Body::ExecOutput(ExecOutput::default())), 21);
+        assert_eq!(tag_of(Body::ExecExit(ExecExit::default())), 22);
+        assert_eq!(tag_of(Body::ExecSignal(ExecSignal::default())), 23);
+        assert_eq!(tag_of(Body::ExecStdin(ExecStdin::default())), 24);
+        assert_eq!(tag_of(Body::ExecWindow(ExecWindow::default())), 25);
+        assert_eq!(tag_of(Body::Poweroff(Poweroff::default())), 30);
+        assert_eq!(tag_of(Body::Bye(Bye::default())), 31);
+        assert_eq!(tag_of(Body::FsFreeze(FsFreeze::default())), 32);
+        assert_eq!(tag_of(Body::FsThaw(FsThaw::default())), 33);
+        assert_eq!(tag_of(Body::FsState(FsState::default())), 34);
+        assert_eq!(tag_of(Body::Clock(Clock::default())), 35);
+    }
+
+    #[test]
     fn two_frames_back_to_back() {
-        let a = Frame::control(Body::Poweroff(Poweroff {}));
+        let a = Frame::control(Body::Poweroff(Poweroff::default()));
         let b = Frame::on(
             1,
             Body::ExecExit(ExecExit {
@@ -330,7 +689,7 @@ mod tests {
         assert_eq!(read_frame(&mut [].as_slice()).unwrap(), None);
 
         let mut wire = Vec::new();
-        write_frame(&mut wire, &Frame::control(Body::Bye(Bye {}))).unwrap();
+        write_frame(&mut wire, &Frame::control(Body::Bye(Bye::default()))).unwrap();
 
         let torn_header = &wire[..2];
         let err = read_frame(&mut &torn_header[..]).unwrap_err();

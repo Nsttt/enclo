@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use enclo_net::{Egress, StackConfig, StatsSnapshot};
-use enclo_proto::AGENT_PORT;
+use enclo_proto::{AGENT_PORT, Bye};
 use enclo_vmm::{Disk, Init, LogLevel, NetDevice, RootDisk, VmConfig, VsockPort};
 use serde_json::json;
 
@@ -28,8 +28,13 @@ const GUEST_MAC: [u8; 6] = [0x02, 0x45, 0x4e, 0x43, 0x4c, 0x02];
 
 const DNS_PORT: u16 = 53;
 
-/// How long the agent gets to sync and unmount before the shim gives up.
+/// How long the agent gets to sync and unmount before the shim gives up,
+/// on top of the grace it gives the guest's processes.
 const POWEROFF_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the guest's processes get between SIGTERM and SIGKILL when a
+/// run ends. A run that ended normally has left at most background
+/// processes, and most of them go at once.
+const POWEROFF_GRACE_MS: u32 = 5000;
 /// How long libkrun gets to end the process once the guest was told to stop.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_GUEST_DID_NOT_STOP: i32 = 70;
@@ -210,9 +215,10 @@ fn drive(
 
 /// Returns whether every command exited with status zero.
 ///
-/// On the usual path the agent has unmounted the disks and the session is
-/// closed by the time this returns. After a timeout neither is true: the
-/// report is written and the caller ends the process, which ends the VM.
+/// Every run ends with a power-off, a run that timed out included: the
+/// command was ended in the guest, so the agent is free to unmount. By the
+/// time this returns the report is written, and after a clean power-off the
+/// session is closed.
 fn session(
     start: Instant,
     listener: &UnixListener,
@@ -255,34 +261,43 @@ fn session(
     let all_ok = results.iter().all(ExecResult::succeeded);
     let net = stack.map(|s| s.stats());
 
-    if timed_out {
-        // The agent runs one command at a time and reads nothing until that
-        // command ends, so it cannot be told to kill it or to power off. The
-        // only way to stop the guest is to end this process. The writable
-        // disk is left mounted: every command before this one already
-        // reached it, and ext4 replays its journal at the next boot. What
-        // the timed out command wrote in its last few seconds can be lost.
-        let run = Run {
-            start,
-            spec_path,
-            session: &session,
-        };
-        publish(&report(&run, &results, net, false, "killed"))?;
-        return Ok(false);
-    }
-
-    session.poweroff(POWEROFF_TIMEOUT)?;
+    let patience = POWEROFF_TIMEOUT + Duration::from_millis(u64::from(POWEROFF_GRACE_MS));
+    let shutdown = match session.poweroff(POWEROFF_GRACE_MS, patience) {
+        Ok(bye) => {
+            if !bye.detail.is_empty() {
+                eprintln!(
+                    "enclo-shim: the guest reported while shutting down: {}",
+                    session::printable(&bye.detail)
+                );
+            }
+            shutdown_name(&bye)
+        }
+        // A command that would not end, or an agent that stopped
+        // answering. The commands' own results are known and are worth
+        // more than this failure, so the report is written before the
+        // caller ends the process, and with it the VM, disk mounted.
+        Err(err) if timed_out => {
+            eprintln!("enclo-shim: {err:#}");
+            "killed"
+        }
+        Err(err) => return Err(err),
+    };
     let run = Run {
         start,
         spec_path,
         session: &session,
     };
-    publish(&report(&run, &results, net, all_ok, "clean"))?;
+    publish(&report(&run, &results, net, all_ok, shutdown))?;
 
     // Dropping the session closes the connection, which is the agent's cue
     // to stop the guest.
     drop(session);
     Ok(all_ok)
+}
+
+/// The word the report has for how the guest's disk was left.
+fn shutdown_name(bye: &Bye) -> &'static str {
+    if bye.clean { "clean" } else { "unclean" }
 }
 
 /// Writes the report whole or not at all, since the supervisor reads it as
@@ -326,8 +341,9 @@ fn report(
         // line. A run directory is reused, and this is how a reader tells
         // that a report belongs to the run it is asking about.
         "spec": run.spec_path,
-        // "clean" when the agent unmounted the disks, "killed" when the VM
-        // was ended with a command still running.
+        // "clean" when the agent unmounted the writable disk, "unclean"
+        // when it said it could not, and "killed" when it never answered
+        // and the VM was ended as it was.
         "shutdown": shutdown,
         "boot_ms": {
             // Host clock, from the first line of this process's main.
@@ -387,4 +403,27 @@ fn summarize(report: &serde_json::Value) {
         boot["guest_kernel_to_agent_main"],
         report["result"].as_str().unwrap_or("?"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_says_unclean_when_the_agent_could_not_unmount() {
+        let clean = Bye {
+            clean: true,
+            detail: String::new(),
+        };
+        assert_eq!(shutdown_name(&clean), "clean");
+        // Made read-only is clean too, and the agent says so in `clean`.
+        let unclean = Bye {
+            clean: false,
+            detail: "umount /run/enclo/rw: Device or resource busy".to_owned(),
+        };
+        assert_eq!(shutdown_name(&unclean), "unclean");
+        // A bye from an agent of 0.1.0 has no fields. It cannot be taken
+        // for a clean one, though this shim never gets that far with it.
+        assert_eq!(shutdown_name(&Bye::default()), "unclean");
+    }
 }

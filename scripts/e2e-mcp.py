@@ -764,12 +764,12 @@ def run_checks(tmp, home, enclo, env, start):
         server.text("remove", {"sandbox": sandbox})
 
     print("==> stop")
-    stuck = server.start_call("run", {"command": "sleep 500 & echo held-by-a-job"})
-    # The command has printed and its shell is gone. Two seconds later the
-    # call is held by nothing but the background process.
-    printed = wait_printed(home, "held-by-a-job", patience)
+    stuck = server.start_call("run", {"command": "echo held-by-a-sleep; sleep 500"})
+    # The command has printed and is now in its sleep. Two seconds later the
+    # call is still held by it.
+    printed = wait_printed(home, "held-by-a-sleep", patience)
     time.sleep(2)
-    check("a command that waits on a background process holds its call",
+    check("a command that is still running holds its call",
           printed and not server.answered(stuck))
     started = time.monotonic()
     text = server.text("stop", {})

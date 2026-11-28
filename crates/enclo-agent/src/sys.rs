@@ -6,6 +6,7 @@ use std::io;
 use std::mem;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Mutex;
 use std::time::Duration;
 
 fn cstr(s: &str) -> io::Result<CString> {
@@ -138,17 +139,258 @@ pub fn set_hostname(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Sends SIGKILL to every process except this one. Only meaningful as PID 1.
-pub fn kill_everything_else() {
+/// Sends `signal` to every process of a command's group.
+pub fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
+    // A group number of 0 or 1 would turn this into a signal to the agent's
+    // own group or to every process in the guest.
+    if pgid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{pgid} is not a command's process group"),
+        ));
+    }
+    // SAFETY: kill takes no pointers.
+    if unsafe { libc::kill(-pgid, signal) } != 0 {
+        return Err(os_error(format!("kill(-{pgid}, {signal})")));
+    }
+    Ok(())
+}
+
+/// Sends SIGTERM to every process except this one, so each can save its
+/// work. Only meaningful as PID 1.
+pub fn terminate_everything_else() {
     // SAFETY: kill(-1) from PID 1 signals every other process and cannot
     // affect the caller.
+    unsafe { libc::kill(-1, libc::SIGTERM) };
+}
+
+/// Sends SIGKILL to every process except this one. Only meaningful as PID 1.
+pub fn kill_everything_else() {
+    // SAFETY: as above.
     unsafe { libc::kill(-1, libc::SIGKILL) };
 }
 
-/// Collects every child that has already exited. PID 1 inherits orphans.
-pub fn reap_zombies() {
-    // SAFETY: waitpid with WNOHANG never blocks and tolerates a null status.
-    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+/// Blocks until some child has exited and returns its pid, leaving it to be
+/// collected. The reaper looks first and collects second, under the exec
+/// table's lock, so that no exit status is taken from under a spawn.
+pub fn waitid_peek() -> io::Result<i32> {
+    // SAFETY: an all-zero siginfo_t is valid, and waitid fills it in.
+    let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+    // SAFETY: `info` is a valid siginfo_t for the call to write.
+    let rc = unsafe { libc::waitid(libc::P_ALL, 0, &mut info, libc::WEXITED | libc::WNOWAIT) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: waitid succeeded without WNOHANG, so it described a child and
+    // the pid field is set.
+    Ok(unsafe { info.si_pid() })
+}
+
+/// Collects `pid` if it has exited and returns its wait status. `Ok(None)`
+/// means it is still running.
+pub fn reap(pid: i32) -> io::Result<Option<i32>> {
+    let mut status: c_int = 0;
+    // SAFETY: `status` is a valid place for the status, and WNOHANG never
+    // blocks.
+    match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+        0 => Ok(None),
+        n if n > 0 => Ok(Some(status)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Writes everything the kernel holds in memory to the disks.
+pub fn sync() {
+    // SAFETY: sync takes no arguments.
+    unsafe { libc::sync() };
+}
+
+/// Makes a mounted filesystem read-only. This is what is left when it
+/// cannot be unmounted: its journal is flushed and nothing writes to it
+/// again, so the disk is as good as unmounted for whoever reads it next.
+pub fn remount_ro(target: &str) -> io::Result<()> {
+    let c_target = cstr(target)?;
+    // SAFETY: the target is a live NUL-terminated string. A remount takes
+    // no source, type or data.
+    let rc = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            c_target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(os_error(format!("remount {target} read-only")));
+    }
+    Ok(())
+}
+
+/// Closes a socket in both directions, whoever else holds a descriptor for
+/// it. A thread blocked in a read on it wakes up and sees the end.
+pub fn shutdown_socket(fd: RawFd) {
+    // SAFETY: shutdown takes no pointers. A failure leaves things as they
+    // were, and there is nothing more to do about it here.
+    unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+}
+
+// --- Freezing the writable disk ---------------------------------------------
+//
+// A frozen filesystem has its journal flushed and takes no write, so a copy
+// of its device mounts without a replay. The ioctl numbers are written out
+// because the libc crate does not have them. They are `_IOWR('X', 119, int)`
+// and `_IOWR('X', 120, int)`, the same on every architecture enclo runs on.
+
+const FIFREEZE: c_ulong = 0xC004_5877;
+const FITHAW: c_ulong = 0xC004_5878;
+
+/// The longest a freeze is held without the shim saying so again.
+pub const MAX_FREEZE: Duration = Duration::from_secs(120);
+
+fn freeze_ioctl(mount_point: &str, request: c_ulong, what: &str) -> io::Result<()> {
+    // The descriptor is closed again at once: an open file on the
+    // filesystem would stop it from being unmounted.
+    let dir = std::fs::File::open(mount_point)
+        .map_err(|e| io::Error::new(e.kind(), format!("open {mount_point}: {e}")))?;
+    // SAFETY: both requests ignore their argument. The request type differs
+    // between glibc and musl, hence the inferred cast.
+    if unsafe { libc::ioctl(dir.as_raw_fd(), request as _, 0) } != 0 {
+        return Err(os_error(format!("{what} {mount_point}")));
+    }
+    Ok(())
+}
+
+struct Freeze {
+    frozen: bool,
+    /// Moves with every request. A timer thaws only if it still holds the
+    /// number of the freeze that started it.
+    generation: u64,
+    /// The last freeze ran into its timeout. Told once, to the next thaw.
+    auto_thawed: bool,
+    /// The shutdown has begun, and a filesystem frozen now would never be
+    /// unmounted.
+    closed: bool,
+}
+
+static FREEZE: Mutex<Freeze> = Mutex::new(Freeze {
+    frozen: false,
+    generation: 0,
+    auto_thawed: false,
+    closed: false,
+});
+
+fn freeze_state() -> std::sync::MutexGuard<'static, Freeze> {
+    FREEZE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What a freeze or thaw request came to.
+pub struct FreezeAnswer {
+    pub frozen: bool,
+    pub auto_thawed: bool,
+    pub error: String,
+}
+
+/// Freezes the filesystem mounted at `mount_point` and starts a timer that
+/// thaws it after `timeout`. A second freeze while one is held keeps it and
+/// starts the time again.
+///
+/// The lock is held across the ioctl, which can take as long as writing out
+/// everything that is dirty. A thaw that arrives meanwhile waits, and then
+/// finds the truth.
+pub fn freeze(mount_point: &'static str, timeout: Duration) -> FreezeAnswer {
+    let timeout = if timeout.is_zero() {
+        MAX_FREEZE
+    } else {
+        timeout.min(MAX_FREEZE)
+    };
+    let mut state = freeze_state();
+    if state.closed {
+        return FreezeAnswer {
+            frozen: false,
+            auto_thawed: false,
+            error: "the sandbox is shutting down".to_owned(),
+        };
+    }
+    state.generation += 1;
+    state.auto_thawed = false;
+    if !state.frozen {
+        // The freeze writes out what is dirty while it holds every writer
+        // back. Syncing first, with nobody held back, leaves it little to do.
+        sync();
+        if let Err(e) = freeze_ioctl(mount_point, FIFREEZE, "freeze") {
+            return FreezeAnswer {
+                frozen: false,
+                auto_thawed: false,
+                error: e.to_string(),
+            };
+        }
+        state.frozen = true;
+    }
+    let generation = state.generation;
+    let timer = std::thread::Builder::new()
+        .name("thaw-timer".to_owned())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            std::thread::sleep(timeout);
+            let mut state = freeze_state();
+            if !state.frozen || state.generation != generation {
+                return;
+            }
+            if let Err(e) = freeze_ioctl(mount_point, FITHAW, "thaw") {
+                eprintln!("enclo-agent: the freeze timed out and {e}");
+            }
+            state.frozen = false;
+            state.auto_thawed = true;
+        });
+    if let Err(e) = timer {
+        // Without the timer nothing bounds the freeze, so it is not kept.
+        let _ = freeze_ioctl(mount_point, FITHAW, "thaw");
+        state.frozen = false;
+        return FreezeAnswer {
+            frozen: false,
+            auto_thawed: false,
+            error: format!("starting the thaw timer: {e}"),
+        };
+    }
+    FreezeAnswer {
+        frozen: true,
+        auto_thawed: false,
+        error: String::new(),
+    }
+}
+
+/// Thaws the filesystem if it is frozen. With `closing`, no later freeze is
+/// accepted: the shutdown calls it that way before it unmounts.
+pub fn thaw(mount_point: &str, closing: bool) -> FreezeAnswer {
+    let mut state = freeze_state();
+    state.closed |= closing;
+    state.generation += 1;
+    let auto_thawed = mem::take(&mut state.auto_thawed);
+    if !state.frozen {
+        return FreezeAnswer {
+            frozen: false,
+            auto_thawed,
+            error: String::new(),
+        };
+    }
+    match freeze_ioctl(mount_point, FITHAW, "thaw") {
+        Ok(()) => {
+            state.frozen = false;
+            FreezeAnswer {
+                frozen: false,
+                auto_thawed: false,
+                error: String::new(),
+            }
+        }
+        Err(e) => FreezeAnswer {
+            frozen: true,
+            auto_thawed: false,
+            error: e.to_string(),
+        },
+    }
 }
 
 /// Flushes filesystems and stops the guest. Never returns.
@@ -157,12 +399,10 @@ pub fn reap_zombies() {
 /// own init uses and so the one its VMM is known to turn into a process exit
 /// on every architecture.
 pub fn stop_guest() -> ! {
-    // SAFETY: sync and reboot take no pointers. As PID 1 we are allowed to
-    // reboot, and nothing runs after it.
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-    }
+    sync();
+    // SAFETY: reboot takes no pointers. As PID 1 we are allowed to reboot,
+    // and nothing runs after it.
+    unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
     // If the reboot call failed there is nothing sensible left to do. Exiting
     // PID 1 panics the kernel, which also ends the VM.
     std::process::exit(1)

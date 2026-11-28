@@ -637,11 +637,11 @@ fn stream(home: &Home, id: &SandboxId, number: u64, timeout_secs: u64) -> Result
         }
     }
     match result.status {
-        // The VM is ended with the disk mounted, so the journal keeps the
-        // filesystem sound but not the writes that had not reached it yet.
+        // The command was ended in the guest and the disk was unmounted, so
+        // everything it had written is there.
         Status::TimedOut => eprintln!(
-            "enclo: the command timed out after {timeout_secs}s and the sandbox was \
-             stopped. Its files are kept, except what the command wrote in its last seconds"
+            "enclo: the command timed out after {timeout_secs}s and was stopped. \
+             The files in the sandbox are kept"
         ),
         Status::Failed | Status::NotRun | Status::SandboxStopped => eprintln!(
             "enclo: {}",

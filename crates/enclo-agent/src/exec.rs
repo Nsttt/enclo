@@ -1,122 +1,184 @@
-//! Runs one command inside the workload root and relays its output.
+//! Starts a command and hands it to the threads that serve it.
+//!
+//! [`spawn`] returns as soon as the process exists. From then on the command
+//! has up to four threads of its own: one per output pipe, one that feeds
+//! its stdin when it has one, and a finisher that waits for the reaper to
+//! collect the first process and then ends the stream. The thread that reads
+//! the connection never waits for any of them.
+//!
+//! Each command leads a session and a process group of its own, so a signal
+//! for it reaches everything it started and nothing another command did.
 
+use std::ffi::CString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
 use std::time::Instant;
 
-use enclo_proto::{Body, ExecExit, ExecOutput, ExecStart, Frame, MAX_OUTPUT_CHUNK, write_frame};
+use enclo_proto::{Body, ExecExit, ExecOutput, ExecStart, ExecWindow, Frame, STREAM_WINDOW};
+
+use crate::flow::{self, Credit, Link, Output, Queue, Regrant};
+use crate::guest::ROOT_DIR;
+use crate::sys;
+use crate::table::{Entry, State, Table};
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Where the agent's own binary is, in the system image it booted from. A
+/// helper is this binary started again.
+const AGENT_PATH: &str = "/enclo-agent";
 
 /// Exit codes a shell would use when it cannot start a command.
 const EXIT_CANNOT_EXECUTE: i32 = 126;
 const EXIT_NOT_FOUND: i32 = 127;
 
-pub type Writer = Mutex<File>;
+/// The threads of a command hold little on their stacks: the buffers are on
+/// the heap. A small stack keeps a guest with many commands and little
+/// memory from running out of address space to promise.
+const THREAD_STACK: usize = 256 * 1024;
 
-fn send(writer: &Writer, frame: &Frame) -> io::Result<()> {
-    let mut guard = writer
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    write_frame(&mut *guard, frame)
+/// The connection to the shim, as every thread that writes to it sees it.
+pub type Wire = Link<File>;
+
+/// A command that could not be started: the status to report and the line
+/// that says why.
+struct Failed {
+    code: i32,
+    note: String,
 }
 
-/// Copies one pipe to the shim until the process closes it.
-fn pump(writer: &Writer, stream: u32, fd: u32, mut source: impl Read) -> io::Result<()> {
-    let mut buf = vec![0u8; MAX_OUTPUT_CHUNK];
-    loop {
-        let n = match source.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        let frame = Frame::on(
-            stream,
-            Body::ExecOutput(ExecOutput {
-                fd,
-                data: buf[..n].to_vec(),
-            }),
-        );
-        send(writer, &frame)?;
+impl Failed {
+    fn cannot_execute(note: String) -> Failed {
+        Failed {
+            code: EXIT_CANNOT_EXECUTE,
+            note,
+        }
     }
 }
 
-fn exit(writer: &Writer, stream: u32, code: i32, signal: i32, started: Instant) -> io::Result<()> {
-    let frame = Frame::on(
+fn exit_frame(stream: u32, code: i32, signal: i32, started: Instant) -> Frame {
+    Frame::on(
         stream,
         Body::ExecExit(ExecExit {
             code,
             signal,
             duration_ns: started.elapsed().as_nanos() as u64,
         }),
-    );
-    send(writer, &frame)
+    )
 }
 
-/// Runs `start` chrooted into `root` and reports on `stream`. An error from
-/// this function means the connection to the shim is broken. A command that
-/// fails to start is reported to the shim, not returned: status 127 when the
-/// program is not there, and 126 when it cannot be executed or its working
-/// directory cannot be entered, each with a line on stderr that says which.
-pub fn run(writer: &Writer, stream: u32, start: ExecStart, root: &str) -> io::Result<()> {
+/// Starts `start` on `stream` and returns at once. Everything that happens
+/// to the command afterwards is reported on its stream by its own threads.
+///
+/// A command that cannot be started is reported the same way and not
+/// returned: one line on stderr that says why, then an exit with status 127
+/// when the program is not there and 126 for everything else, as a shell
+/// would give.
+pub fn spawn(link: &Arc<Wire>, table: &Arc<Table>, stream: u32, start: ExecStart) {
     let started = Instant::now();
-    let Some((program, args)) = start.argv.split_first() else {
-        let note = b"enclo-agent: exec with an empty argv\n".to_vec();
-        send(
-            writer,
-            &Frame::on(stream, Body::ExecOutput(ExecOutput { fd: 2, data: note })),
-        )?;
-        return exit(writer, stream, EXIT_CANNOT_EXECUTE, 0, started);
+    let Err(failed) = launch(link, table, stream, start, started) else {
+        return;
     };
+    // The table's lock is free again here. The writer is never taken under
+    // it, because a finisher takes the two the other way round.
+    let note = format!("enclo-agent: {}\n", failed.note).into_bytes();
+    link.send(&Frame::on(
+        stream,
+        Body::ExecOutput(ExecOutput { fd: 2, data: note }),
+    ));
+    link.send(&exit_frame(stream, failed.code, 0, started));
+}
 
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut has_path = false;
-    for entry in &start.env {
-        if let Some((key, value)) = entry.split_once('=') {
-            has_path |= key == "PATH";
+/// The program and its arguments, environment and pipes, with nothing
+/// started yet.
+fn command(start: &ExecStart) -> Result<Command, Failed> {
+    let mut command;
+    if start.helper.is_empty() {
+        let Some((program, args)) = start.argv.split_first() else {
+            return Err(Failed::cannot_execute("exec with an empty argv".to_owned()));
+        };
+        command = Command::new(program);
+        command.args(args).env_clear();
+        let mut has_path = false;
+        for entry in &start.env {
+            if let Some((key, value)) = entry.split_once('=') {
+                has_path |= key == "PATH";
+                command.env(key, value);
+            }
+        }
+        if !has_path {
+            let (key, value) = DEFAULT_PATH.split_once('=').expect("constant has '='");
             command.env(key, value);
         }
-    }
-    if !has_path {
-        let (key, value) = DEFAULT_PATH.split_once('=').expect("constant has '='");
-        command.env(key, value);
-    }
-
-    let root = root.to_owned();
-    let cwd = if start.cwd.is_empty() {
-        "/".to_owned()
     } else {
-        start.cwd.clone()
+        // A helper is the agent itself, run outside the workload root, so
+        // it works whatever the workload did to its own programs. It gets
+        // no environment: nothing the shim sends should steer it.
+        command = Command::new(AGENT_PATH);
+        command
+            .arg("fs")
+            .arg(&start.helper)
+            .args(&start.argv)
+            .env_clear();
+    }
+    command
+        .stdin(if start.stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command)
+}
+
+/// Makes the child lead a session of its own and, for a command of the
+/// workload, enter the workload root and its working directory.
+fn confine(command: &mut Command, start: &ExecStart) -> Result<(), Failed> {
+    let in_workload = start.helper.is_empty();
+    let cwd = if start.cwd.is_empty() {
+        "/"
+    } else {
+        &start.cwd
     };
-    // Built before the fork, so the child has nothing to allocate.
+    // Everything the child needs is built here, before the fork. The agent
+    // has other threads, and one of them may hold the allocator's lock at
+    // the moment of the fork. The child would wait for it for ever.
+    let root = CString::new(ROOT_DIR).expect("constant has no NUL");
+    let c_cwd = CString::new(cwd).map_err(|_| {
+        Failed::cannot_execute("cannot enter a directory whose name holds a NUL byte".to_owned())
+    })?;
     let cannot_enter = format!("enclo-agent: cannot enter {cwd}: ").into_bytes();
-    // SAFETY: the closure runs in the forked child before exec. It calls
-    // chroot and chdir, and when the directory cannot be entered, write and
-    // _exit, which are async-signal-safe. The agent runs one exec at a time
-    // and has no other threads when it forks, so nothing in the child can be
-    // mid-allocation.
+    // SAFETY: the closure runs in the forked child before exec, where only
+    // async-signal-safe calls are allowed. It calls setsid, chroot, chdir,
+    // write and _exit, reads errno, and touches only memory that was
+    // allocated before the fork. It allocates nothing and takes no lock.
     unsafe {
         command.pre_exec(move || {
-            std::os::unix::fs::chroot(&root)?;
-            let Err(err) = std::env::set_current_dir(&cwd) else {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if !in_workload {
+                // A helper enters the workload root by itself, once it has
+                // opened what it needs from outside.
                 return Ok(());
-            };
+            }
+            if libc::chroot(root.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::chdir(c_cwd.as_ptr()) == 0 {
+                return Ok(());
+            }
             // An error returned from here reaches the parent as a failure to
             // start the program, and would be reported as "cannot run sh",
             // which sends the reader looking for a missing shell. So the
             // child says what is really wrong and exits itself. Descriptor 2
             // is already the command's stderr at this point.
-            let reason: &[u8] = match err.raw_os_error() {
+            let reason: &[u8] = match io::Error::last_os_error().raw_os_error() {
                 Some(libc::ENOENT) => b"No such file or directory\n",
                 Some(libc::ENOTDIR) => b"Not a directory\n",
                 Some(libc::EACCES) => b"Permission denied\n",
@@ -128,38 +190,229 @@ pub fn run(writer: &Writer, stream: u32, start: ExecStart, root: &str) -> io::Re
             libc::_exit(EXIT_CANNOT_EXECUTE)
         });
     }
+    Ok(())
+}
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            let code = if e.kind() == io::ErrorKind::NotFound {
-                EXIT_NOT_FOUND
-            } else {
-                EXIT_CANNOT_EXECUTE
-            };
-            let note = format!("enclo-agent: cannot run {program}: {e}\n").into_bytes();
-            send(
-                writer,
-                &Frame::on(stream, Body::ExecOutput(ExecOutput { fd: 2, data: note })),
-            )?;
-            return exit(writer, stream, code, 0, started);
-        }
+fn launch(
+    link: &Arc<Wire>,
+    table: &Arc<Table>,
+    stream: u32,
+    start: ExecStart,
+    started: Instant,
+) -> Result<(), Failed> {
+    let refused = |refusal| {
+        Failed::cannot_execute(format!(
+            "cannot start a command on stream {stream}: {refusal}"
+        ))
+    };
+    // Asked before any work is done, and again under the hold that inserts.
+    table.lock().check(stream).map_err(refused)?;
+
+    let mut command = command(&start)?;
+    confine(&mut command, &start)?;
+    let name = if start.helper.is_empty() {
+        start.argv[0].clone()
+    } else {
+        format!("the {} helper", start.helper)
     };
 
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let (out, err) = std::thread::scope(|scope| {
-        let out = scope.spawn(|| pump(writer, stream, 1, stdout));
-        let err = scope.spawn(|| pump(writer, stream, 2, stderr));
-        (out.join(), err.join())
-    });
+    // Held from before the fork until the entry is in. The reaper takes
+    // this lock before it collects anything, so however fast the child
+    // exits, its status finds the entry.
+    let mut slots = table.lock();
+    slots.check(stream).map_err(refused)?;
+    let mut child = command.spawn().map_err(|e| Failed {
+        code: if e.kind() == io::ErrorKind::NotFound {
+            EXIT_NOT_FOUND
+        } else {
+            EXIT_CANNOT_EXECUTE
+        },
+        note: format!("cannot run {name}: {e}"),
+    })?;
+    // setsid made the child the leader of a group with its own number.
+    let pid = child.id() as i32;
+    let (status, exited) = channel();
+    let output = Arc::new(Output::new(stream, 2));
+    let credit = (start.out_window > 0).then(|| Arc::new(Credit::new(start.out_window)));
+    let stdin = start.stdin.then(|| Arc::new(Queue::new(STREAM_WINDOW)));
+    let entry = Entry {
+        pid,
+        pgid: pid,
+        state: State::Running,
+        status,
+        stdin: stdin.clone(),
+        credit: credit.clone(),
+    };
+    slots.insert(stream, entry).map_err(refused)?;
+    table.note_spawn(&mut slots);
 
-    let status = child.wait()?;
-    for result in [out, err] {
-        result.unwrap_or_else(|_| Err(io::Error::other("output thread panicked")))?;
+    let threads = Threads {
+        link,
+        table,
+        stream,
+        started,
+        output: &output,
+        credit,
+        stdin,
+    };
+    if let Err(e) = threads.start(&mut child, exited) {
+        // A command nothing serves would run unseen and never end its
+        // stream. End it here. Removing the entry also tells a finisher
+        // that did start to stand down, and the reaper then collects the
+        // process as it does an orphan.
+        slots.remove(stream);
+        let _ = sys::signal_group(pid, libc::SIGKILL);
+        drop(slots);
+        let exit = exit_frame(stream, EXIT_CANNOT_EXECUTE, 0, started);
+        let note = format!("enclo-agent: cannot serve {name}: {e}\n").into_bytes();
+        link.send_on(
+            &output,
+            &Frame::on(stream, Body::ExecOutput(ExecOutput { fd: 2, data: note })),
+        );
+        link.finish(&output, &exit, || {});
+    }
+    // The child is never waited for through this handle: the reaper
+    // collects it, like every other process in the guest.
+    Ok(())
+}
+
+/// What the threads of one command share.
+struct Threads<'a> {
+    link: &'a Arc<Wire>,
+    table: &'a Arc<Table>,
+    stream: u32,
+    started: Instant,
+    output: &'a Arc<Output>,
+    credit: Option<Arc<Credit>>,
+    stdin: Option<Arc<Queue>>,
+}
+
+impl Threads<'_> {
+    fn thread(&self, role: &str) -> thread::Builder {
+        thread::Builder::new()
+            .name(format!("{role}-{}", self.stream))
+            .stack_size(THREAD_STACK)
     }
 
+    fn start(&self, child: &mut Child, exited: Receiver<i32>) -> io::Result<()> {
+        // The finisher first: once it exists, the stream is sure to end.
+        let (link, table, output) = (
+            Arc::clone(self.link),
+            Arc::clone(self.table),
+            Arc::clone(self.output),
+        );
+        let (credit, stdin) = (self.credit.clone(), self.stdin.clone());
+        let (stream, started) = (self.stream, self.started);
+        self.thread("exit").spawn(move || {
+            // The sender lives in the table's entry. If it goes without a
+            // status, the command was given up at its start.
+            let Ok(status) = exited.recv() else {
+                return;
+            };
+            finish(
+                &link,
+                &table,
+                &output,
+                credit.as_deref(),
+                stream,
+                status,
+                started,
+            );
+            // Nothing more goes to or comes from this stream.
+            if let Some(stdin) = stdin {
+                stdin.close();
+            }
+            if let Some(credit) = credit {
+                credit.close();
+            }
+        })?;
+
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let (link, output, credit) = (
+            Arc::clone(self.link),
+            Arc::clone(self.output),
+            self.credit.clone(),
+        );
+        self.thread("out")
+            .spawn(move || flow::pump(&link, &output, 1, stdout, credit.as_deref()))?;
+
+        let stderr = child.stderr.take().expect("stderr was piped");
+        let (link, output) = (Arc::clone(self.link), Arc::clone(self.output));
+        self.thread("err")
+            .spawn(move || flow::pump(&link, &output, 2, stderr, None))?;
+
+        if let Some(queue) = self.stdin.clone() {
+            let pipe = child.stdin.take().expect("stdin was piped");
+            let (link, output) = (Arc::clone(self.link), Arc::clone(self.output));
+            let stream = self.stream;
+            self.thread("in")
+                .spawn(move || feed(&link, &output, stream, &queue, pipe))?;
+        }
+        Ok(())
+    }
+}
+
+/// Ends a command's stream once its first process is collected: waits for
+/// the output to be complete or quiet, then sends the exit as the stream's
+/// last frame and gives the stream's number back.
+fn finish(
+    link: &Wire,
+    table: &Table,
+    output: &Output,
+    credit: Option<&Credit>,
+    stream: u32,
+    status: i32,
+    started: Instant,
+) {
+    // Taken now, so the wait below does not count as the command's time.
+    let ran_for = started.elapsed();
+    output.settle(credit);
+    let status = ExitStatus::from_raw(status);
     let signal = status.signal().unwrap_or(0);
-    let code = status.code().unwrap_or(128 + signal);
-    exit(writer, stream, code, signal, started)
+    let exit = Frame::on(
+        stream,
+        Body::ExecExit(ExecExit {
+            code: status.code().unwrap_or(128 + signal),
+            signal,
+            duration_ns: ran_for.as_nanos() as u64,
+        }),
+    );
+    // The entry goes just before the frame, under the writer. A shim that
+    // reads the exit and reuses the number at once finds it free, and a
+    // shutdown that sees the table empty and then takes the writer for its
+    // last word knows every exit went out first.
+    link.finish(output, &exit, || {
+        table.lock().remove(stream);
+    });
+}
+
+/// Writes a command's stdin as the shim sends it, and grants the shim more
+/// credit as the command reads.
+fn feed(link: &Wire, output: &Output, stream: u32, queue: &Queue, pipe: impl Write) {
+    let grant = |bytes: u64| {
+        link.send_on(
+            output,
+            &Frame::on(stream, Body::ExecWindow(ExecWindow { bytes })),
+        );
+    };
+    let mut pipe = Some(pipe);
+    let mut regrant = Regrant::new(STREAM_WINDOW);
+    grant(STREAM_WINDOW);
+    while let Some(chunk) = queue.pop() {
+        if let Some(open) = pipe.as_mut() {
+            // A command that closed its stdin, or exited, takes no more.
+            // The shim is not told: it keeps sending, the bytes are
+            // dropped here, and the credit keeps flowing so that it never
+            // waits on a command that stopped reading.
+            if open.write_all(&chunk.data).is_err() {
+                pipe = None;
+            }
+        }
+        if chunk.eof {
+            pipe = None;
+        }
+        if let Some(bytes) = regrant.consumed(chunk.data.len() as u64) {
+            grant(bytes);
+        }
+    }
 }
