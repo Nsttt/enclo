@@ -444,10 +444,14 @@ impl Jobs {
         inner.boot_ms_unclaimed = Some(boot_ms);
         inner.mux = Some(mux);
         inner.last_activity = (self.clock)();
-        // A shutdown asked for during the boot is carried out now, so the
-        // phase stays as that request left it.
+        // A shutdown asked for during the boot is carried out now, and
+        // nothing new may start before it.
         if inner.phase == Phase::Booting {
-            inner.phase = Phase::Serving;
+            inner.phase = if inner.end.is_some() {
+                Phase::Stopping
+            } else {
+                Phase::Serving
+            };
         }
         self.changed.notify_all();
     }
@@ -944,8 +948,14 @@ impl Jobs {
         if inner.end.is_none() {
             inner.end = Some(End { reason, grace_ms });
         }
-        if matches!(inner.phase, Phase::Booting | Phase::Serving) {
-            inner.phase = Phase::Stopping;
+        // A VM that goes away during its boot is a boot that failed, and
+        // those waiting for it are told so by the boot, not turned away
+        // as if a stop were under way.
+        let vm_went = matches!(reason, Reason::VmDied | Reason::Guest);
+        match inner.phase {
+            Phase::Booting if vm_went => {}
+            Phase::Booting | Phase::Serving => inner.phase = Phase::Stopping,
+            Phase::Stopping | Phase::Gone => {}
         }
     }
 
@@ -2383,6 +2393,27 @@ pub(crate) mod tests {
             "{}",
             failure.message
         );
+    }
+
+    #[test]
+    fn a_vm_that_dies_during_the_boot_leaves_its_waiters_to_the_boot() {
+        let bench = bench("diedbooting", AgentOptions::default(), false);
+        let jobs = Arc::clone(&bench.jobs);
+        let waiter = thread::spawn(move || jobs.ready());
+        thread::sleep(Duration::from_millis(50));
+        bench.jobs.request_shutdown(Reason::VmDied, 0);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(bench.jobs.phase(), Phase::Booting);
+        bench.jobs.boot_failed("the VM process failed".to_owned());
+        assert_eq!(waiter.join().unwrap().unwrap_err().code, Code::Unavailable);
+
+        // And when the boot got through first, the shutdown still follows
+        // with nothing new let in.
+        let bench = bench_with("diedready", AgentOptions::default(), false, Duration::ZERO);
+        bench.jobs.request_shutdown(Reason::Guest, 0);
+        bench.go_serving();
+        assert_eq!(bench.jobs.phase(), Phase::Stopping);
+        assert_eq!(refused(bench.exec(&["echo"], 5)).code, Code::Conflict);
     }
 
     #[test]
