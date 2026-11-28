@@ -49,6 +49,9 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(3600);
 /// client goes away.
 pub const ABANDONED_GRACE: Duration = Duration::from_secs(2);
 
+/// A deadline that stands for never: about thirty years.
+const FAR_OFF: Duration = Duration::from_secs(1 << 30);
+
 /// The waits of the ladder that ends a command.
 #[derive(Clone, Copy, Debug)]
 pub struct Ladder {
@@ -80,6 +83,9 @@ pub struct Ran {
     /// the link ended first.
     pub exit: Option<ExecExit>,
     pub why: Option<Why>,
+    /// The agent took the start. When it did not, no signal was sent and
+    /// there was no command to give up on.
+    pub started: bool,
     /// The exit came once the power-off had begun.
     pub after_poweroff: bool,
     /// The link ended before the exit came.
@@ -116,7 +122,11 @@ pub fn run_command(
     ask: &mut dyn FnMut() -> Option<Ask>,
 ) -> io::Result<Ran> {
     let started = Instant::now();
-    let deadline = started + timeout;
+    // A timeout too far off to count to is no timeout. The supervisor
+    // aborts on a panic, so one request must never be able to cause one.
+    let deadline = started
+        .checked_add(timeout)
+        .unwrap_or_else(|| started + FAR_OFF);
     let mut why = None;
     let mut started_in_guest = true;
     match mux.exec_start(stream, start, deadline.min(started + WRITE_DEADLINE)) {
@@ -197,6 +207,7 @@ pub fn run_command(
     Ok(Ran {
         exit: state.exit.clone(),
         why,
+        started: started_in_guest,
         after_poweroff: state.exit_after_poweroff,
         link_ended: state.exit.is_none() && state.ended,
         overrun: std::mem::take(&mut state.overrun),
@@ -373,6 +384,22 @@ fn stopping() -> Failure {
     Failure::new(Code::Conflict, "the sandbox is shutting down").retry()
 }
 
+/// A request's timeout, if it is one the supervisor takes. Zero would end
+/// the command before the agent got its start, and a time past
+/// [`enclo_ctl::MAX_TIMEOUT_SECS`] is a mistake or a probe.
+fn checked_timeout(secs: u64) -> Result<Duration, Failure> {
+    if secs == 0 || secs > enclo_ctl::MAX_TIMEOUT_SECS {
+        return Err(Failure::new(
+            Code::InvalidArgument,
+            format!(
+                "a timeout is from 1 to {} seconds, and this one is {secs}",
+                enclo_ctl::MAX_TIMEOUT_SECS
+            ),
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
 impl Jobs {
     pub fn new(
         config: Config,
@@ -488,9 +515,26 @@ impl Jobs {
         }
     }
 
-    /// Waits for the boot to end, for requests that need no slot.
+    /// Waits for the boot to end the way an exec does, without taking a
+    /// slot.
+    #[cfg(test)]
     pub fn ready(&self) -> Result<(), Failure> {
         self.wait_ready().map(drop)
+    }
+
+    /// Waits while the VM boots, for `wait` and `kill`, which are about
+    /// commands that run already. Those still run while the VM stops, and
+    /// their waiters and killers are answered then too. Only a boot that
+    /// failed turns them away.
+    pub fn booted(&self) -> Result<(), Failure> {
+        let mut inner = self.lock();
+        while inner.phase == Phase::Booting {
+            inner = self.changed.wait(inner).unwrap_or_else(|p| p.into_inner());
+        }
+        match (&inner.phase, &inner.boot_error) {
+            (Phase::Gone, Some(error)) => Err(Failure::new(Code::Unavailable, error.clone())),
+            _ => Ok(()),
+        }
     }
 
     /// Checks what every new job needs: room for one more, and room on the
@@ -538,12 +582,25 @@ impl Jobs {
             match fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                // The execs directory alone, never the sandbox directory
+                // above it: a sandbox that was removed under its VM must not
+                // come back as a directory of execs. The timer shuts the VM
+                // down for it soon after.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    fs::DirBuilder::new()
+                    match fs::DirBuilder::new()
                         .mode(0o700)
-                        .recursive(true)
                         .create(&self.config.execs_dir)
-                        .map_err(|e| internal("creating the exec directory", e))?;
+                    {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            return Err(Failure::new(
+                                Code::Unavailable,
+                                "the sandbox's directory is gone, so the sandbox is shutting down",
+                            ));
+                        }
+                        Err(e) => return Err(internal("creating the exec directory", e)),
+                    }
                     inner.next_exec -= 1;
                     continue;
                 }
@@ -598,6 +655,9 @@ impl Jobs {
                 "a command has an empty argv",
             ));
         }
+        for command in &request.commands {
+            checked_timeout(command.timeout_secs)?;
+        }
         let accepted = Instant::now();
         let mut inner = self.wait_ready()?;
         self.admit(&inner)?;
@@ -617,7 +677,10 @@ impl Jobs {
             kind: ExecKind::Exec,
             argv: shown_argv(&request.commands[0].argv),
             started_unix_ms,
-            timeout_secs: request.commands.iter().map(|c| c.timeout_secs).sum(),
+            timeout_secs: request
+                .commands
+                .iter()
+                .fold(0, |sum: u64, c| sum.saturating_add(c.timeout_secs)),
             ctl: Mutex::new(JobCtl::default()),
             changed: Condvar::new(),
         });
@@ -657,9 +720,10 @@ impl Jobs {
                 ));
             }
         };
-        let timeout = request
-            .timeout_secs
-            .map_or(STREAM_TIMEOUT, Duration::from_secs);
+        let timeout = match request.timeout_secs {
+            Some(secs) => checked_timeout(secs)?,
+            None => STREAM_TIMEOUT,
+        };
         let accepted = Instant::now();
         let mut inner = self.wait_ready()?;
         if !helper.is_empty()
@@ -870,6 +934,13 @@ impl Jobs {
                 job.exec
             );
         }
+        if halt.not_taken {
+            say!(
+                "enclo-shim: the agent did not take the start of exec {} in time, so the \
+                 command never ran and the agent is marked unhealthy",
+                job.exec
+            );
+        }
         record
     }
 
@@ -917,7 +988,7 @@ impl Jobs {
 
     /// Asks the named job, or every job, to end. Returns the jobs asked.
     pub fn kill(&self, exec: Option<u64>, ask: Ask) -> Result<Vec<Arc<Job>>, Failure> {
-        self.ready()?;
+        self.booted()?;
         let targets = match exec {
             Some(exec) => match self.job(exec) {
                 Some(job) => vec![job],
@@ -1151,7 +1222,10 @@ impl Jobs {
 #[derive(Clone, Copy, Debug, Default)]
 struct Halt {
     ended_by: Option<EndedBy>,
+    /// The command did not end after SIGKILL.
     gave_up: bool,
+    /// The agent never took the command's start, so it never ran.
+    not_taken: bool,
 }
 
 /// What one command's end makes of its record, and whether the job stops
@@ -1186,6 +1260,7 @@ fn judge(ran: io::Result<Ran>, mux: &Mux) -> (CommandRecord, Option<Halt>) {
                 Some(Halt {
                     ended_by: shutdown(),
                     gave_up: false,
+                    not_taken: false,
                 }),
             );
         }
@@ -1200,16 +1275,20 @@ fn judge(ran: io::Result<Ran>, mux: &Mux) -> (CommandRecord, Option<Halt>) {
         signal: (exit.signal != 0).then_some(exit.signal),
         ..stopped(&ran)
     };
-    let gave_up = ran.exit.is_none() && !ran.link_ended;
+    // A start the agent never took was not signalled, so nothing was given
+    // up on. The writer has marked the agent unhealthy for it already.
+    let gave_up = ran.started && ran.exit.is_none() && !ran.link_ended;
     if gave_up {
         mux.set_unhealthy();
     }
+    let not_taken = !ran.started;
     match (&ran.exit, ran.why) {
         (None, _) if ran.link_ended => (
             stopped(&ran),
             Some(Halt {
                 ended_by: shutdown(),
                 gave_up: false,
+                not_taken: false,
             }),
         ),
         (Some(_), None) if ran.after_poweroff => (
@@ -1217,6 +1296,7 @@ fn judge(ran: io::Result<Ran>, mux: &Mux) -> (CommandRecord, Option<Halt>) {
             Some(Halt {
                 ended_by: Some(EndedBy::Shutdown),
                 gave_up: false,
+                not_taken: false,
             }),
         ),
         (_, Some(Why::Timeout)) => (
@@ -1229,6 +1309,7 @@ fn judge(ran: io::Result<Ran>, mux: &Mux) -> (CommandRecord, Option<Halt>) {
             Some(Halt {
                 ended_by: Some(EndedBy::Timeout),
                 gave_up,
+                not_taken,
             }),
         ),
         (exit, Some(Why::Asked)) => (
@@ -1244,6 +1325,7 @@ fn judge(ran: io::Result<Ran>, mux: &Mux) -> (CommandRecord, Option<Halt>) {
             Some(Halt {
                 ended_by: Some(EndedBy::Kill),
                 gave_up,
+                not_taken: false,
             }),
         ),
         (Some(exit), None) => (from_exit(exit), None),
@@ -1321,7 +1403,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 
     use enclo_ctl::Command as CtlCommand;
     use enclo_proto::{
@@ -1629,8 +1711,98 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(ran.why, Some(Why::Timeout));
-        assert!(ran.exit.is_none());
+        assert!(ran.exit.is_none() && !ran.started);
         assert!(mux.unhealthy());
+        // Nothing was signalled, so nothing was given up on: the record
+        // says the agent never took it, not that it outlived SIGKILL.
+        let (record, halt) = judge(Ok(ran), &mux);
+        assert_eq!(record.status, Status::TimedOut);
+        let halt = halt.unwrap();
+        assert!(halt.not_taken && !halt.gave_up, "{halt:?}");
+    }
+
+    #[test]
+    fn a_timeout_too_far_off_to_count_to_is_refused_and_never_panics() {
+        let bench = bench("hugetimeout", AgentOptions::default(), true);
+        for secs in [0, enclo_ctl::MAX_TIMEOUT_SECS + 1, u64::MAX] {
+            let failure = refused(bench.exec(&["echo"], secs));
+            assert_eq!(failure.code, Code::InvalidArgument, "{secs}");
+            let stream = bench.jobs.submit_stream(StreamRequest {
+                helper: None,
+                args: Vec::new(),
+                argv: Some(vec!["cat".to_owned()]),
+                timeout_secs: Some(secs),
+            });
+            assert_eq!(refused(stream).code, Code::InvalidArgument, "{secs}");
+        }
+        // Refused before a number or a directory was taken.
+        assert!(
+            fs::read_dir(bench.dir.join("execs"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let longest = bench
+            .exec(&["echo", "day"], enclo_ctl::MAX_TIMEOUT_SECS)
+            .unwrap();
+        assert!(done(&longest).succeeded());
+        assert_eq!(longest.exec, 1);
+
+        // And the ladder itself, given a time no clock can reach, runs the
+        // command as one with no timeout.
+        let (mux, _asked) = mux_with_agent(|frame| match frame.body {
+            Some(Body::ExecStart(_)) => vec![exit(frame.stream, 0, 0)],
+            _ => Vec::new(),
+        });
+        let (ran, _, _) = run_one(&mux, "forever", Duration::MAX, None, &mut never());
+        assert_eq!(ran.exit.unwrap().code, 0);
+        assert_eq!(ran.why, None);
+    }
+
+    #[test]
+    fn an_exec_after_the_sandbox_directory_was_removed_recreates_nothing() {
+        let bench = bench("removedsb", AgentOptions::default(), true);
+        let sandbox = bench.dir.clone();
+        fs::remove_dir_all(&sandbox).unwrap();
+        let failure = refused(bench.exec(&["echo"], 5));
+        assert_eq!(failure.code, Code::Unavailable, "{}", failure.message);
+        assert!(!sandbox.exists(), "the sandbox directory came back");
+        // An execs directory that is missing on its own is made again.
+        fs::create_dir_all(&sandbox).unwrap();
+        let job = bench.exec(&["echo", "back"], 5).unwrap();
+        assert!(done(&job).succeeded());
+        assert_eq!(bench.stdout_of(job.exec), "back\n");
+    }
+
+    #[test]
+    fn wait_and_kill_are_answered_while_the_vm_stops() {
+        let bench = bench("killstopping", AgentOptions::default(), true);
+        let job = bench.exec(&["sleep", "5000"], 10).unwrap();
+        bench.jobs.request_shutdown(Reason::Stop, 5000);
+        assert_eq!(refused(bench.exec(&["echo"], 5)).code, Code::Conflict);
+        assert!(bench.jobs.booted().is_ok());
+        let asked = bench
+            .jobs
+            .kill(
+                None,
+                Ask {
+                    signal: libc::SIGTERM,
+                    grace: Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(done(&job).ended_by, Some(EndedBy::Kill));
+
+        // A boot that failed still turns them away, with its reason.
+        let bench = bench_with(
+            "killbootfail",
+            AgentOptions::default(),
+            false,
+            Duration::ZERO,
+        );
+        bench.jobs.boot_failed("no agent".to_owned());
+        assert_eq!(refused(bench.jobs.booted()).code, Code::Unavailable);
     }
 
     #[test]
@@ -1639,6 +1811,7 @@ pub(crate) mod tests {
         let ran = |exit: Option<ExecExit>, after_poweroff, link_ended| Ran {
             exit,
             why: None,
+            started: true,
             after_poweroff,
             link_ended,
             overrun: false,
@@ -1749,7 +1922,8 @@ pub(crate) mod tests {
     ///   power-off: an agent that lost track of it.
     /// - `cat` copies its stdin to its stdout with the credit the protocol
     ///   asks for, and exits at the end of its stdin. It checks that the
-    ///   shim never sends more stdin than it was granted.
+    ///   shim never sends more stdin than it was granted. `cat linger MS`
+    ///   goes on for MS after the end of its stdin, then prints `done`.
     /// - `flood CHUNKS` prints that many 64 KiB chunks within its credit.
     /// - `stdin-grant N` grants N bytes of stdin at a time, and counts.
     ///
@@ -2066,6 +2240,19 @@ pub(crate) mod tests {
                     if eof && pending.is_empty() {
                         if word == "stdin-grant" {
                             print(1, received.to_string().as_bytes());
+                        }
+                        if words.get(1).map(String::as_str) == Some("linger") {
+                            let until = Instant::now() + Duration::from_millis(arg(2));
+                            loop {
+                                let left = until.saturating_duration_since(Instant::now());
+                                match input.recv_timeout(left) {
+                                    Ok(Input::Signal(signal)) => return killed(signal),
+                                    Ok(_) => {}
+                                    Err(RecvTimeoutError::Timeout) => break,
+                                    Err(RecvTimeoutError::Disconnected) => return None,
+                                }
+                            }
+                            print(1, b"done\n");
                         }
                         return Some((0, 0));
                     }

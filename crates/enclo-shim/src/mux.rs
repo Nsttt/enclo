@@ -371,7 +371,13 @@ impl Mux {
         )
     }
 
-    fn exchange(&self, body: Body, patience: Duration) -> Result<FsState> {
+    /// Sends a freeze or a thaw and waits for its answer, which says
+    /// `frozen` is `want` unless it is an error.
+    ///
+    /// An answer that says the other thing belongs to an earlier exchange
+    /// that gave up waiting, and is dropped. Taking a late thaw's answer for
+    /// a freeze's would tell a client the disk is frozen while it is not.
+    fn exchange(&self, body: Body, want: bool, patience: Duration) -> Result<FsState> {
         let _turn = lock(&self.exchange);
         lock(&self.control).fs_state = None;
         let deadline = Instant::now() + patience;
@@ -385,7 +391,14 @@ impl Mux {
                 if !state.error.is_empty() {
                     return Err(anyhow!("{}", session::printable(&state.error)));
                 }
-                return Ok(state);
+                if state.frozen == want {
+                    return Ok(state);
+                }
+                say!(
+                    "enclo-shim: the agent's answer to an earlier {} came late, and is dropped",
+                    if state.frozen { "freeze" } else { "thaw" }
+                );
+                continue;
             }
             if control.ended.is_some() {
                 return Err(self.end_error_of(&control));
@@ -403,11 +416,15 @@ impl Mux {
     /// Freezes the writable disk, for `timeout_ms` at most: the agent thaws
     /// it by itself then.
     pub fn freeze(&self, timeout_ms: u32) -> Result<FsState> {
-        self.exchange(Body::FsFreeze(FsFreeze { timeout_ms }), EXCHANGE_PATIENCE)
+        self.exchange(
+            Body::FsFreeze(FsFreeze { timeout_ms }),
+            true,
+            EXCHANGE_PATIENCE,
+        )
     }
 
     pub fn thaw(&self) -> Result<FsState> {
-        self.exchange(Body::FsThaw(FsThaw {}), EXCHANGE_PATIENCE)
+        self.exchange(Body::FsThaw(FsThaw {}), false, EXCHANGE_PATIENCE)
     }
 
     /// Asks the agent to end every process, giving them `grace_ms` between
@@ -872,5 +889,39 @@ pub(crate) mod tests {
         });
         let err = mux.freeze(1000).unwrap_err();
         assert!(format!("{err}").contains("shutting down"), "{err}");
+    }
+
+    #[test]
+    fn a_late_thaw_answer_is_not_taken_for_a_freeze() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mux = mux_over(ours);
+        let state = |frozen| {
+            Frame::control(Body::FsState(FsState {
+                frozen,
+                ..Default::default()
+            }))
+        };
+        // A thaw whose answer does not come in time.
+        let late = mux.exchange(Body::FsThaw(FsThaw {}), false, Duration::from_millis(30));
+        assert!(late.is_err());
+        assert!(matches!(
+            read_frame(&mut theirs).unwrap().unwrap().body,
+            Some(Body::FsThaw(_))
+        ));
+
+        let freezer = {
+            let mux = Arc::clone(&mux);
+            thread::spawn(move || mux.freeze(1000))
+        };
+        assert!(matches!(
+            read_frame(&mut theirs).unwrap().unwrap().body,
+            Some(Body::FsFreeze(_))
+        ));
+        // The thaw's answer comes now, while the freeze waits for its own.
+        write_frame(&mut theirs, &state(false)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!freezer.is_finished(), "the freeze took the thaw's answer");
+        write_frame(&mut theirs, &state(true)).unwrap();
+        assert!(freezer.join().unwrap().unwrap().frozen);
     }
 }

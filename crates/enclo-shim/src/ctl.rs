@@ -124,6 +124,27 @@ pub fn admit(peer: io::Result<u32>, ours: u32) -> bool {
     matches!(peer, Ok(uid) if uid == ours)
 }
 
+/// One of the [`MAX_CONNECTIONS`] places. It is given back when it is
+/// dropped, which happens when its connection's thread ends and also when
+/// that thread never started.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>, max: usize) -> Option<Slot> {
+        if open.fetch_add(1, Ordering::SeqCst) >= max {
+            open.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(Arc::clone(open)))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn accept_all(listener: &UnixListener, jobs: &Arc<Jobs>) {
     let open = Arc::new(AtomicUsize::new(0));
     let ours = our_uid();
@@ -141,8 +162,7 @@ fn accept_all(listener: &UnixListener, jobs: &Arc<Jobs>) {
         if !admit(peer_uid(&stream), ours) {
             continue;
         }
-        if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            open.fetch_sub(1, Ordering::SeqCst);
+        let Some(slot) = Slot::take(&open, MAX_CONNECTIONS) else {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
             let refusal = Failure::new(
                 Code::QuotaExceeded,
@@ -150,16 +170,17 @@ fn accept_all(listener: &UnixListener, jobs: &Arc<Jobs>) {
             );
             let _ = write_json(&mut &stream, &refusal.reply());
             continue;
-        }
-        let (jobs, open) = (Arc::clone(jobs), Arc::clone(&open));
+        };
+        let jobs = Arc::clone(jobs);
         let spawned = thread::Builder::new()
             .name("ctl".to_owned())
             .spawn(move || {
+                let _slot = slot;
                 handle(stream, &jobs);
-                open.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
-            // The closure, and with it the count, was dropped unrun.
+            // The closure was dropped unrun, and its slot with it. Threads
+            // end, and a later connection may get one.
             thread::sleep(Duration::from_millis(100));
         }
     }
@@ -209,7 +230,7 @@ fn handle(stream: UnixStream, jobs: &Arc<Jobs>) {
             Err(failure) => refuse(&stream, &failure),
         },
         Request::Wait { exec, block } => {
-            if let Err(failure) = jobs.ready() {
+            if let Err(failure) = jobs.booted() {
                 return refuse(&stream, &failure);
             }
             let job = jobs.job(exec);
@@ -308,6 +329,47 @@ fn peer_closed(stream: &UnixStream) -> bool {
     peeked == 0 || (peeked < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock)
 }
 
+/// Whether the client can no longer read what is sent to it. A client
+/// that only shut its own sending side still can, and is still waiting.
+///
+/// The two hosts tell it apart differently. On macOS `poll` reports a hang
+/// up for both, but a write of nothing fails with EPIPE only when the peer
+/// is gone. On Linux that write succeeds either way, and `poll` reports
+/// POLLHUP only once both directions are shut.
+#[cfg(target_os = "macos")]
+fn hung_up(stream: &UnixStream) -> bool {
+    // SAFETY: a send of no bytes reads nothing from the pointer. The
+    // process ignores SIGPIPE, as Rust programs do, so a peer that is gone
+    // gives EPIPE and no signal.
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            [0u8; 1].as_ptr().cast(),
+            0,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    sent < 0
+        && !matches!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        )
+}
+
+/// Whether the client can no longer read what is sent to it. See the
+/// macOS version for why there are two.
+#[cfg(not(target_os = "macos"))]
+fn hung_up(stream: &UnixStream) -> bool {
+    let mut pollfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one valid entry, and the count says so.
+    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    ready > 0 && pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
 /// Waits for a job's record and sends it as the exit event, unless the
 /// client goes first. Its going changes nothing for the job.
 fn follow(stream: &UnixStream, job: &Job) {
@@ -316,7 +378,7 @@ fn follow(stream: &UnixStream, job: &Job) {
             let _ = write_json(&mut &*stream, &Event::Exit { result: record });
             return;
         }
-        if peer_closed(stream) {
+        if hung_up(stream) {
             return;
         }
     }
@@ -338,6 +400,10 @@ fn freeze(stream: &UnixStream, jobs: &Arc<Jobs>, timeout_ms: u64) {
         Err(failure) => return refuse(stream, &failure),
     };
     if let Err(e) = mux.freeze(timeout_ms as u32) {
+        // A freeze whose answer did not come in time may still be carried
+        // out. With nobody left to hold it, it is thawed now rather than at
+        // the agent's own timeout.
+        let _ = mux.thaw();
         jobs.end_freeze();
         return refuse(
             stream,
@@ -436,6 +502,11 @@ fn pump_out(out: &UnixStream, mux: &Mux, job: &Job, route: &crate::mux::Route, s
                     break Some(chunk);
                 }
                 if state.exit.is_some() || state.ended {
+                    break None;
+                }
+                // A command given up on has a record and will send nothing
+                // more, its exit included.
+                if job.done().is_some() {
                     break None;
                 }
                 state = wait_until(&route.changed, state, Instant::now() + CLIENT_POLL);
@@ -546,10 +617,43 @@ fn pump_in(stream: &UnixStream, mux: &Mux, io: &StreamIo) {
                 }
             }
             Ok(Frame::Json(_) | Frame::Data { .. }) => {}
+            // After the end of stdin the client has nothing more to send,
+            // and may shut its sending side while it reads the rest of the
+            // output. That is not a client that left.
+            Ok(Frame::Eof) if !stdin_open => {
+                stay_while_reading(stream, io, abandon);
+                return;
+            }
             Ok(Frame::Eof) | Err(_) => {
                 abandon();
                 return;
             }
+        }
+    }
+}
+
+/// Waits for a stream's command to end while its client, which has shut
+/// its sending side, still reads. A client that goes away altogether is
+/// abandoned as before.
+fn stay_while_reading(stream: &UnixStream, io: &StreamIo, abandon: impl Fn()) {
+    loop {
+        {
+            let state = io.route.lock();
+            if state.exit.is_some() || state.ended {
+                return;
+            }
+            let state = wait_until(&io.route.changed, state, Instant::now() + CLIENT_POLL);
+            if state.exit.is_some() || state.ended {
+                return;
+            }
+        }
+        // A command given up on has a record and no exit.
+        if io.job.done().is_some() {
+            return;
+        }
+        if hung_up(stream) {
+            abandon();
+            return;
         }
     }
 }
@@ -583,5 +687,34 @@ mod tests {
         assert!(!peer_closed(&ours));
         let _ = read_frame(&mut &ours).unwrap();
         assert!(peer_closed(&ours));
+    }
+
+    #[test]
+    fn a_peer_that_only_shut_its_sending_side_has_not_hung_up() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        assert!(!hung_up(&ours));
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        // It reads as the end of the stream, and the peer still listens.
+        assert!(peer_closed(&ours));
+        assert!(!hung_up(&ours));
+        drop(theirs);
+        assert!(hung_up(&ours));
+    }
+
+    #[test]
+    fn a_slot_comes_back_even_when_its_thread_never_ran() {
+        let open = Arc::new(AtomicUsize::new(0));
+        let first = Slot::take(&open, 2).unwrap();
+        let second = Slot::take(&open, 2).unwrap();
+        assert!(Slot::take(&open, 2).is_none());
+        assert_eq!(open.load(Ordering::SeqCst), 2);
+        // A closure that owns its slot and is dropped unrun, as when a
+        // thread cannot be started.
+        let unrun = move || drop(second);
+        drop(unrun);
+        assert_eq!(open.load(Ordering::SeqCst), 1);
+        assert!(Slot::take(&open, 2).is_some());
+        drop(first);
+        assert_eq!(open.load(Ordering::SeqCst), 0);
     }
 }

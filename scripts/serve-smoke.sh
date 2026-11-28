@@ -266,9 +266,29 @@ after=$(now_ms)
 check "an exec answers within a second while the stream runs: $((after - before)) ms" \
     test $((after - before)) -lt 1000
 wait "$streaming"
-same "the stream ends with its command's status, after $(($(now_ms) - stream_start)) ms" "$?" 0
+streamed=$?
+same "the stream ends with its command's status, after $(($(now_ms) - stream_start)) ms" "$streamed" 0
 same "and every byte came back as it went in" \
     "$(shasum -a 256 <"$tmp/stream.out" | cut -c1-64)" "$(shasum -a 256 <"$tmp/stream.in" | cut -c1-64)"
+
+# The client shuts its sending side after the end of stdin and goes on
+# reading. The command still has work to do after its last byte of input.
+printf 'last words\n' | ctl stream --timeout 30 -- sh -c 'cat; sleep 1; echo done' \
+    >"$tmp/half.out" 2>"$tmp/half.err"
+halfway=$?
+same "a stream whose client shut its sending side runs to its end" "$halfway" 0
+same "and every line after the input still comes back" "$(cat "$tmp/half.out")" "last words
+done"
+holds "with no kill in its record" "$(tail -1 "$tmp/half.err")" '"ended_by":null'
+
+echo "==> a request's timeout is checked"
+for timeout in 0 86401 18446744073709551615; do
+    out=$(ctl exec --timeout "$timeout" -- true)
+    same "an exec with a timeout of $timeout s is refused as invalid" "$(field "$out" code)" invalid_argument
+    out=$(ctl stream --timeout "$timeout" -- true </dev/null 2>&1)
+    same "and so is a stream" "$(field "$out" code)" invalid_argument
+done
+same "the VM is still up after them" "$(field "$(ctl status)" state)" running
 
 echo "==> a freeze stalls writes and lets them go on"
 ctl exec --detach --timeout 60 -- sh -c \
@@ -347,6 +367,7 @@ check "it boots again" boot
 rm -rf "$sb"
 gone_within 10 "$tmp/sb_smoke01/"
 same "the VM is gone within 10 s of its directory: it took ${took}s" "$?" 0
+check "and nothing brought the directory back" test ! -e "$sb"
 
 echo "==> nothing is left"
 sleep 0.5

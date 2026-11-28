@@ -56,6 +56,12 @@ pub const EXIT_TIMED_OUT: i32 = 124;
 /// command.
 pub const EXIT_FAILED: i32 = 125;
 
+/// The longest time a command or a stream may be given, in seconds: a day,
+/// the CLI's own bound. The supervisor refuses more, and refuses zero, since
+/// a request may come from any client and a deadline must be one it can
+/// count to.
+pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// The names of the files a sandbox's supervisor reads and writes.
 pub mod files {
     /// In the run directory: the control socket.

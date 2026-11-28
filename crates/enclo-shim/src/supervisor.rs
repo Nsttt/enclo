@@ -1203,15 +1203,6 @@ fn serve_in(
     let file = |name: &str| setting.dir.join(name);
     let started_unix_ms = jobs::now_unix_ms();
 
-    // Both sockets before the boot: the agent dials as soon as it starts,
-    // and a client may ask for the status while the VM boots.
-    remove_stale(&file(AGENT_SOCKET), "a stale agent socket")?;
-    let agent_listener =
-        UnixListener::bind(file(AGENT_SOCKET)).context("binding the agent socket")?;
-    fs::set_permissions(file(AGENT_SOCKET), fs::Permissions::from_mode(0o600))
-        .context("making the agent socket private")?;
-    let ctl_listener = ctl::bind(setting.dir)?;
-
     let execs_dir = serve_spec.execs_dir.clone();
     let config = Config {
         sandbox: serve_spec.sandbox.clone(),
@@ -1239,11 +1230,114 @@ fn serve_in(
         Arc::new(Instant::now),
         Box::new(move || free_space(&space_of).or_else(|_| free_space(&space_fallback))),
     );
-    ctl::start(ctl_listener, Arc::clone(&jobs)).context("starting the control socket")?;
+
+    // Whatever goes wrong from here to the agent's ready is a boot that
+    // failed, and ends the way every failed boot does: the waiters told,
+    // last.json written, the VM process ended and the run directory tidied.
+    let mut held = Held::default();
+    let mux = match boot(spec, setting, launcher, deadlines, &jobs, &mut held) {
+        Ok(mux) => mux,
+        Err(error) => {
+            return boot_failed(
+                &jobs,
+                held.vm.as_ref(),
+                setting,
+                deadlines,
+                held.capture.as_ref(),
+                error,
+                held.connected,
+            );
+        }
+    };
+    let vm = held.vm.as_ref().expect("a VM that booted was launched");
+
+    // What the last VM left behind: its commands that never got a result,
+    // and the files of 0.1.0 that nothing reads any more.
+    let lost = finalise_lost(&execs_dir, &serve_spec.sandbox);
+    if lost > 0 {
+        say!("enclo-shim: {lost} commands of an earlier boot were recorded as lost");
+    }
+    if let Some(sandbox_dir) = spec.run_dir.parent() {
+        let _ = state::remove(&sandbox_dir.join("runner.pid"));
+    }
+    let _ = state::remove(&file(REPORT));
+    let boot_ms = millis(mux.marks.ready - setting.start);
+    jobs.serving(Arc::clone(&mux), boot_ms);
+    write_state(&jobs, setting, VmPhase::Running, Some(jobs::now_unix_ms()));
+    jobs.touch_used();
+    say!("enclo-shim: the sandbox is up after {boot_ms} ms");
+
+    let end = jobs.wait_end();
+    let down = shut_down(&jobs, &mux, vm, end, deadlines, &|phase, ready| {
+        write_state(&jobs, setting, phase, ready)
+    });
+    let last = LastShutdown {
+        v: 1,
+        reason: down.reason,
+        clean: down.reply.clean,
+        forced: down.reply.forced,
+        detail: down.reply.detail.clone(),
+        started_unix_ms,
+        ended_unix_ms: jobs::now_unix_ms(),
+        uptime_ms: setting.start.elapsed().as_millis() as u64,
+        boot_ms: Some(boot_ms),
+        execs_total: jobs.execs_total(),
+        net: held.stack.as_ref().map(|s| net_counters(s.stats())),
+    };
+    finish(&jobs, setting, &last, down.reply);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What the boot set up that must last as long as the VM, or be undone
+/// when the boot fails part of the way.
+#[derive(Default)]
+struct Held {
+    capture: Option<console::Capture>,
+    stack: Option<enclo_net::Handle>,
+    /// The lifeline's write end. The VM process lives while it is open.
+    lifeline: Option<OwnedFd>,
+    vm: Option<Vm>,
+    /// The agent dialled in, so the guest may have the disk mounted.
+    connected: bool,
+}
+
+/// Writes vm.json as it stands. A failure is told and does not stop the
+/// supervisor: the file is advice to whoever looks, never the truth.
+fn write_state(jobs: &Jobs, setting: &ServeSetting, phase: VmPhase, ready: Option<u64>) {
+    if let Err(e) = state::write_vm_state(
+        setting.dir,
+        &vm_state(jobs, phase, setting.spec_path, ready),
+    ) {
+        say!("enclo-shim: writing {}: {e}", files::VM_STATE);
+    }
+}
+
+/// The boot of a serving supervisor, from its sockets to the agent's
+/// ready. What it sets up goes into `held` as it goes, so that a failure
+/// at any step knows what there is to undo.
+fn boot(
+    spec: &Spec,
+    setting: &ServeSetting,
+    launcher: &VmLauncher,
+    deadlines: &Deadlines,
+    jobs: &Arc<Jobs>,
+    held: &mut Held,
+) -> Result<Arc<Mux>> {
+    let file = |name: &str| setting.dir.join(name);
+
+    // Both sockets before the boot: the agent dials as soon as it starts,
+    // and a client may ask for the status while the VM boots.
+    remove_stale(&file(AGENT_SOCKET), "a stale agent socket")?;
+    let agent_listener =
+        UnixListener::bind(file(AGENT_SOCKET)).context("binding the agent socket")?;
+    fs::set_permissions(file(AGENT_SOCKET), fs::Permissions::from_mode(0o600))
+        .context("making the agent socket private")?;
+    let ctl_listener = ctl::bind(setting.dir)?;
+    ctl::start(ctl_listener, Arc::clone(jobs)).context("starting the control socket")?;
 
     let signals = match setting.signals {
         Some(set) => {
-            let jobs = Arc::clone(&jobs);
+            let jobs = Arc::clone(jobs);
             let thread = on_stop_signals(set, move |name| {
                 if jobs.end().is_none() {
                     say!("enclo-shim: got {name}, so the VM is shut down");
@@ -1261,26 +1355,21 @@ fn serve_in(
         // A number on this host and a pointer on others.
         #[allow(clippy::unnecessary_cast)]
         let _ = observer.send(Observer {
-            jobs: Arc::clone(&jobs),
+            jobs: Arc::clone(jobs),
             signals: signals.as_ref().map(|t| t.as_pthread_t() as u64),
         });
     }
     drop(signals);
 
-    let write_state = |phase, ready| {
-        if let Err(e) = state::write_vm_state(
-            setting.dir,
-            &vm_state(&jobs, phase, setting.spec_path, ready),
-        ) {
-            say!("enclo-shim: writing {}: {e}", files::VM_STATE);
-        }
-    };
-    write_state(VmPhase::Booting, None);
+    write_state(jobs, setting, VmPhase::Booting, None);
 
     remove_stale(&file(ENTER_MARK), "the previous run's mark")?;
-    let capture = console::capture(&file(CONSOLE_PIPE), &file(CONSOLE_LOG))
-        .context("setting up the guest console")?;
+    held.capture = Some(
+        console::capture(&file(CONSOLE_PIPE), &file(CONSOLE_LOG))
+            .context("setting up the guest console")?,
+    );
     let (stack, net_link) = network(spec)?.unzip();
+    held.stack = stack;
     let gone = Arc::new(Flag::new().context("creating the flag for the VM's end")?);
     let launched = launch(
         launcher,
@@ -1289,17 +1378,18 @@ fn serve_in(
         net_link,
         Some(setting.lock),
     )?;
-    let _lifeline = launched.lifeline;
+    held.lifeline = Some(launched.lifeline);
     let vm = {
-        let jobs = Arc::clone(&jobs);
+        let jobs = Arc::clone(jobs);
         Vm::watch(launched.child, Arc::clone(&gone), move || {
             jobs.request_shutdown(Reason::VmDied, 0);
         })?
     };
     jobs.set_vm_pid(vm.pid as u32);
-    write_state(VmPhase::Booting, None);
+    held.vm = Some(vm);
+    write_state(jobs, setting, VmPhase::Booting, None);
     timers::start(
-        Timer::new(Arc::clone(&jobs), Some(setting.lock), setting.log.clone()),
+        Timer::new(Arc::clone(jobs), Some(setting.lock), setting.log.clone()),
         deadlines.tick,
     )
     .context("starting the timer")?;
@@ -1309,55 +1399,13 @@ fn serve_in(
             .map_or(deadlines.boot, Duration::from_secs),
         Some(gone),
     );
-    let greeted = Session::accept(&agent_listener, &boot)
-        .map_err(|error| (error, false))
-        .and_then(|link| Session::greet(link, spec, &boot).map_err(|error| (error, true)));
-    let session = match greeted {
-        Ok(session) => session,
-        Err((error, connected)) => {
-            return boot_failed(&jobs, &vm, setting, deadlines, &capture, error, connected);
-        }
-    };
-    let mux = {
-        let jobs = Arc::clone(&jobs);
-        // The link ending while the VM serves is the guest going down. What
-        // it was is decided once the VM process has ended.
-        Mux::start(session, move || jobs.request_shutdown(Reason::Guest, 0))?
-    };
-
-    // What the last VM left behind: its commands that never got a result,
-    // and the files of 0.1.0 that nothing reads any more.
-    let lost = finalise_lost(&execs_dir, &serve_spec.sandbox);
-    if lost > 0 {
-        say!("enclo-shim: {lost} commands of an earlier boot were recorded as lost");
-    }
-    if let Some(sandbox_dir) = spec.run_dir.parent() {
-        let _ = state::remove(&sandbox_dir.join("runner.pid"));
-    }
-    let _ = state::remove(&file(REPORT));
-    let boot_ms = millis(mux.marks.ready - setting.start);
-    jobs.serving(Arc::clone(&mux), boot_ms);
-    write_state(VmPhase::Running, Some(jobs::now_unix_ms()));
-    jobs.touch_used();
-    say!("enclo-shim: the sandbox is up after {boot_ms} ms");
-
-    let end = jobs.wait_end();
-    let down = shut_down(&jobs, &mux, &vm, end, deadlines, &write_state);
-    let last = LastShutdown {
-        v: 1,
-        reason: down.reason,
-        clean: down.reply.clean,
-        forced: down.reply.forced,
-        detail: down.reply.detail.clone(),
-        started_unix_ms,
-        ended_unix_ms: jobs::now_unix_ms(),
-        uptime_ms: setting.start.elapsed().as_millis() as u64,
-        boot_ms: Some(boot_ms),
-        execs_total: jobs.execs_total(),
-        net: stack.as_ref().map(|s| net_counters(s.stats())),
-    };
-    finish(&jobs, setting, &last, down.reply);
-    Ok(ExitCode::SUCCESS)
+    let link = Session::accept(&agent_listener, &boot)?;
+    held.connected = true;
+    let session = Session::greet(link, spec, &boot)?;
+    let jobs = Arc::clone(jobs);
+    // The link ending while the VM serves is the guest going down. What it
+    // was is decided once the VM process has ended.
+    Mux::start(session, move || jobs.request_shutdown(Reason::Guest, 0))
 }
 
 /// The shutdown routine, from the request to the VM process's end. It runs
@@ -1471,13 +1519,14 @@ fn finish(jobs: &Jobs, setting: &ServeSetting, last: &LastShutdown, reply: Shutd
 }
 
 /// A boot that failed: the waiters are told why in this process's own
-/// words, never the guest console's, and the VM is ended.
+/// words, never the guest console's, and the VM is ended. `vm` and
+/// `capture` are what the boot got as far as setting up.
 fn boot_failed(
     jobs: &Jobs,
-    vm: &Vm,
+    vm: Option<&Vm>,
     setting: &ServeSetting,
     deadlines: &Deadlines,
-    capture: &console::Capture,
+    capture: Option<&console::Capture>,
     error: anyhow::Error,
     connected: bool,
 ) -> Result<ExitCode> {
@@ -1490,16 +1539,21 @@ fn boot_failed(
     } else {
         Duration::ZERO
     };
-    let status = vm.wait(patience);
-    if status.is_none() {
-        vm.kill();
+    let forced = vm.is_some_and(|vm| {
+        let ended = vm.wait(patience).is_some();
+        if !ended {
+            vm.kill();
+        }
+        !ended
+    });
+    if let Some(capture) = capture {
+        capture.settle();
+        print_console_tail(&setting.dir.join(CONSOLE_LOG));
     }
-    capture.settle();
-    print_console_tail(&setting.dir.join(CONSOLE_LOG));
     let facts = jobs.facts();
     let reply = ShutdownReply {
         clean: false,
-        forced: status.is_none(),
+        forced,
         detail: format!("{error:#}"),
     };
     let last = LastShutdown {
@@ -2197,6 +2251,24 @@ mod tests {
         /// Starts a serving supervisor on `dir` with `script` for the VM
         /// process, and a stand-in agent with `agent` when it is given.
         fn start(dir: &Path, script: &'static str, agent: Option<AgentOptions>) -> Served {
+            let shown = dir.to_owned();
+            start_with(
+                dir,
+                move |_| {
+                    let mut command = Command::new("/bin/sh");
+                    command.arg("-c").arg(script).arg("sh").arg(&shown);
+                    command
+                },
+                agent,
+            )
+        }
+
+        /// As [`start`], with `build` making the VM process's command.
+        fn start_with(
+            dir: &Path,
+            build: impl Fn(&Path) -> Command + Send + 'static,
+            agent: Option<AgentOptions>,
+        ) -> Served {
             let spec_path = dir.join("spec.json");
             let lock = adopt_lock(None, &dir.join("lock")).unwrap();
             let lock_fd = lock.as_raw_fd();
@@ -2207,12 +2279,7 @@ mod tests {
                 thread::spawn(move || {
                     let blocked = block_stop_signals().unwrap();
                     let spec = Spec::load(&spec_path).unwrap();
-                    let shown = dir.clone();
-                    let launcher = VmLauncher::new(move |_| {
-                        let mut command = Command::new("/bin/sh");
-                        command.arg("-c").arg(script).arg("sh").arg(&shown);
-                        command
-                    });
+                    let launcher = VmLauncher::new(build);
                     let run_dir = run(&dir);
                     let setting = ServeSetting {
                         start: Instant::now(),
@@ -2617,6 +2684,138 @@ mod tests {
             assert_eq!(record.exit_code, 143);
             let log = served.log.as_ref().unwrap();
             assert_eq!(log.signals_on(1), [libc::SIGTERM]);
+        }
+
+        /// Sends `data` and the end of stdin on a stream connection.
+        fn send_all(conn: &mut UnixStream, data: &[u8]) {
+            for chunk in data.chunks(enclo_ctl::DATA_CHUNK) {
+                enclo_ctl::write_data(conn, enclo_ctl::CHANNEL_STDIN, chunk).unwrap();
+            }
+            enclo_ctl::write_data(conn, enclo_ctl::CHANNEL_STDIN, &[]).unwrap();
+        }
+
+        /// Reads a stream's stdout up to its exit event.
+        fn read_to_exit(conn: &mut UnixStream) -> (Vec<u8>, Value) {
+            let mut echoed = Vec::new();
+            loop {
+                match enclo_ctl::read_frame(conn).unwrap() {
+                    enclo_ctl::Frame::Data { bytes, .. } => echoed.extend(bytes),
+                    enclo_ctl::Frame::Json(event) => return (echoed, event),
+                    enclo_ctl::Frame::Eof => panic!("closed before the exit"),
+                }
+            }
+        }
+
+        #[test]
+        fn a_stream_client_that_half_closes_after_its_stdin_still_gets_the_rest() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("halfclose", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (mut conn, reply) = ask(
+                &dir,
+                json!({"v": 1, "op": "stream", "argv": ["cat", "linger", "400"], "timeout_secs": 30}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            let data = vec![b'h'; 32000];
+            send_all(&mut conn, &data);
+            conn.shutdown(std::net::Shutdown::Write).unwrap();
+            let (echoed, event) = read_to_exit(&mut conn);
+            assert_eq!(event["result"]["status"], "exited", "{event}");
+            assert_eq!(event["result"]["ended_by"], Value::Null);
+            let mut wanted = data;
+            wanted.extend(b"done\n");
+            assert!(echoed == wanted, "{} bytes came back", echoed.len());
+            assert!(served.log.as_ref().unwrap().signals_on(1).is_empty());
+
+            // A client that goes away altogether after its stdin is still
+            // taken for gone.
+            let (mut conn, reply) = ask(
+                &dir,
+                json!({"v": 1, "op": "stream", "argv": ["cat", "linger", "60000"]}),
+            );
+            let exec = reply["exec"].as_u64().unwrap();
+            send_all(&mut conn, b"bye");
+            thread::sleep(Duration::from_millis(100));
+            drop(conn);
+            let record = served
+                .jobs
+                .job(exec)
+                .unwrap()
+                .wait_done(Instant::now() + Duration::from_secs(5))
+                .expect("the stream was not ended");
+            assert_eq!(record.ended_by, Some(enclo_ctl::EndedBy::Kill));
+        }
+
+        #[test]
+        fn the_65th_connection_gets_quota_exceeded_and_a_closed_one_frees_its_place() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("connections", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            // Connections that say nothing hold their place for the time a
+            // request may take.
+            let mut quiet: Vec<UnixStream> = (0..ctl::MAX_CONNECTIONS)
+                .map(|_| dial(&run(&dir).join(files::CTL_SOCKET)))
+                .collect();
+            let (_, refused) = ask(&dir, json!({"v": 1, "op": "status"}));
+            assert_eq!(refused["code"], "quota_exceeded", "{refused}");
+            drop(quiet.pop());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (_, status) = ask(&dir, json!({"v": 1, "op": "status"}));
+                if status["ok"] == true {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the place never came back: {status}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(quiet);
+            drop(served);
+        }
+
+        #[test]
+        fn a_boot_that_fails_after_the_control_socket_is_up_ends_as_a_failed_boot() {
+            let _turn = one_at_a_time();
+            // Before the VM starts: the console pipe cannot be made.
+            let dir = serve_dir("consolefail", "");
+            fs::create_dir_all(run(&dir).join(CONSOLE_PIPE).join("in-the-way")).unwrap();
+            fs::write(
+                run(&dir).join(files::LAST_SHUTDOWN),
+                br#"{"v":1,"reason":"idle"}"#,
+            )
+            .unwrap();
+            let mut served = start(&dir, UNTIL_STOPPED, None);
+            assert_eq!(served.ended(), ExitCode::from(1));
+            let last = served.last();
+            assert_eq!(last.reason, Reason::BootFailed);
+            assert!(last.detail.contains("console"), "{}", last.detail);
+            for name in [files::CTL_SOCKET, AGENT_SOCKET, files::VM_STATE] {
+                assert!(gone(&dir, name), "{name} is left");
+            }
+            drop(served);
+
+            // At the VM's start: there is no such program. A waiting exec
+            // is told why.
+            let dir = serve_dir("launchfail", "");
+            let mut served = start_with(&dir, |_| Command::new("/nonexistent/enclo-shim-vm"), None);
+            let (_, reply) = ask(&dir, exec(&["echo"]));
+            assert_eq!(reply["code"], "unavailable", "{reply}");
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("starting the VM process"),
+                "{reply}"
+            );
+            assert_eq!(served.ended(), ExitCode::from(1));
+            assert_eq!(served.last().reason, Reason::BootFailed);
+            for name in [files::CTL_SOCKET, AGENT_SOCKET, files::VM_STATE] {
+                assert!(gone(&dir, name), "{name} is left");
+            }
         }
 
         #[test]

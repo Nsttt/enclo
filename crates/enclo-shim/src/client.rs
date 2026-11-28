@@ -229,7 +229,11 @@ fn stream(mut conn: UnixStream) -> Result<ExitCode, Failed> {
                 }
             }
         }
-        let _ = write_data(&mut sender, CHANNEL_STDIN, &[]);
+        // Nothing more will be sent, and saying so the way most clients do
+        // keeps the supervisor honest about telling it from a hang up.
+        if write_data(&mut sender, CHANNEL_STDIN, &[]).is_ok() {
+            let _ = sender.shutdown(std::net::Shutdown::Write);
+        }
     });
     let mut stdout = io::stdout().lock();
     loop {
