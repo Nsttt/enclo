@@ -476,6 +476,18 @@ fn print(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
         "Any other harness that takes its MCP servers as JSON:\n  {}",
         json_entry(deps.enclo, deps.carried)
     )?;
+    writeln!(
+        deps.out,
+        "\nTo tell an agent when to use the sandboxes, add this to CLAUDE.md or\n\
+         AGENTS.md:\n\n{}",
+        crate::guide::AGENT_GUIDE
+    )?;
+    writeln!(
+        deps.out,
+        "For Codex to call the tools without asking each time, add this line to the\n\
+         [mcp_servers.enclo] table in ~/.codex/config.toml:\n\n  {}",
+        crate::guide::CODEX_APPROVAL
+    )?;
     Ok(0)
 }
 
@@ -739,7 +751,13 @@ pub fn run(args: &[String]) -> ExitCode {
                 serde_json::from_str(&json_entry(&enclo, &carried)).unwrap_or_default();
             println!(
                 "{}",
-                serde_json::json!({ "harnesses": harnesses, "entry": entry, "ok": status == 0 })
+                serde_json::json!({
+                    "harnesses": harnesses,
+                    "entry": entry,
+                    "ok": status == 0,
+                    "guide": crate::guide::AGENT_GUIDE,
+                    "codex_approval": crate::guide::CODEX_APPROVAL,
+                })
             );
         }
         Ok(status)
@@ -1170,8 +1188,18 @@ mod tests {
                  Codex:\n  {CODEX_ADD}\n\
                  Any other harness that takes its MCP servers as JSON:\n  \
                  {{\"mcpServers\":{{\"enclo\":{{\"command\":\
-                 \"/Users/me/.enclo/bin/enclo\",\"args\":[\"mcp\"]}}}}}}\n"
+                 \"/Users/me/.enclo/bin/enclo\",\"args\":[\"mcp\"]}}}}}}\n\n\
+                 To tell an agent when to use the sandboxes, add this to CLAUDE.md or\n\
+                 AGENTS.md:\n\n{}\n\
+                 For Codex to call the tools without asking each time, add this line to the\n\
+                 [mcp_servers.enclo] table in ~/.codex/config.toml:\n\n  {}\n",
+                crate::guide::AGENT_GUIDE,
+                crate::guide::CODEX_APPROVAL
             )
+        );
+        assert!(
+            out.lines()
+                .all(|line| line.chars().count() <= 80 || line.contains("mcp"))
         );
         let (_, out, _) = machine.setup(&["--print", "codex"]);
         assert!(out.contains(CODEX_ADD) && !out.contains("claude"), "{out}");

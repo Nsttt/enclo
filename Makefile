@@ -77,9 +77,10 @@ smoke: guest shim
 
 # End to end tests of the `enclo` command and of its MCP server. They install
 # into a temporary ENCLO_HOME and boot real VMs, so they need a machine that
-# can, and a network. The second one needs python3 and takes a minute and a
-# half, most of it one command that has to outlast the server's 45 second wait.
-# Each ends by checking that no process of its temporary homes is left.
+# can, and a network. The MCP suite needs python3. On an M1 Max the smoke test
+# and both suites took 207 s together, some of it one command that has to
+# outlast the MCP server's 45 second wait. Each suite stops every VM of the
+# homes it made and ends by checking that no process of them is left.
 # Both time one command first and size their waits from it. On a host that
 # boots slowly, which `enclo doctor` says of it, they take half an hour, and
 # `ENCLO_MEMORY_MIB=1024 make e2e` takes five minutes.

@@ -458,8 +458,9 @@ def run_checks(tmp, home, enclo, env, start):
     holds("and the one for Codex", setup.stdout,
           rf"\n  codex mcp add enclo .*-- {re.escape(enclo)} mcp\n")
     try:
-        entry = json.loads(setup.stdout.strip().splitlines()[-1])["mcpServers"]["enclo"]
-    except (ValueError, KeyError, IndexError):
+        line = next(l for l in setup.stdout.splitlines() if l.strip().startswith('{"mcpServers"'))
+        entry = json.loads(line)["mcpServers"]["enclo"]
+    except (ValueError, KeyError, StopIteration):
         entry = None
     # This home is not the default one, so the entry has to carry it, and
     # so are the size variables this suite sets.
@@ -471,6 +472,9 @@ def run_checks(tmp, home, enclo, env, start):
          {"command": enclo, "args": ["mcp"], "env": carried})
     holds("and it says which size variables it carried", setup.stdout,
           r"Carried from this shell: .*ENCLO_IDLE_TIMEOUT_SECS")
+    holds("then the block for CLAUDE.md or AGENTS.md", setup.stdout, r"\n## Sandboxes\n")
+    holds("and the line that lets Codex call the tools without asking", setup.stdout,
+          r'\[mcp_servers\.enclo\].*~/\.codex/config\.toml:\n\n  default_tools_approval_mode = "approve"\n$')
     bare = {**env, "PATH": "/usr/bin:/bin"}
     if shutil.which("claude", path=bare["PATH"]) or shutil.which("codex", path=bare["PATH"]):
         ok("a harness is installed in /usr/bin or /bin, so setup is not run here")
@@ -503,6 +507,11 @@ def run_checks(tmp, home, enclo, env, start):
     check("it offers tools", isinstance(result["capabilities"].get("tools"), dict))
     holds("its instructions say what a sandbox is", result["instructions"],
           r"Alpine Linux microVM.*apk add.*git clone")
+    required = ["Background processes", "15 minutes", "Several commands can run at once",
+                "stop", "shutdown", "push", "base64", "Docker", "apk add", "exec_id"]
+    missing_words = [w for w in required if w.lower() not in result["instructions"].lower()]
+    same("and every fact an agent needs, nothing about one command at a time",
+         (missing_words, "one command at a time" in result["instructions"]), ([], False))
     same("a notification gets no answer",
          server.send("notifications/initialized", notification=True), None)
     same("ping answers with an empty result", server.request("ping")["result"], {})

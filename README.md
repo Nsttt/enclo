@@ -69,24 +69,26 @@ unit tests through the enclo tools.
 | Property | Value |
 | --- | --- |
 | Type | A microVM running Alpine Linux 3.24.4, with your machine's architecture |
-| Size | By default 2 vCPUs, 2048 MiB of memory and an 8 GiB sparse disk. A fresh one takes about 5 MB on your disk |
+| Size | By default 2 vCPUs, 2048 MiB of memory and a 64 GiB sparse disk. A fresh one takes about 5.5 MB on your disk |
 | Network | The internet. Loopback, private ranges and the cloud metadata address are refused |
-| Kept between commands | Files, and packages installed with `apk add` |
-| Not kept | Processes. Each command is one boot, about 0.2 s of overhead on Apple silicon |
-| Your files | None. No directory of your machine is shared |
+| Lifetime | The first command boots it, in about 0.2 s on Apple silicon, and it stays up. It shuts down after 15 minutes with no command running, and the next command boots it again |
+| Kept between commands | Files and packages, always. Processes, while it is up |
+| Your files | None. No directory of your machine is shared. `push` copies one in |
 
 An agent's session has one sandbox, created on the first call and kept
-afterwards. The agent gets seven tools:
+afterwards. The agent gets nine tools:
 
 | Tool | What it does |
 | --- | --- |
-| `run` | Runs a shell command as root and returns the exit code, stdout and stderr. Past 45 seconds it returns an `exec_id`, and calling `run` again with it waits for more |
+| `run` | Runs a shell command as root and returns the exit code, stdout and stderr. Several can run at once. Past 45 seconds it returns an `exec_id`, and calling `run` again with it waits for more |
 | `write_file` | Writes text to a file, up to 5 MiB, and creates its parent directories |
-| `read_file` | Reads a text file, or returns only the size when the file is binary |
-| `create` | Makes another sandbox, empty or a copy of an existing sandbox's disk |
-| `list` | Lists the sandboxes on this machine |
-| `stop` | Ends the command that is running in a sandbox |
-| `remove` | Deletes a sandbox and everything on its disk |
+| `read_file` | Reads a text file, or with `encoding: "base64"` any file |
+| `push` | Copies a directory of your machine into the sandbox, leaving out what `.gitignore` does |
+| `create` | Makes another sandbox, empty or a copy of an existing sandbox's disk, running or not |
+| `list` | Lists the sandboxes the tools made. Yours are counted and not shown |
+| `stop` | Ends a command and leaves the sandbox up |
+| `shutdown` | Powers a sandbox off. Its files stay, and the next `run` boots it |
+| `remove` | Deletes a sandbox the tools made, and everything on its disk |
 
 ## Run Codex unattended
 
@@ -107,7 +109,8 @@ form is untested. So is an interactive Codex session, which can ask you.
 ## Tell your agent when to use it
 
 This is optional, since the server describes itself to the agent. Paste it
-into `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code:
+into `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code. `enclo setup
+--print` prints it too:
 
 ```markdown
 ## Sandboxes
@@ -115,12 +118,26 @@ into `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code:
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is Alpine Linux and you are root. Install tools with `apk add`.
-  Binaries built for glibc do not run as they are.
-- Files and packages stay between calls. Processes do not, so start a
-  server and use it inside one `run` command.
+- A sandbox is an Alpine Linux microVM and you are root. Install tools with
+  `apk add`. It uses musl, so binaries built for glibc do not run as they are.
+- It has internet access and no access to this computer: no directory of it
+  is shared. Copy a project in with `push`, which leaves out what .gitignore
+  does, and read files back with `read_file`, with `encoding: "base64"` for
+  binary ones.
+- The sandbox stays up between calls. The first `run` boots it and later
+  ones start at once. Files and packages always persist.
+- Background processes persist while the sandbox is up, and it shuts down
+  after 15 minutes with no command running, even if a server in it is still
+  serving. Start a server with `nohup CMD > /tmp/server.log 2>&1 &` and use
+  it from later calls. What a background process prints after its command
+  returned is lost unless it is redirected.
+- Several commands can run at once.
 - A command that takes over 45 seconds comes back with an `exec_id`. Call
-  `run` again with it to wait for more, or `stop` to end it.
+  `run` again with it to wait for more.
+- `stop` ends a command and leaves the sandbox up. `shutdown` powers the
+  sandbox off, and the next `run` boots it again with its files.
+- Docker and other container runtimes do not work inside a sandbox. Start
+  services directly.
 ```
 
 ## From a terminal
@@ -129,12 +146,23 @@ The same thing by hand, which helps when something goes wrong:
 
 ```
 enclo doctor                    # checks the install and boots a sandbox
-enclo new                       # prints an id such as sb_k3m9x2pq
-enclo exec current "apk add git && git --version"
-enclo exec current -- ls -la /root
+enclo new --name dev            # prints an id such as sb_k3m9x2pq
+enclo exec dev "apk add git && git --version"
+enclo exec dev -- ls -la /root
+enclo push dev ~/code/app       # to /root/app, without what .gitignore leaves out
+enclo pull dev /root/app/dist . # back out, as cp would
 enclo ls
-enclo rm current                # current is the last one `enclo new` made
+enclo kill dev                  # ends the running command, the sandbox stays up
+enclo stop dev                  # shuts it down, keeping its disk
+enclo rm dev
+enclo prune                     # removes old unnamed sandboxes the tools made
+enclo config set sandbox.defaults.memory 1024MiB
 ```
+
+Every command takes `--json` and prints one JSON document. A failure ends
+with a line `{"error": ..., "error_code": ...}`, and `enclo exec --json
+--stream` prints the output as JSON lines while it runs. `enclo help` has
+the rest.
 
 ## What to know
 
@@ -148,32 +176,44 @@ enclo rm current                # current is the last one `enclo new` made
 - The release was built on one Mac and installed from the tap on two, an M1
   Max with macOS 27.0.1 and an M4 Max with macOS 27.2.1. No other Mac and no
   earlier macOS has run it.
-- It is tested on macOS arm64, and on Linux arm64 in a virtual machine. On
-  a Linux host that is itself a virtual machine, boot is slow and grows with
-  the sandbox's memory: about 15 s at the default 2048 MiB and under 2 s at
+- Release 0.1.0 was tested on macOS arm64, and on Linux arm64 in a virtual
+  machine. Version 0.2.0, which keeps sandboxes up, has run only on macOS
+  arm64 so far: its Linux host code is compiled and not yet run. On a Linux
+  host that is itself a virtual machine, boot is slow and grows with the
+  sandbox's memory: about 15 s at the default 2048 MiB and under 2 s at
   1024 MiB on the one we tried. `enclo doctor` says so when it sees it, and
-  `ENCLO_MEMORY_MIB=1024` changes the default. Linux x86-64 has not run the
-  `enclo` command.
+  `enclo config set sandbox.defaults.memory 1024MiB` changes the default.
+  Linux x86-64 has not run the `enclo` command.
 - `enclo setup` was run against temporary Claude Code and Codex
   configuration directories, never a real one. A Claude Code session then
   used the server as setup registered it. For Codex, setup wrote the
   expected entry, and the session that used the tools got the same settings
   on its command line.
-- Processes do not persist between commands, so a dev server or a watcher
-  cannot stay running in a sandbox across calls.
+- Each running sandbox holds its memory until it shuts down, and nothing
+  stops you from starting more than the machine has. `enclo stop --all`
+  powers every one off.
+- A sandbox shuts down after 15 minutes with no command running, even if a
+  server in it is still serving. `enclo new --idle-timeout 0` makes one
+  that stays up until it is stopped.
+- What a background process prints after its command returned is
+  discarded, unless the command redirected it to a file.
+- A command that times out is ended, and the sandbox goes on running with
+  its files and its other processes.
+- Run `enclo stop --all` before `brew upgrade`. A sandbox that is up keeps
+  the version it booted with until it is stopped.
+- Docker and other container runtimes do not work inside a sandbox. Start
+  services directly.
 - The guest is Alpine only, with no way yet to start from another image.
   Tools built for glibc run only when installed in a compatible form.
 - No directory of your machine is shared with a sandbox. Code gets in with
-  `git clone` or `write_file`, and results come out through command output
-  or `read_file`.
-- A sandbox runs one command at a time. It gets at most your machine's
-  cores as vCPUs and half its memory.
-- A command that times out or is stopped loses what it wrote in its last
-  seconds, because the VM ends with the disk mounted. The sandbox itself
-  stays usable.
-- Nothing removes old sandboxes. Each harness session that uses a tool
-  leaves one behind until `enclo rm`. `enclo ls` lists them, and
-  `enclo rm --all` removes every one.
+  `git clone`, `push` or `write_file`, and results come out through command
+  output, `read_file` or `enclo pull`. The MCP tools cannot write to your
+  machine.
+- A sandbox gets at most your machine's cores as vCPUs and half its memory.
+- The MCP `list` and `remove` tools see only the sandboxes the tools made.
+  When a harness session starts, its server removes the unnamed ones nobody
+  used for 14 days. `enclo prune` does the same by hand, and
+  `enclo rm --all` removes every sandbox.
 - On macOS nothing confines the process that runs the VM yet, so a guest
   that escapes the VM lands in your user account. The
   [security document](docs/design/07-security.md) has the detail.
@@ -182,18 +222,21 @@ enclo rm current                # current is the last one `enclo new` made
 
 ## How it works
 
-A sandbox is a private disk under `~/.enclo`. For each command, enclo boots
-a libkrun microVM on that disk, runs the command as root and shuts the VM
-down, which is why files persist and processes do not. On an Apple M1 Max,
-the check in `enclo doctor` booted a sandbox in 140 ms and ran a command,
-212 ms in all. `enclo mcp` is an MCP server on stdio that does the same for
-a harness. No daemon runs between commands.
+A sandbox is a private disk under `~/.enclo`. The first command boots a
+libkrun microVM on that disk, with a supervisor process beside it that runs
+commands and records their results, and the VM stays up until it is stopped
+or has had nothing to do for its idle timeout. On an Apple M1 Max a cold
+command takes about 0.25 s with the boot, and a warm one about 5 ms. Moving
+a 70 MiB file in takes about 0.3 s. `enclo mcp` is an MCP server on stdio
+that does the same for a harness. There is no daemon: each sandbox that is
+up has its own supervisor, and nothing runs for a sandbox that is down.
 
 ## Where this is going
 
 This is an interim shape. The [design documents](docs/design/README.md)
-describe a daemon, long-lived sandboxes, images from OCI registries and
-deploy to a remote machine, and none of that is built. The
+describe a daemon, images from OCI registries and deploy to a remote
+machine, and none of that is built. Sandboxes that stay up are built,
+without the daemon. The
 [roadmap](docs/design/08-roadmap.md) says what comes first. "Enclo" is a
 working name.
 

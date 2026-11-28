@@ -42,6 +42,7 @@ pub mod doctor;
 pub mod error;
 pub mod exec;
 pub mod files;
+pub mod guide;
 pub mod home;
 pub mod id;
 pub mod ignore;
