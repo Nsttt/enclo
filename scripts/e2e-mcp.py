@@ -461,9 +461,16 @@ def run_checks(tmp, home, enclo, env, start):
         entry = json.loads(setup.stdout.strip().splitlines()[-1])["mcpServers"]["enclo"]
     except (ValueError, KeyError, IndexError):
         entry = None
-    # This home is not the default one, so the entry has to carry it.
+    # This home is not the default one, so the entry has to carry it, and
+    # so are the size variables this suite sets.
+    carried = {"ENCLO_HOME": home}
+    for name in ("ENCLO_CPUS", "ENCLO_MEMORY_MIB", "ENCLO_IDLE_TIMEOUT_SECS"):
+        if env.get(name):
+            carried[name] = env[name]
     same("and the JSON entry for any other harness", entry,
-         {"command": enclo, "args": ["mcp"], "env": {"ENCLO_HOME": home}})
+         {"command": enclo, "args": ["mcp"], "env": carried})
+    holds("and it says which size variables it carried", setup.stdout,
+          r"Carried from this shell: .*ENCLO_IDLE_TIMEOUT_SECS")
     bare = {**env, "PATH": "/usr/bin:/bin"}
     if shutil.which("claude", path=bare["PATH"]) or shutil.which("codex", path=bare["PATH"]):
         ok("a harness is installed in /usr/bin or /bin, so setup is not run here")
@@ -1044,6 +1051,59 @@ def run_checks(tmp, home, enclo, env, start):
     renewed = re.match(r"Created sandbox (sb_\w+) for this session\.\n", text)
     check("the next run gets a new, empty sandbox",
           renewed and renewed.group(1) != session and "kept" not in text, text)
+
+    print("==> a session base, and the start-up prune")
+    def label(sandbox, value, aged):
+        path = os.path.join(home, "sandboxes", sandbox, "meta.json")
+        with open(path) as handle:
+            meta = json.load(handle)
+        meta["label"] = value
+        with open(path, "w") as handle:
+            json.dump(meta, handle)
+        if aged:
+            os.utime(path, (1577836800, 1577836800))
+    based_on = cli("new", "--name", "base-env").stdout.strip()
+    cli("exec", "base-env", "echo from-base > /root/base.txt")
+    aged = cli("new").stdout.strip()
+    label(aged, "mcp", True)
+    kept_named = cli("new", "--name", "kept-mcp").stdout.strip()
+    label(kept_named, "mcp", True)
+    kept_fresh = cli("new").stdout.strip()
+    label(kept_fresh, "mcp", False)
+    same("the base is set", cli("config", "set", "session.base", "base-env").returncode, 0)
+    cli("config", "set", "sandbox.defaults.memory", "512MiB")
+    fresh_server = start(ENCLO_MEMORY_MIB="")
+    fresh_server.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+    text = fresh_server.text("run", {"command": "cat /root/base.txt; "
+                                                "awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo"})
+    holds("a new session's sandbox starts with the base's files, while the base runs", text,
+          r"stdout:\nfrom-base\n")
+    total = re.search(r"from-base\n(\d+)\n", text)
+    check("and the size the config gives", total and int(total.group(1)) <= 512, text[-200:])
+    gone = False
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not gone:
+        gone = not os.path.exists(os.path.join(home, "sandboxes", aged))
+        time.sleep(0.2)
+    check("the server's start removed an old session sandbox", gone)
+    check("and kept a named one and a fresh one",
+          os.path.isdir(os.path.join(home, "sandboxes", kept_named))
+          and os.path.isdir(os.path.join(home, "sandboxes", kept_fresh)))
+    same("that server exits with 0", fresh_server.close(), 0)
+    with open(os.path.join(home, "config.json"), "w") as handle:
+        json.dump({"session": {"base": "no-such-base"}}, handle)
+    missing = start()
+    missing.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+    holds("a base that is gone is an error on the call, with the way out",
+          missing.refusal("run", {"command": "true"}), r"enclo config unset session\.base")
+    same("and that server exits with 0", missing.close(), 0)
+    cli("config", "unset", "session.base")
+    cli("config", "unset", "sandbox.defaults.memory")
+    for sandbox in [based_on, kept_named, kept_fresh]:
+        cli("rm", "--force", sandbox)
+    for entry in json.loads(cli("ls", "--json").stdout):
+        if entry["forked_from"] == based_on:
+            cli("rm", "--force", entry["id"])
 
     print("==> the end of a session")
     same("the server exits with 0 when its stdin closes", server.close(), 0)

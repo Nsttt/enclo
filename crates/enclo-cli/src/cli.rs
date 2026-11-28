@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use enclo_ctl::Reason;
 use serde_json::json;
 
@@ -47,13 +47,15 @@ processes persist until it is stopped or has had no command for 15 minutes.
 
 usage:
   enclo new [--cpus N] [--memory MIB] [--from ID] [--idle-timeout DUR]
-            [--no-network]
+            [--name NAME] [--no-network]
   enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... COMMAND
   enclo run [--cpus N] [--memory MIB] [--no-network] [--timeout SECS]
             [--push DIR] COMMAND
   enclo push ID DIR [DEST] [--exclude PATTERN]... [--no-ignore]
   enclo pull ID PATH [DEST]
   enclo kill ID [EXEC | --all]
+  enclo prune [--older-than DAYS] [--dry-run]
+  enclo config [get KEY | set KEY VALUE | unset KEY]
   enclo stop ID... | --all [--grace SECS]
   enclo ls
   enclo rm ID... | --all [--force]
@@ -63,7 +65,7 @@ usage:
   enclo version | help
 
 new, exec and ls also take --json.
-ID is a sandbox id such as sb_k3m9x2pq, or `current` for the last one made.
+ID is a sandbox id such as sb_k3m9x2pq, a name, or `current` for the last one.
 COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
   enclo exec current \"apk add git && git --version\"
   enclo exec current -- ls -la /root
@@ -97,6 +99,15 @@ pub enum CommandLine {
     Argv(Vec<String>),
 }
 
+/// What `enclo config` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigAction {
+    List,
+    Get(String),
+    Set(String, String),
+    Unset(String),
+}
+
 /// What one run of `enclo` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
@@ -108,6 +119,8 @@ pub enum Invocation {
         idle_timeout_secs: Option<u64>,
         no_network: bool,
         json: bool,
+        /// A name for it, checked against the grammar.
+        name: Option<String>,
     },
     Exec {
         /// An id or `current`, not yet checked.
@@ -162,6 +175,15 @@ pub enum Invocation {
         targets: Vec<String>,
         all: bool,
         grace_secs: u32,
+    },
+    /// Removes old sandboxes that tools made for one use.
+    Prune {
+        older_than_days: Option<u64>,
+        dry_run: bool,
+    },
+    /// Shows or changes `config.json`.
+    Config {
+        action: ConfigAction,
     },
     Doctor,
     Setup(Vec<String>),
@@ -319,11 +341,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let scan = scan(
                 "new",
                 rest,
-                &["cpus", "memory", "from", "idle-timeout"],
+                &["cpus", "memory", "from", "idle-timeout", "name"],
                 &["no-network", "json"],
             )?;
             no_arguments("new", &scan)?;
+            if let Some(name) = scan.value("name") {
+                crate::id::Name::parse(name).map_err(|e| format!("--name: {e:#}"))?;
+            }
             Ok(Invocation::New {
+                name: scan.value("name").map(str::to_owned),
                 cpus: scan.number("cpus", "a number of vCPUs")?,
                 memory_mib: scan.number("memory", "a size in MiB")?,
                 from: scan.value("from").map(str::to_owned),
@@ -493,6 +519,37 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 grace_secs,
             })
         }
+        "prune" => {
+            let scan = scan("prune", rest, &["older-than"], &["dry-run"])?;
+            no_arguments("prune", &scan)?;
+            Ok(Invocation::Prune {
+                older_than_days: scan
+                    .value("older-than")
+                    .map(|text| {
+                        units::parse_days(text).map_err(|why| format!("--older-than: {why}"))
+                    })
+                    .transpose()?,
+                dry_run: scan.switch("dry-run"),
+            })
+        }
+        "config" => {
+            let scan = scan("config", rest, &[], &[])?;
+            let mut words = scan.positional.clone();
+            words.extend(scan.rest.iter().flatten().cloned());
+            let action = match words.as_slice() {
+                [] => ConfigAction::List,
+                [get, key] if get == "get" => ConfigAction::Get(key.clone()),
+                [set, key, value] if set == "set" => ConfigAction::Set(key.clone(), value.clone()),
+                [unset, key] if unset == "unset" => ConfigAction::Unset(key.clone()),
+                _ => {
+                    return Err(
+                        "`enclo config` takes nothing, `get KEY`, `set KEY VALUE` or `unset KEY`"
+                            .to_owned(),
+                    );
+                }
+            };
+            Ok(Invocation::Config { action })
+        }
         "doctor" => {
             no_arguments("doctor", &scan("doctor", rest, &[], &[])?)?;
             Ok(Invocation::Doctor)
@@ -550,7 +607,16 @@ pub fn main(args: &[String]) -> ExitCode {
             idle_timeout_secs,
             no_network,
             json,
-        } => new(cpus, memory_mib, from, idle_timeout_secs, no_network, json),
+            name,
+        } => new(
+            cpus,
+            memory_mib,
+            from,
+            idle_timeout_secs,
+            no_network,
+            json,
+            name,
+        ),
         Invocation::Exec {
             target,
             command,
@@ -588,6 +654,11 @@ pub fn main(args: &[String]) -> ExitCode {
             grace_secs,
         } => stop(&targets, all, grace_secs),
         Invocation::Doctor => doctor_command(),
+        Invocation::Prune {
+            older_than_days,
+            dry_run,
+        } => prune_command(older_than_days, dry_run),
+        Invocation::Config { action } => config_command(action),
     };
     match outcome {
         Ok(status) => ExitCode::from(status),
@@ -605,6 +676,7 @@ fn new(
     idle_timeout_secs: Option<u64>,
     no_network: bool,
     json: bool,
+    name: Option<String>,
 ) -> Result<u8> {
     let home = Home::from_env()?;
     let dist = Dist::find(&home)?;
@@ -617,6 +689,7 @@ fn new(
         from,
         label: None,
         idle_timeout_secs,
+        name: name.map(|text| crate::id::Name::parse(&text)).transpose()?,
         make_current: true,
     };
     let meta = store::create(&home, &dist, &options)?;
@@ -851,6 +924,97 @@ fn pull_path(target: &str, path: &str, dest: Option<&str>) -> Result<u8> {
     Ok(0)
 }
 
+fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
+    let home = Home::from_env()?;
+    let older_than_days = match older_than_days {
+        Some(days) => days,
+        None => match crate::config::load(&home)?.prune_days {
+            Some(0) => {
+                return Err(coded(
+                    Code::InvalidArgument,
+                    format!(
+                        "pruning is turned off: {} is 0. Pass --older-than to prune anyway",
+                        crate::config::PRUNE
+                    ),
+                ));
+            }
+            Some(days) => days,
+            None => crate::config::DEFAULT_PRUNE_DAYS,
+        },
+    };
+    let report = store::prune(
+        &home,
+        &store::PruneOptions {
+            older_than_days,
+            labels: store::PRUNABLE_LABELS.to_vec(),
+            dry_run,
+            limit: None,
+        },
+    )?;
+    let verb = if dry_run { "would remove" } else { "removed" };
+    for id in &report.removed {
+        println!("{verb} {id}");
+    }
+    for (id, why) in &report.failed {
+        eprintln!("enclo: could not remove {id}: {why}");
+    }
+    let age = match older_than_days {
+        0 => String::new(),
+        days => format!(", unused for more than {days} days"),
+    };
+    eprintln!(
+        "{} {} sandbox{}{age}. Only unnamed ones made by `enclo run`, `enclo doctor` and the MCP \
+         server are pruned.",
+        if dry_run { "would remove" } else { "removed" },
+        report.removed.len(),
+        if report.removed.len() == 1 { "" } else { "es" },
+    );
+    Ok(if report.failed.is_empty() {
+        0
+    } else {
+        EXIT_FAILURE
+    })
+}
+
+fn config_command(action: ConfigAction) -> Result<u8> {
+    use crate::config;
+    let home = Home::from_env()?;
+    match action {
+        ConfigAction::List => {
+            let loaded = config::load(&home);
+            if let Err(err) = &loaded {
+                eprintln!("enclo: {err:#}");
+            }
+            for setting in config::effective(loaded.as_ref().ok()) {
+                println!(
+                    "{:<30} {:<10} {}",
+                    setting.key,
+                    setting.value.as_deref().unwrap_or("-"),
+                    setting.source
+                );
+            }
+        }
+        ConfigAction::Get(key) => {
+            let config = config::load(&home)?;
+            match config::get(&config, &key)? {
+                Some(value) => println!("{value}"),
+                None => return Ok(EXIT_FAILURE),
+            }
+        }
+        ConfigAction::Set(key, value) => {
+            let normalised =
+                config::normalise(&key, &value, store::max_cpus(), store::max_memory_mib())?;
+            if key == config::BASE {
+                store::resolve(&home, &value)
+                    .with_context(|| format!("{} must name a sandbox that exists", config::BASE))?;
+            }
+            config::set(&home, &key, normalised)?;
+        }
+        ConfigAction::Unset(key) => config::unset(&home, &key)?,
+    }
+    Ok(0)
+}
+
 /// "3 files (1.2M), 2 directories, 1 link", leaving out what is zero.
 fn counted(files: u64, dirs: u64, links: u64, bytes: u64) -> String {
     let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -1025,17 +1189,24 @@ fn ls(json: bool) -> Result<u8> {
         return Ok(0);
     }
     let mut out = io::stdout().lock();
+    let width = all
+        .iter()
+        .filter_map(|info| info.meta.name.as_ref().map(String::len))
+        .max()
+        .unwrap_or(0)
+        .max(4);
     writeln!(
         out,
-        "  {:<12} {:<12} {:<21} {:<21} {:>8}",
-        "ID", "STATE", "CREATED", "LAST USED", "DISK"
+        "  {:<12} {:<width$} {:<12} {:<21} {:<21} {:>8}",
+        "ID", "NAME", "STATE", "CREATED", "LAST USED", "DISK"
     )?;
     for info in &all {
         writeln!(
             out,
-            "{} {:<12} {:<12} {:<21} {:<21} {:>8}",
+            "{} {:<12} {:<width$} {:<12} {:<21} {:<21} {:>8}",
             if info.current { "*" } else { " " },
             info.meta.id,
+            info.meta.name.as_deref().unwrap_or("-"),
             state_word(info.state, info.commands),
             info.meta.created,
             info.last_used.as_deref().unwrap_or("never"),
@@ -1215,7 +1386,8 @@ mod tests {
                 from: None,
                 idle_timeout_secs: None,
                 no_network: false,
-                json: false
+                json: false,
+                name: None,
             }
         );
         assert_eq!(
@@ -1229,7 +1401,9 @@ mod tests {
                 "--no-network",
                 "--json",
                 "--idle-timeout",
-                "15m"
+                "15m",
+                "--name",
+                "dev-2"
             ]),
             Invocation::New {
                 cpus: Some(4),
@@ -1237,9 +1411,12 @@ mod tests {
                 from: Some("current".to_owned()),
                 idle_timeout_secs: Some(900),
                 no_network: true,
-                json: true
+                json: true,
+                name: Some("dev-2".to_owned()),
             }
         );
+        assert!(refused(&["new", "--name", "Dev"]).contains("--name"));
+        assert!(refused(&["new", "--name", "current"]).contains("--name"));
         for (text, secs) in [("0", 0), ("3", 3), ("2h", 7200)] {
             match parsed(&["new", &format!("--idle-timeout={text}")]) {
                 Invocation::New {

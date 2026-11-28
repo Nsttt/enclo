@@ -308,7 +308,8 @@ holds "new prints an id, alone on stdout" "$id" '^sb_[abcdefghjkmnpqrstuvwxyz234
 same "current holds that id" "$(cat "$ENCLO_HOME/current")" "$id"
 check "the sandbox has a disk, a lock and a meta.json" \
     test -f "$sandboxes/$id/disk.ext4" -a -f "$sandboxes/$id/lock" -a -f "$sandboxes/$id/meta.json"
-check "the disk is sparse: 8 GiB long, under 64 MiB on the host" \
+same "the disk is 64 GiB long" "$(ls -ln "$sandboxes/$id/disk.ext4" | awk '{print $5}')" 68719476736
+check "and sparse: under 64 MiB on the host" \
     test "$(du -k "$sandboxes/$id/disk.ext4" | cut -f1)" -lt 65536
 
 run "$enclo" new --memory 1048576
@@ -509,7 +510,7 @@ number_a=$(newest_exec "$id")
 "$enclo" exec current "echo begun-b; sleep 4; echo b-done" >"$tmp/b.out" 2>&1 &
 pid_b=$!
 started "$tmp/b.out" begun-b
-holds "ls shows the sandbox running two commands" "$("$enclo" ls)" "$id +running \(2\) "
+holds "ls shows the sandbox running two commands" "$("$enclo" ls)" "$id +[^ ]+ +running \(2\) "
 run "$enclo" exec current "echo beside"
 same "a third one runs beside them at once" "$out$status" beside0
 run "$enclo" kill "$id"
@@ -521,16 +522,18 @@ wait "$pid_a"
 same "that command's exec exits with 143" "$?" 143
 holds "and says it was killed" "$(cat "$tmp/a.out")" 'ended by `enclo kill`'
 lacks "before it printed its end" "$(cat "$tmp/a.out")" 'a-done'
-holds "the other is still running" "$("$enclo" ls)" "$id +running \(1\) "
+holds "the other is still running" "$("$enclo" ls)" "$id +[^ ]+ +running \(1\) "
 run "$enclo" rm "$id"
 same "rm refuses a sandbox that runs a command" "$status" 1
 holds "and offers --force" "$err" '--force'
 run "$enclo" new --from "$id"
-same "a running sandbox cannot be copied yet" "$status" 1
-holds "and the refusal says to stop it first" "$err" 'enclo stop'
+same "a running sandbox is copied while a command runs in it" "$status" 0
+# The copy became current. It goes, and current is put back.
+"$enclo" rm "$out" >/dev/null
+printf '%s\n' "$id" >"$ENCLO_HOME/current"
 wait "$pid_b"
 same "the other command was not disturbed" "$?$(echo $(cat "$tmp/b.out"))" "0begun-b b-done"
-holds "ls shows the sandbox up with nothing running" "$("$enclo" ls)" "$id +running +20"
+holds "ls shows the sandbox up with nothing running" "$("$enclo" ls)" "$id +[^ ]+ +running +20"
 run "$enclo" kill "$id"
 same "kill with nothing running says so" "$out$status" "sandbox $id is not running a command0"
 
@@ -544,7 +547,7 @@ kill -9 "$pid"
 wait "$pid" 2>/dev/null
 check "the starting process is gone" test ! -e "/proc/$pid" -a -z "$(ps -p "$pid" -o pid=)"
 check "no result yet: the command is still running" test ! -e "$sandboxes/$id/execs/$number/result.json"
-holds "the sandbox is still running it" "$("$enclo" ls)" "$id +running \(1\) "
+holds "the sandbox is still running it" "$("$enclo" ls)" "$id +[^ ]+ +running \(1\) "
 wait_for_file "$sandboxes/$id/execs/$number/result.json" $((20 + one_s))
 holds "the result appears anyway, with exit code 0" \
     "$(cat "$sandboxes/$id/execs/$number/result.json" 2>/dev/null)" '"exit_code": 0'
@@ -565,7 +568,7 @@ wait "$pid"
 same "an interrupted exec exits with 128 plus the signal" "$?" 143
 holds "it says its command was stopped and the sandbox runs on" "$(cat "$tmp/int.err")" \
     'interrupted, so exec [0-9]+ in .* was stopped. The sandbox is still running'
-holds "ls still says running, with nothing running in it" "$("$enclo" ls)" "$id +running +20"
+holds "ls still says running, with nothing running in it" "$("$enclo" ls)" "$id +[^ ]+ +running +20"
 same "on the same supervisor" "$(supervisor_of "$id")" "$before"
 run "$enclo" exec current "cat /root/note"
 same "and the next command finds its files" "$out" kept
@@ -690,8 +693,8 @@ check "the enclo process stayed small while it streamed (peak ${peak} KiB)" \
     test "$peak" -gt 0 -a "$peak" -lt 20480
 
 echo "==> new --from"
-# A copy of a running sandbox comes in a later version. For now the parent
-# is stopped first.
+# The copy of a running sandbox is checked in its own section. This one
+# starts from a stopped parent.
 "$enclo" stop "$id" >/dev/null
 run "$enclo" new --from "$id" --json
 same "new --from succeeds" "$status" 0
@@ -707,10 +710,10 @@ same "current now means the fork" "$(cat "$ENCLO_HOME/current")" "$fork"
 echo "==> ls"
 run "$enclo" ls
 same "ls lists both sandboxes under a header" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 3
-holds "ls has the columns" "$out" 'ID +STATE +CREATED +LAST USED +DISK$'
-holds "ls marks the current sandbox, which is up" "$out" "^\\* $fork +running +20"
-holds "ls shows its state, when a sandbox was made and last used, and its disk" "$out" \
-    "^  $id +(running|stopped) +20[0-9-]+T[0-9:]+Z +20[0-9-]+T[0-9:]+Z +[0-9.]+[KMG]\$"
+holds "ls has the columns" "$out" 'ID +NAME +STATE +CREATED +LAST USED +DISK$'
+holds "ls marks the current sandbox, which is up" "$out" "^\\* $fork +- +running +20"
+holds "ls shows its name, state, when a sandbox was made and last used, and its disk" "$out" \
+    "^  $id +- +(running|stopped) +20[0-9-]+T[0-9:]+Z +20[0-9-]+T[0-9:]+Z +[0-9.]+[KMG]\$"
 run "$enclo" ls --json
 holds "ls --json has disk_bytes, state, commands and current" "$(printf '%s' "$out" | tr -d '\n ')" \
     '"disk_bytes":[0-9]+,"disk_size_bytes":[0-9]+,"running":(true|false),"state":"(running|stopped)","commands":0,"current":(true|false)'
@@ -868,6 +871,151 @@ run "$enclo" run --push "$tree/app/src" "pwd; ls"
 same "run --push runs the command in the pushed directory" "$(echo $out)" "/root/src main.c"
 same "and leaves no sandbox" "$("$enclo" ls --json | grep -c '"id":')" "$before"
 
+echo "==> names"
+# These sections make sandboxes, and `new` makes each current. What was
+# current before is put back at the end, for the sections after.
+current_before=$(cat "$ENCLO_HOME/current" 2>/dev/null)
+run "$enclo" new --name dev
+same "new --name succeeds" "$status" 0
+named=$out
+run "$enclo" exec dev "echo by-name > /root/named"
+same "exec takes the name" "$status" 0
+holds "ls shows it" "$("$enclo" ls)" "^\* $named +dev +running"
+run "$enclo" new --name dev
+same "a name that is taken is refused" "$status" 1
+holds "and says which sandbox has it" "$err" "sandbox $named is already called dev"
+run "$enclo" new --name Dev
+same "a name that breaks the grammar is refused as usage" "$status" 2
+run "$enclo" new --from dev --name dev-copy
+same "--from takes a name, and copies a running sandbox" "$status" 0
+run "$enclo" exec dev-copy "cat /root/named"
+same "the copy has the file" "$out" by-name
+"$enclo" rm --force dev-copy >/dev/null
+run "$enclo" exec dev-copy true
+same "rm takes a name, and frees it" "$status" 125
+run "$enclo" new --name dev-copy
+same "a freed name can be given again" "$status" 0
+"$enclo" rm dev-copy >/dev/null
+
+echo "==> a copy of a sandbox that is writing"
+"$enclo" exec dev "nohup sh -c 'while :; do date >> /root/log; done' >/dev/null 2>&1 & echo started" >/dev/null
+sleep 1
+run "$enclo" new --from dev
+same "a running sandbox that writes all the time is copied" "$status" 0
+clone=$out
+if [ -n "$e2fsck" ]; then
+    run "$e2fsck" -fn "$sandboxes/$clone/disk.ext4"
+    same "the copy's filesystem is clean before its first boot" "$status" 0
+fi
+run "$enclo" exec "$clone" "test \$(tail -c 1 /root/log | od -An -c | tr -d ' ') = '\\n' && wc -l < /root/log"
+check "its log ends with a whole line: ${out:-nothing} lines" test "$status" = 0 -a "${out:-0}" -gt 0
+lines=$("$enclo" exec dev "wc -l < /root/log")
+sleep 1
+check "and the source goes on writing" test "$("$enclo" exec dev "wc -l < /root/log")" -gt "$lines"
+"$enclo" exec dev "pkill -f 'date >> /root/log'" >/dev/null
+"$enclo" rm --force "$clone" >/dev/null
+
+echo "==> config"
+run "$enclo" config set sandbox.defaults.cpus 1
+same "config set takes a size" "$status" 0
+holds "config lists it with its source" "$("$enclo" config)" '^sandbox\.defaults\.cpus +1 +config$'
+same "config get reads it back" "$("$enclo" config get sandbox.defaults.cpus)" 1
+small=$("$enclo" new)
+same "a new sandbox gets the configured size" "$("$enclo" exec "$small" nproc)" 1
+"$enclo" rm --force "$small" >/dev/null
+small=$(ENCLO_CPUS=2 "$enclo" new)
+same "ENCLO_CPUS wins over the file" "$("$enclo" exec "$small" nproc)" 2
+"$enclo" rm --force "$small" >/dev/null
+small=$(ENCLO_CPUS=1 "$enclo" new --cpus 2)
+same "and --cpus over both" "$("$enclo" exec "$small" nproc)" 2
+"$enclo" rm --force "$small" >/dev/null
+run "$enclo" config set sandbox.defaults.gpus 1
+same "an unknown key is refused" "$status" 1
+run "$enclo" config set session.base nobody
+same "a base that does not exist is refused" "$status" 1
+if "$repo/scripts/install.sh" >"$tmp/reinstall-config.log" 2>&1; then
+    ok "scripts/install.sh runs again with a config.json in the home"
+else
+    bad "scripts/install.sh runs again with a config.json in the home" "$(tail -3 "$tmp/reinstall-config.log")"
+fi
+"$enclo" config unset sandbox.defaults.cpus
+
+echo "==> a disk made before the template grew"
+old=$("$enclo" new)
+mke2fs=$(dirname "${e2fsck:-/opt/homebrew/opt/e2fsprogs/sbin/e2fsck}")/mke2fs
+if [ -x "$mke2fs" ]; then
+    rm -f "$sandboxes/$old/disk.ext4"
+    "$repo/guest/mkimage.sh" disk "$mke2fs" "$sandboxes/$old/disk.ext4" 8G
+    run "$enclo" exec "$old" "df -k / | tail -1 | awk '{print \$2}'"
+    check "a sandbox with an 8 GiB disk still runs with it: $out KiB" test "${out:-0}" -lt 9000000
+    "$enclo" stop "$old" >/dev/null
+    same "and keeps its length" "$(ls -ln "$sandboxes/$old/disk.ext4" | awk '{print $5}')" 8589934592
+    copy=$("$enclo" new --from "$old")
+    same "a copy of it has the same length" "$(ls -ln "$sandboxes/$copy/disk.ext4" | awk '{print $5}')" 8589934592
+    "$enclo" rm "$copy" >/dev/null
+else
+    echo "  skip  a sandbox made before the template grew: no mke2fs at $mke2fs"
+fi
+"$enclo" rm --force "$old" >/dev/null
+
+echo "==> prune"
+mark() {
+    # mark ID LABEL: gives a sandbox a label, as a tool would have.
+    python3 -I - "$sandboxes/$1/meta.json" "$2" <<'PY'
+import json, sys
+path, label = sys.argv[1], sys.argv[2]
+meta = json.load(open(path))
+meta["label"] = label
+json.dump(meta, open(path, "w"))
+PY
+}
+age() {
+    # age ID: makes a sandbox look unused for years.
+    touch -t 202001010000 "$sandboxes/$1/meta.json"
+    [ -e "$sandboxes/$1/used" ] && touch -t 202001010000 "$sandboxes/$1/used"
+    for exec in "$sandboxes/$1"/execs/*; do
+        [ -e "$exec/request.json" ] && touch -t 202001010000 "$exec/request.json"
+    done
+    return 0
+}
+p_run=$("$enclo" new); mark "$p_run" run; age "$p_run"
+p_mcp=$("$enclo" new); mark "$p_mcp" mcp; age "$p_mcp"
+p_named=$("$enclo" new --name keep-me); mark "$p_named" mcp; age "$p_named"
+p_base=$("$enclo" new); mark "$p_base" mcp; age "$p_base"
+"$enclo" config set session.base "$p_base"
+p_plain=$("$enclo" new); age "$p_plain"
+p_up=$("$enclo" new); mark "$p_up" mcp; "$enclo" exec "$p_up" true >/dev/null; age "$p_up"
+p_young=$("$enclo" new); mark "$p_young" mcp
+# `new` makes the newest one current; another becomes current so that no
+# sandbox of this set is.
+"$enclo" new >/dev/null
+run "$enclo" prune --dry-run
+same "prune --dry-run names the two it would remove" "$(printf '%s\n' "$out" | sort | tr '\n' ' ')" \
+    "$(printf 'would remove %s\n' "$p_run" "$p_mcp" | sort | tr '\n' ' ')"
+check "and removes nothing" test -d "$sandboxes/$p_run" -a -d "$sandboxes/$p_mcp"
+run "$enclo" prune
+same "prune removes them" "$(printf '%s\n' "$out" | sort | tr '\n' ' ')" \
+    "$(printf 'removed %s\n' "$p_run" "$p_mcp" | sort | tr '\n' ' ')"
+check "and keeps the named, the base, the unlabelled, the running and the young one" \
+    test -d "$sandboxes/$p_named" -a -d "$sandboxes/$p_base" -a -d "$sandboxes/$p_plain" \
+    -a -d "$sandboxes/$p_up" -a -d "$sandboxes/$p_young"
+run "$enclo" prune --older-than 0
+same "with no age, the young one goes too" "$out" "removed $p_young"
+"$enclo" config set prune.older_than 0
+run "$enclo" prune
+same "prune with pruning turned off and no --older-than is refused" "$status" 1
+"$enclo" config unset prune.older_than
+"$enclo" config unset session.base
+"$enclo" rm --force "$p_named" "$p_base" "$p_plain" "$p_up" >/dev/null
+for leftover in $("$enclo" ls --json | python3 -I -c 'import json,sys; print(" ".join(s["id"] for s in json.load(sys.stdin) if s["id"] not in sys.argv[1:]))' "$id" "$fork"); do
+    "$enclo" rm --force "$leftover" >/dev/null
+done
+if [ -n "$current_before" ]; then
+    printf '%s\n' "$current_before" >"$ENCLO_HOME/current"
+else
+    rm -f "$ENCLO_HOME/current"
+fi
+
 echo "==> a home that other users can write to"
 open=$tmp/open
 mkdir -p "$open/sandboxes"
@@ -896,7 +1044,7 @@ run env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$long" "$enclo" exec "
 same "a sandbox there boots and stays up" "$out$status" up0
 run env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$long" "$enclo" exec "$deep" "echo warm"
 same "and its supervisor is reached through the long path for the next command" "$out$status" warm0
-holds "ls there says it is running" "$(ENCLO_HOME="$long" "$enclo" ls)" "$deep +running "
+holds "ls there says it is running" "$(ENCLO_HOME="$long" "$enclo" ls)" "$deep +[^ ]+ +running "
 run env ENCLO_HOME="$long" "$enclo" stop "$deep"
 same "and stop stops it" "$out$status" "$deep stopped0"
 
@@ -945,7 +1093,7 @@ else
     echo "  skip  a stale pid file and a foreign lock holder: python3 not found"
 fi
 "$enclo" exec "$id" true >/dev/null
-holds "a sandbox that is up" "$("$enclo" ls)" "$id +running "
+holds "a sandbox that is up" "$("$enclo" ls)" "$id +[^ ]+ +running "
 run "$enclo" rm "$id"
 same "is removed by rm when nothing runs in it, which prints its id" "$status$out" "0$id"
 check "and its VM went with it" test -z "$(pgrep -f "$sandboxes/$id/" || true)"
@@ -1165,7 +1313,7 @@ holds "new --idle-timeout keeps the timeout in meta.json" \
     "$(tr -d '\n ' <"$sandboxes/$idle/meta.json")" '"idle_timeout_secs":3'
 run "$enclo" exec "$idle" "echo once"
 same "it runs a command" "$out$status" once0
-holds "and is up after it" "$("$enclo" ls)" "$idle +running "
+holds "and is up after it" "$("$enclo" ls)" "$idle +[^ ]+ +running "
 stopped_within $((10 + one_s)) "$idle"
 same "three seconds with nothing to do and it has stopped: it took ${took}s" "$?" 0
 same "by its idle timeout, cleanly" "$(ending_of "$idle")" "idle clean"
@@ -1241,7 +1389,7 @@ RESULT
 done
 printf '99999999 3\n' >"$sandboxes/$old/runner.pid"
 echo '{}' >"$sandboxes/$old/run/report.json"
-holds "ls lists it as stopped" "$("$enclo" ls)" "$old +stopped "
+holds "ls lists it as stopped" "$("$enclo" ls)" "$old +[^ ]+ +stopped "
 run "$enclo" exec "$old" "echo old-ok"
 same "it runs a command" "$out$status" old-ok0
 same "whose number follows the old ones" "$(newest_exec "$old")" 4

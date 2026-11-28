@@ -1,6 +1,10 @@
-//! Durations as a person types them: `90s`, `15m`, `2h`, `1d`, or a bare
-//! number of seconds. Zero is allowed and means "never" to the callers that
-//! take it, such as the idle timeout.
+//! Durations and sizes as a person types them.
+//!
+//! - A duration: `90s`, `15m`, `2h`, `1d`, or a bare number of seconds.
+//!   Zero is allowed and means "never" to the callers that take it, such as
+//!   the idle timeout.
+//! - An age in days: `14d` or a bare number of days.
+//! - Memory: `2048MiB`, `2GiB`, or a bare number of MiB.
 
 /// The longest duration accepted: a year. A larger number is a mistake,
 /// and it would overflow the deadlines it is turned into.
@@ -38,9 +42,75 @@ pub fn parse_duration_secs(text: &str) -> Result<u64, String> {
     Ok(secs)
 }
 
+/// Reads an age in whole days: `14d` or `14`. Zero is allowed.
+pub fn parse_days(text: &str) -> Result<u64, String> {
+    let digits = text.strip_suffix('d').unwrap_or(text);
+    let refuse = || format!("{text:?} is not a number of days. Give one such as 14d or 14");
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(refuse());
+    }
+    digits.parse().map_err(|_| refuse())
+}
+
+/// Reads a size of memory in MiB: `2048MiB`, `2GiB` or a bare `2048`.
+pub fn parse_memory_mib(text: &str) -> Result<u32, String> {
+    let refuse =
+        || format!("{text:?} is not a size of memory. Give one such as 2048MiB, 2GiB or 2048");
+    let (digits, scale) = if let Some(digits) = text.strip_suffix("GiB") {
+        (digits, 1024)
+    } else if let Some(digits) = text.strip_suffix("MiB") {
+        (digits, 1)
+    } else {
+        (text, 1)
+    };
+    if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(refuse());
+    }
+    let number: u32 = digits.parse().map_err(|_| refuse())?;
+    number.checked_mul(scale).ok_or_else(refuse)
+}
+
+/// A size of memory as config.json and `enclo config` write it.
+pub fn show_memory_mib(mib: u32) -> String {
+    format!("{mib}MiB")
+}
+
+/// A duration as config.json and `enclo config` write it: the largest unit
+/// that divides it.
+pub fn show_duration_secs(secs: u64) -> String {
+    match secs {
+        0 => "0".to_owned(),
+        s if s % 86400 == 0 => format!("{}d", s / 86400),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn days_and_memory_are_read_as_written() {
+        assert_eq!(parse_days("14d"), Ok(14));
+        assert_eq!(parse_days("14"), Ok(14));
+        assert_eq!(parse_days("0"), Ok(0));
+        for bad in ["", "d", "2w", "-1", "1.5d", "14 d", "9999999"] {
+            assert!(parse_days(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_memory_mib("2048MiB"), Ok(2048));
+        assert_eq!(parse_memory_mib("2GiB"), Ok(2048));
+        assert_eq!(parse_memory_mib("512"), Ok(512));
+        for bad in ["", "MiB", "2G", "2gb", "1.5GiB", "-1", "9999999999"] {
+            assert!(parse_memory_mib(bad).is_err(), "{bad}");
+        }
+        assert_eq!(show_memory_mib(1024), "1024MiB");
+        assert_eq!(show_duration_secs(900), "15m");
+        assert_eq!(show_duration_secs(86400 * 14), "14d");
+        assert_eq!(show_duration_secs(90), "90s");
+        assert_eq!(show_duration_secs(0), "0");
+    }
 
     #[test]
     fn durations_take_seconds_and_the_four_units() {

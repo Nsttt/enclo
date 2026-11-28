@@ -130,6 +130,8 @@ the sandbox off, and the next run boots it again with its files.";
 /// The server: the protocol in front of the tools.
 pub struct Server<B> {
     tools: Tools<B>,
+    /// Whether the start-up prune has been started. Once per server.
+    pruning: std::sync::atomic::AtomicBool,
 }
 
 /// What to do about one line of input.
@@ -138,6 +140,8 @@ enum Step {
     Nothing,
     /// An answer that is ready now.
     Reply(Value),
+    /// The answer to `initialize`, after which the server tidies up.
+    Initialized(Value),
     /// A tool call, which may take a while.
     Call {
         id: Value,
@@ -304,7 +308,28 @@ impl<B: Backend> Server<B> {
     pub fn new(backend: B, wait: Duration) -> Server<B> {
         Server {
             tools: Tools::new(backend, wait),
+            pruning: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Removes old session sandboxes on a thread of its own, once per
+    /// server, after `initialize` has been answered: nothing a client
+    /// waits for waits for it.
+    fn prune_in_background(self: &Arc<Self>)
+    where
+        B: 'static,
+    {
+        if self.pruning.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let server = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("prune".to_owned())
+            .spawn(move || {
+                if let Err(err) = server.tools.prune() {
+                    eprintln!("enclo mcp: pruning old session sandboxes: {err:#}");
+                }
+            });
     }
 
     /// Reads one line and decides what it asks for. Does no work that could
@@ -365,7 +390,7 @@ impl<B: Backend> Server<B> {
 
         let mut params = message.remove("params");
         match method.as_str() {
-            "initialize" => Step::Reply(result(id, initialize(params.as_ref()))),
+            "initialize" => Step::Initialized(result(id, initialize(params.as_ref()))),
             "ping" => Step::Reply(result(id, json!({}))),
             "tools/list" => Step::Reply(result(id, json!({ "tools": self.tools.definitions() }))),
             "tools/call" => {
@@ -457,7 +482,7 @@ impl<B: Backend> Server<B> {
     pub fn handle(&self, line: &[u8]) -> Option<Value> {
         match self.route(line) {
             Step::Nothing => None,
-            Step::Reply(reply) => Some(reply),
+            Step::Reply(reply) | Step::Initialized(reply) => Some(reply),
             Step::Call {
                 id,
                 name,
@@ -718,6 +743,11 @@ fn serve_lines<B: Backend + 'static>(
         let sent = match server.route(&line) {
             Step::Nothing => Ok(()),
             Step::Reply(reply) => outbox.send(&reply),
+            Step::Initialized(reply) => {
+                let sent = outbox.send(&reply);
+                server.prune_in_background();
+                sent
+            }
             Step::Call {
                 id,
                 name,
@@ -877,6 +907,41 @@ mod tests {
         )
         .unwrap();
         output.messages()
+    }
+
+    #[test]
+    fn initialize_is_answered_before_the_prune_and_the_prune_runs_once() {
+        let fake = Fake::default();
+        let (open, gate) = std::sync::mpsc::channel();
+        *fake.prune_gate.lock().unwrap() = Some(Arc::new(Mutex::new(gate)));
+        let server = Arc::new(Server::new(fake, Duration::from_secs(1)));
+        let output = Shared::default();
+        let input = [
+            request(1, "initialize", json!({})).to_string(),
+            request(2, "initialize", json!({})).to_string(),
+            request(3, "ping", Value::Null).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        // The gate is shut: a prune that held up the server would hang here.
+        serve_lines(
+            Arc::clone(&server),
+            Cursor::new(input.into_bytes()),
+            output.clone(),
+            MAX_LINE_BYTES,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(output.messages().len(), 3);
+        assert_eq!(server.tools.backend().lock().pruned, 0);
+        open.send(()).unwrap();
+        open.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.tools.backend().lock().pruned == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(server.tools.backend().lock().pruned, 1);
     }
 
     #[test]

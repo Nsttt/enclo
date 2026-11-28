@@ -182,7 +182,9 @@ impl Booted {
                     sandbox's memory";
         Some(if self.memory_mib > FAST_BOOT_MEMORY_MIB {
             format!(
-                "{slow}, and {}={FAST_BOOT_MEMORY_MIB} makes new sandboxes boot faster",
+                "{slow}, and `enclo config set {} {FAST_BOOT_MEMORY_MIB}MiB`, or \
+                 {}={FAST_BOOT_MEMORY_MIB}, makes new sandboxes boot faster",
+                crate::config::MEMORY,
                 store::MEMORY_VAR
             )
         } else {
@@ -364,7 +366,8 @@ mod tests {
         assert_eq!(
             note,
             "this host boots slowly. On a virtual machine boot time grows with the sandbox's \
-             memory, and ENCLO_MEMORY_MIB=1024 makes new sandboxes boot faster"
+             memory, and `enclo config set sandbox.defaults.memory 1024MiB`, or \
+             ENCLO_MEMORY_MIB=1024, makes new sandboxes boot faster"
         );
         let mut check = Check::new("boot", Ok(slow.detail()));
         check.note = Some(note);

@@ -23,7 +23,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
@@ -34,11 +34,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::clock;
-use crate::error::{Code, code_of, coded, is_retry};
+use crate::config;
+use crate::error::{Code, code_of, coded, coded_retry, is_retry};
 use crate::exec;
 use crate::files;
 use crate::home::{Dist, Home, SandboxPaths};
-use crate::id::SandboxId;
+use crate::id::{Name, SandboxId};
 use crate::lock::{self, Lock};
 use crate::vm::{self, View};
 
@@ -91,6 +92,10 @@ pub struct Meta {
     /// by 0.1.0 has no such field and reads as `None`.
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    /// Its name, which works wherever its id does. A meta.json written by
+    /// 0.1.0 has none.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// What `create` is asked for. A field left as `None` takes its value from
@@ -105,6 +110,8 @@ pub struct CreateOptions {
     pub label: Option<String>,
     /// The idle timeout, in seconds. See [`Meta::idle_timeout_secs`].
     pub idle_timeout_secs: Option<u64>,
+    /// A name, which must be free.
+    pub name: Option<Name>,
     /// Whether `current` should mean the new sandbox from now on.
     pub make_current: bool,
 }
@@ -166,6 +173,10 @@ pub struct Info {
     pub commands: usize,
     /// Whether `current` means this sandbox.
     pub current: bool,
+    /// When it was last used, or made when it never was, in seconds since
+    /// the epoch: what prune measures age by.
+    #[serde(skip)]
+    pub active_secs: u64,
 }
 
 /// The most vCPUs a sandbox may have on this machine: as many as it has
@@ -242,36 +253,70 @@ pub fn check_memory_within(memory_mib: u32, max: u32) -> Result<u32> {
 }
 
 /// The vCPUs of a new sandbox that asks for none: what `ENCLO_CPUS` says,
-/// held to the same limits as `--cpus`, and without it the default, lowered
-/// to fit a machine with fewer cores.
-pub fn default_cpus() -> Result<u8> {
-    default_cpus_from(env::var_os(CPUS_VAR).as_deref(), max_cpus())
+/// then what `enclo config` set, each held to the same limits as `--cpus`,
+/// and without either the default, lowered to fit a machine with fewer
+/// cores.
+pub fn default_cpus(home: &Home) -> Result<u8> {
+    let configured = config::load(home)?.cpus;
+    default_cpus_from(env::var_os(CPUS_VAR).as_deref(), configured, max_cpus())
 }
 
-/// The same for memory and `ENCLO_MEMORY_MIB`.
-pub fn default_memory_mib() -> Result<u32> {
-    default_memory_from(env::var_os(MEMORY_VAR).as_deref(), max_memory_mib())
+/// The same for memory, `ENCLO_MEMORY_MIB` and `sandbox.defaults.memory`.
+pub fn default_memory_mib(home: &Home) -> Result<u32> {
+    let configured = config::load(home)?.memory_mib;
+    default_memory_from(
+        env::var_os(MEMORY_VAR).as_deref(),
+        configured,
+        max_memory_mib(),
+    )
 }
 
-/// [`default_cpus`] with the variable's value and the machine's limit passed
-/// in.
-fn default_cpus_from(value: Option<&OsStr>, max: u8) -> Result<u8> {
+/// Whether the environment or the config sets a size, so a session sandbox
+/// copied from a base takes it and not the base's.
+pub fn sizes_set(home: &Home) -> Result<(Option<u8>, Option<u32>)> {
+    let set = |var: &str| env::var_os(var).is_some_and(|value| !value.is_empty());
+    let config = config::load(home)?;
+    let cpus = if set(CPUS_VAR) || config.cpus.is_some() {
+        Some(default_cpus(home)?)
+    } else {
+        None
+    };
+    let memory = if set(MEMORY_VAR) || config.memory_mib.is_some() {
+        Some(default_memory_mib(home)?)
+    } else {
+        None
+    };
+    Ok((cpus, memory))
+}
+
+/// [`default_cpus`] with the variable's value, the configured value and
+/// the machine's limit passed in.
+fn default_cpus_from(value: Option<&OsStr>, configured: Option<u8>, max: u8) -> Result<u8> {
     match setting(CPUS_VAR, value, "a number of vCPUs")? {
         // Not lowered to fit, as the built-in default is. A number somebody
         // chose and the machine cannot give is refused, not quietly changed.
         Some(cpus) => check_cpus_within(cpus, max).with_context(|| format!("in {CPUS_VAR}")),
-        None => Ok(DEFAULT_CPUS.min(max)),
+        None => match configured {
+            Some(cpus) => {
+                check_cpus_within(cpus, max).with_context(|| format!("in {}", config::CPUS))
+            }
+            None => Ok(DEFAULT_CPUS.min(max)),
+        },
     }
 }
 
-/// [`default_memory_mib`] with the variable's value and the machine's limit
-/// passed in.
-fn default_memory_from(value: Option<&OsStr>, max: u32) -> Result<u32> {
+/// [`default_memory_mib`] with the variable's value, the configured value
+/// and the machine's limit passed in.
+fn default_memory_from(value: Option<&OsStr>, configured: Option<u32>, max: u32) -> Result<u32> {
     match setting(MEMORY_VAR, value, "a size in MiB")? {
         Some(memory_mib) => {
             check_memory_within(memory_mib, max).with_context(|| format!("in {MEMORY_VAR}"))
         }
-        None => Ok(DEFAULT_MEMORY_MIB.min(max)),
+        None => match configured {
+            Some(memory_mib) => check_memory_within(memory_mib, max)
+                .with_context(|| format!("in {}", config::MEMORY)),
+            None => Ok(DEFAULT_MEMORY_MIB.min(max)),
+        },
     }
 }
 
@@ -344,9 +389,9 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
     home.ensure()?;
     sweep(home);
 
-    // A fork copies the source's disk, so the source must not be running,
-    // and must not start running until the copy is done. Holding its lock
-    // gives both.
+    // A fork copies the source's disk. A stopped source is held stopped by
+    // its lock for the copy. A running one has its filesystem frozen for
+    // the copy instead, which its supervisor does.
     let mut source = None;
     if let Some(from) = &options.from {
         // Read without this machine's limits: a sandbox that is too large
@@ -354,16 +399,7 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         let meta = read_meta(home, from)?;
         let paths = home.sandbox(from);
         let held = Lock::acquire_within(&paths.lock(), lock::PATIENCE)
-            .with_context(|| format!("locking sandbox {from}"))?
-            .ok_or_else(|| {
-                coded(
-                    Code::Conflict,
-                    format!(
-                        "sandbox {from} is running, so its disk cannot be copied now. Stop it \
-                         first with `enclo stop {from}`, and try again"
-                    ),
-                )
-            })?;
+            .with_context(|| format!("locking sandbox {from}"))?;
         source = Some((meta, paths, held));
     }
     let inherited = source.as_ref().map(|(meta, _, _)| meta);
@@ -374,16 +410,32 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
     // environment says, and a bad variable stops only the calls that read it.
     let cpus = match options.cpus.or(inherited.map(|m| m.cpus)) {
         Some(cpus) => check_cpus(cpus)?,
-        None => default_cpus()?,
+        None => default_cpus(home)?,
     };
     let memory_mib = match options.memory_mib.or(inherited.map(|m| m.memory_mib)) {
         Some(memory_mib) => check_memory(memory_mib)?,
-        None => default_memory_mib()?,
+        None => default_memory_mib(home)?,
     };
     let network = options
         .network
         .or(inherited.map(|m| m.network))
         .unwrap_or(true);
+
+    // A name is looked up and taken under one lock, held until the sandbox
+    // is in place, so two sandboxes never get the same name.
+    let _names = match &options.name {
+        Some(name) => {
+            let held = names_lock(home)?;
+            if let Some(taken) = named(home, name)? {
+                return Err(coded(
+                    Code::Conflict,
+                    format!("sandbox {taken} is already called {name}. Choose another name"),
+                ));
+            }
+            Some(held)
+        }
+        None => None,
+    };
 
     let id = unused_id(home)?;
     let meta = Meta {
@@ -395,6 +447,7 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         forked_from: options.from.as_ref().map(SandboxId::to_string),
         label: options.label.clone(),
         idle_timeout_secs: options.idle_timeout_secs,
+        name: options.name.as_ref().map(|name| name.as_str().to_owned()),
     };
 
     // Assemble under a name that is not an id, then rename into place, so a
@@ -408,11 +461,14 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
     let built = (|| -> Result<()> {
         files::create_private_dir(staging.dir())
             .with_context(|| format!("creating {}", staging.dir().display()))?;
-        let disk = match &source {
-            Some((_, paths, _)) => paths.disk(),
-            None => dist.template.clone(),
-        };
-        clone_disk(&disk, &staging.disk())?;
+        match &source {
+            Some((_, paths, Some(_))) => clone_disk(&paths.disk(), &staging.disk())?,
+            Some((_, paths, None)) => {
+                let from = options.from.as_ref().expect("a source has an id");
+                clone_running(home, from, &paths.disk(), &staging.disk())?
+            }
+            None => clone_disk(&dist.template, &staging.disk())?,
+        }
         files::create_private(&staging.lock()).context("creating the lock file")?;
         files::create_private_dir(&staging.run_dir()).context("creating the run directory")?;
         files::create_private_dir(&staging.execs()).context("creating the execs directory")?;
@@ -431,6 +487,65 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         set_current(home, &id)?;
     }
     Ok(meta)
+}
+
+/// How long a clone may keep a running sandbox's disk frozen.
+const FREEZE_MS: u64 = 120_000;
+
+/// Copies the disk of a running sandbox, with its filesystem frozen so the
+/// copy is consistent. A freeze that ended early, by its timeout or a
+/// shutdown, means the copy may not be: it is thrown away and taken once
+/// more.
+fn clone_running(home: &Home, id: &SandboxId, from: &Path, to: &Path) -> Result<()> {
+    for attempt in 0..2 {
+        let guard = match vm::freeze(home, id, FREEZE_MS) {
+            Ok(Some(guard)) => guard,
+            // Stopped since the lock was looked at: nothing writes to it,
+            // as long as nothing starts it, which the lock sees to.
+            Ok(None) => {
+                let _held = Lock::acquire_within(&home.sandbox(id).lock(), lock::PATIENCE)?
+                    .ok_or_else(|| {
+                        coded_retry(
+                            Code::Conflict,
+                            format!("sandbox {id} is starting. Try again"),
+                        )
+                    })?;
+                return clone_disk(from, to);
+            }
+            Err(err) if code_of(&err) == Code::Conflict => return Err(err),
+            Err(err) => {
+                return Err(coded(
+                    Code::NotSupported,
+                    format!(
+                        "sandbox {id} is running and its disk could not be frozen to copy it: \
+                         {err:#}. Stop it first with `enclo stop {id}`"
+                    ),
+                ));
+            }
+        };
+        // What the VM process wrote is in the host's cache. The copy is of
+        // the file, so the file is made whole first.
+        fs::File::open(from)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("syncing {}", from.display()))?;
+        let copied = clone_disk(from, to);
+        let held = guard.release()?;
+        copied?;
+        if held {
+            return Ok(());
+        }
+        let _ = fs::remove_file(to);
+        if attempt == 1 {
+            break;
+        }
+    }
+    Err(coded(
+        Code::Conflict,
+        format!(
+            "the copy of sandbox {id} was not consistent twice: its freeze ended before the \
+             copy did. Stop it first with `enclo stop {id}`"
+        ),
+    ))
 }
 
 fn unused_id(home: &Home) -> Result<SandboxId> {
@@ -540,13 +655,28 @@ pub fn set_current(home: &Home, id: &SandboxId) -> Result<()> {
 }
 
 /// Turns what a user or a harness typed into the id of a sandbox that
-/// exists: either an id, or `current`.
+/// exists: `current`, an id, or a name.
 pub fn resolve(home: &Home, text: &str) -> Result<SandboxId> {
     let id = if text == CURRENT {
         current(home)?
             .ok_or_else(|| anyhow!("there is no current sandbox. Create one with `enclo new`"))?
+    } else if let Ok(id) = SandboxId::parse(text) {
+        id
+    } else if let Ok(name) = Name::parse(text) {
+        return named(home, &name)?.ok_or_else(|| {
+            coded(
+                Code::NotFound,
+                format!("no sandbox is called {name}. `enclo ls` lists the ones there are"),
+            )
+        });
     } else {
-        SandboxId::parse(text)?
+        return Err(coded(
+            Code::InvalidArgument,
+            format!(
+                "{text:?} is neither a sandbox id, such as sb_k3m9x2pq, nor a name, such as dev, \
+                 nor `current`"
+            ),
+        ));
     };
     if !home.sandbox(&id).meta().is_file() {
         if text == CURRENT {
@@ -561,6 +691,47 @@ pub fn resolve(home: &Home, text: &str) -> Result<SandboxId> {
         ));
     }
     Ok(id)
+}
+
+/// Takes the lock under which names are looked up and given. The file is
+/// made when it is missing, and never replaced: a lock file that is
+/// replaced no longer excludes the holder of the old one.
+pub fn names_lock(home: &Home) -> Result<Lock> {
+    let path = home.names_lock();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    Lock::acquire_within(&path, Duration::from_secs(30))
+        .with_context(|| format!("locking {}", path.display()))?
+        .ok_or_else(|| coded_retry(Code::Conflict, "another sandbox is taking a name"))
+}
+
+/// The sandbox called `name`, by a look at every sandbox's meta.json.
+pub fn named(home: &Home, name: &Name) -> Result<Option<SandboxId>> {
+    let dir = home.sandboxes();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| SandboxId::parse(name).ok())
+        else {
+            continue;
+        };
+        if read_meta(home, &id).is_ok_and(|meta| meta.name.as_deref() == Some(name.as_str())) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Every sandbox, oldest first.
@@ -603,8 +774,15 @@ pub fn list(home: &Home) -> Result<Vec<Info>> {
             + files::allocated_bytes(&paths.execs());
         let view = vm::state(home, &id).unwrap_or(View::Stopped);
         let (state, commands) = State::of(view);
+        let used = last_used_secs(&paths);
+        let made = fs::metadata(paths.meta())
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
         all.push(Info {
-            last_used: last_used(&paths),
+            last_used: used.map(clock::rfc3339),
+            active_secs: used.unwrap_or(made),
             disk_bytes,
             disk_size_bytes: disk.map_or(0, |m| m.len()),
             running: matches!(state, State::Starting | State::Running | State::Stopping),
@@ -621,7 +799,7 @@ pub fn list(home: &Home) -> Result<Vec<Info>> {
 /// When the sandbox was last used: the later of what its supervisor last
 /// marked on `used` and when its newest exec was asked for. The exec's
 /// `request.json`, or the `spec.json` of one 0.1.0 ran.
-fn last_used(paths: &SandboxPaths) -> Option<String> {
+fn last_used_secs(paths: &SandboxPaths) -> Option<u64> {
     let mtime = |path: &Path| fs::metadata(path).ok()?.modified().ok();
     let newest = exec::numbers(paths).ok().and_then(|n| n.into_iter().max());
     let exec = newest.and_then(|n| {
@@ -629,8 +807,111 @@ fn last_used(paths: &SandboxPaths) -> Option<String> {
         mtime(&exec.request()).or_else(|| mtime(&exec.old_spec()))
     });
     let at = [mtime(&paths.used()), exec].into_iter().flatten().max()?;
-    let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    Some(clock::rfc3339(secs))
+    Some(at.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// The labels of sandboxes a tool made for one use: the MCP server's
+/// session sandboxes, `enclo run`'s and `enclo doctor`'s.
+pub const PRUNABLE_LABELS: [&str; 3] = ["mcp", "run", "doctor"];
+
+/// What `prune` is asked to do.
+#[derive(Clone, Debug)]
+pub struct PruneOptions {
+    /// Remove only sandboxes unused for longer than this. Zero is no age
+    /// requirement.
+    pub older_than_days: u64,
+    /// Remove only sandboxes with one of these labels.
+    pub labels: Vec<&'static str>,
+    pub dry_run: bool,
+    /// Remove at most this many.
+    pub limit: Option<usize>,
+}
+
+/// What `prune` did, or with `dry_run` would do.
+#[derive(Clone, Debug, Default)]
+pub struct PruneReport {
+    pub removed: Vec<SandboxId>,
+    pub kept: Vec<(SandboxId, &'static str)>,
+    pub failed: Vec<(SandboxId, String)>,
+}
+
+/// Which sandboxes prune removes, and why each other one is kept. Pure, so
+/// every rule is tested without a disk. A sandbox is removed only when all
+/// hold: a label of `opts`, no name, not the session base, not `current`,
+/// not running, and unused for longer than the age.
+pub fn prune_candidates(
+    infos: &[Info],
+    base: Option<&SandboxId>,
+    now_secs: u64,
+    opts: &PruneOptions,
+) -> (Vec<SandboxId>, Vec<(SandboxId, &'static str)>) {
+    let mut remove = Vec::new();
+    let mut kept = Vec::new();
+    for info in infos {
+        let Ok(id) = SandboxId::parse(&info.meta.id) else {
+            continue;
+        };
+        let label = info.meta.label.as_deref();
+        let why = if !label.is_some_and(|l| opts.labels.contains(&l)) {
+            Some("it was not made by a tool for one use")
+        } else if info.meta.name.is_some() {
+            Some("it has a name")
+        } else if base == Some(&id) {
+            Some("it is the session base")
+        } else if info.current {
+            Some("it is the current sandbox")
+        } else if info.state != State::Stopped {
+            Some("it is running")
+        } else if now_secs.saturating_sub(info.active_secs) < opts.older_than_days * 86400
+            || (opts.older_than_days > 0 && info.active_secs > now_secs)
+        {
+            Some("it was used too recently")
+        } else if opts.limit.is_some_and(|limit| remove.len() >= limit) {
+            Some("the limit of one prune was reached")
+        } else {
+            None
+        };
+        match why {
+            Some(why) => kept.push((id, why)),
+            None => remove.push(id),
+        }
+    }
+    (remove, kept)
+}
+
+/// Removes the sandboxes [`prune_candidates`] picks. Each removal refuses
+/// a sandbox whose VM came up meanwhile and goes on to the next.
+pub fn prune(home: &Home, opts: &PruneOptions) -> Result<PruneReport> {
+    let infos = list(home)?;
+    // A base that no longer resolves protects nothing.
+    let base = config::load(home)
+        .ok()
+        .and_then(|config| config.base)
+        .and_then(|base| resolve(home, &base).ok());
+    let now = clock::now_unix_ms() / 1000;
+    let (remove_ids, kept) = prune_candidates(&infos, base.as_ref(), now, opts);
+    let mut report = PruneReport {
+        kept,
+        ..PruneReport::default()
+    };
+    for id in remove_ids {
+        if opts.dry_run {
+            report.removed.push(id);
+            continue;
+        }
+        // Taken without waiting: one that is in use is left for next time.
+        let free = Lock::try_acquire(&home.sandbox(&id).lock()).ok().flatten();
+        let Some(free) = free else {
+            report.kept.push((id, "it is in use"));
+            continue;
+        };
+        drop(free);
+        match remove(home, &id, false) {
+            Ok(()) => report.removed.push(id),
+            Err(err) => report.failed.push((id, format!("{err:#}"))),
+        }
+    }
+    Ok(report)
 }
 
 /// Removes a sandbox and everything in it. A sandbox whose VM is up is
@@ -772,7 +1053,11 @@ mod tests {
         // What the defaults are without them is a test of its own below.
         assert_eq!(
             (meta.cpus, meta.memory_mib, meta.network),
-            (default_cpus().unwrap(), default_memory_mib().unwrap(), true)
+            (
+                default_cpus(&home).unwrap(),
+                default_memory_mib(&home).unwrap(),
+                true
+            )
         );
         assert_eq!(
             (meta.forked_from.as_ref(), meta.label.as_ref()),
@@ -901,20 +1186,218 @@ mod tests {
         StandIn::start(&paths.run_dir(), Some(held), script)
     }
 
+    /// A running VM whose freezes hold or not, or are refused, counting
+    /// them.
+    fn freezing_vm(paths: &SandboxPaths, held: &'static [bool], refuse: bool) -> StandIn {
+        let lock = Lock::try_acquire(&paths.lock()).unwrap().unwrap();
+        vm_json(paths, "running");
+        let thaws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let script: Script =
+            Arc::new(
+                move |request: &serde_json::Value| match request["op"].as_str() {
+                    Some("freeze") if refuse => Answer::reply(serde_json::json!({
+                        "ok": false, "code": "not_supported", "message": "no fs.freeze",
+                    })),
+                    Some("freeze") => Answer::reply(serde_json::json!({"ok": true})),
+                    Some("thaw") => {
+                        let n = thaws.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Answer::reply(
+                            serde_json::json!({"ok": true, "held": held[n.min(held.len() - 1)]}),
+                        )
+                    }
+                    _ => Answer::reply(serde_json::json!({"ok": true, "execs": []})),
+                },
+            );
+        StandIn::start(&paths.run_dir(), Some(lock), script)
+    }
+
     #[test]
-    fn a_running_sandbox_cannot_be_forked_and_its_listing_says_so() {
-        let (_tmp, home, dist) = fixture("store-busy");
+    fn a_running_sandbox_is_copied_under_a_freeze_that_held() {
+        let (_tmp, home, dist) = fixture("store-freeze");
         let id = new_sandbox(&home, &dist);
         let paths = home.sandbox(&id);
-        let standin = running_vm(&paths);
-
         let fork = CreateOptions {
             from: Some(id.clone()),
             ..CreateOptions::default()
         };
+        let copies = |home: &Home| list(home).unwrap().len();
+
+        // Held at once: one freeze, one copy.
+        let standin = freezing_vm(&paths, &[true], false);
+        let made = create(&home, &dist, &fork).unwrap();
+        assert_eq!(made.forked_from.as_deref(), Some(id.as_str()));
+        assert_eq!(standin.ops(), ["freeze", "thaw"]);
+        drop(standin);
+
+        // Not held once: the copy is taken again.
+        let standin = freezing_vm(&paths, &[false, true], false);
+        create(&home, &dist, &fork).unwrap();
+        assert_eq!(standin.ops(), ["freeze", "thaw", "freeze", "thaw"]);
+        drop(standin);
+        assert_eq!(copies(&home), 3);
+
+        // Never held: conflict, and no copy or staging directory is left.
+        let standin = freezing_vm(&paths, &[false], false);
         let err = create(&home, &dist, &fork).unwrap_err();
         assert_eq!(crate::error::code_of(&err), Code::Conflict);
+        drop(standin);
+        assert_eq!(copies(&home), 3);
+        let staged = fs::read_dir(home.sandboxes())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(STAGING_PREFIX)
+            })
+            .count();
+        assert_eq!(staged, 0);
+
+        // Refused: not_supported, which says to stop it first.
+        let standin = freezing_vm(&paths, &[true], true);
+        let err = create(&home, &dist, &fork).unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::NotSupported);
         assert!(format!("{err:#}").contains("enclo stop"), "{err:#}");
+        drop(standin);
+    }
+
+    fn info(id: &str, label: Option<&str>, name: Option<&str>, active_secs: u64) -> Info {
+        Info {
+            meta: Meta {
+                id: id.to_owned(),
+                created: "2026-11-01T00:00:00Z".to_owned(),
+                cpus: 2,
+                memory_mib: 2048,
+                network: true,
+                forked_from: None,
+                label: label.map(str::to_owned),
+                idle_timeout_secs: None,
+                name: name.map(str::to_owned),
+            },
+            last_used: None,
+            disk_bytes: 0,
+            disk_size_bytes: 0,
+            running: false,
+            state: State::Stopped,
+            commands: 0,
+            current: false,
+            active_secs,
+        }
+    }
+
+    #[test]
+    fn prune_removes_only_old_unnamed_sandboxes_a_tool_made() {
+        let day = 86400;
+        let now = 100 * day;
+        let old = now - 30 * day;
+        let mut infos = vec![
+            info("sb_aaaaaaaa", Some("mcp"), None, old),
+            info("sb_aaaaaaab", Some("run"), None, old),
+            info("sb_aaaaaaac", Some("mcp"), Some("keep"), old),
+            info("sb_aaaaaaad", Some("mcp"), None, old),
+            info("sb_aaaaaaae", None, None, old),
+            info("sb_aaaaaaaf", Some("mcp"), None, old),
+            info("sb_aaaaaaag", Some("mcp"), None, old),
+            info("sb_aaaaaaah", Some("mcp"), None, now - day),
+        ];
+        infos[5].current = true;
+        infos[6].state = State::Running;
+        let base = SandboxId::parse("sb_aaaaaaad").unwrap();
+        let opts = PruneOptions {
+            older_than_days: 14,
+            labels: PRUNABLE_LABELS.to_vec(),
+            dry_run: false,
+            limit: None,
+        };
+        let (remove, kept) = prune_candidates(&infos, Some(&base), now, &opts);
+        let ids = |list: &[SandboxId]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(&remove), ["sb_aaaaaaaa", "sb_aaaaaaab"]);
+        let reasons: Vec<&str> = kept.iter().map(|(_, why)| *why).collect();
+        assert_eq!(
+            reasons,
+            [
+                "it has a name",
+                "it is the session base",
+                "it was not made by a tool for one use",
+                "it is the current sandbox",
+                "it is running",
+                "it was used too recently",
+            ]
+        );
+        // Only the MCP server's, as its start-up prune asks.
+        let mcp_only = PruneOptions {
+            labels: vec!["mcp"],
+            ..opts.clone()
+        };
+        assert_eq!(
+            ids(&prune_candidates(&infos, Some(&base), now, &mcp_only).0),
+            ["sb_aaaaaaaa"]
+        );
+        // An age of 0 takes a sandbox used a moment ago too, and a limit
+        // stops the count.
+        let any_age = PruneOptions {
+            older_than_days: 0,
+            limit: Some(2),
+            ..opts.clone()
+        };
+        let (remove, kept) = prune_candidates(&infos, Some(&base), now, &any_age);
+        assert_eq!(ids(&remove), ["sb_aaaaaaaa", "sb_aaaaaaab"]);
+        assert!(
+            kept.iter()
+                .any(|(_, why)| *why == "the limit of one prune was reached")
+        );
+    }
+
+    #[test]
+    fn names_are_given_once_and_resolve_like_ids() {
+        let (_tmp, home, dist) = fixture("store-names");
+        let named_options = |name: &str| CreateOptions {
+            name: Some(Name::parse(name).unwrap()),
+            ..CreateOptions::default()
+        };
+        let dev = create(&home, &dist, &named_options("dev")).unwrap();
+        assert_eq!(resolve(&home, "dev").unwrap().as_str(), dev.id);
+        assert_eq!(resolve(&home, &dev.id).unwrap().as_str(), dev.id);
+        let err = create(&home, &dist, &named_options("dev")).unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::Conflict);
+        let err = resolve(&home, "nobody").unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::NotFound);
+        let err = resolve(&home, "Not A Name").unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::InvalidArgument);
+
+        // Two at once: one wins and one is told the name is taken.
+        let both: Vec<Result<Meta>> = std::thread::scope(|scope| {
+            let a = scope.spawn(|| create(&home, &dist, &named_options("race")));
+            let b = scope.spawn(|| create(&home, &dist, &named_options("race")));
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(both.iter().filter(|r| r.is_ok()).count(), 1);
+        let loser = both.into_iter().find_map(Result::err).unwrap();
+        assert_eq!(crate::error::code_of(&loser), Code::Conflict);
+
+        // Removing a named sandbox frees its name.
+        remove(&home, &SandboxId::parse(&dev.id).unwrap(), false).unwrap();
+        create(&home, &dist, &named_options("dev")).unwrap();
+
+        // A meta.json of 0.1.0, with no name, still loads.
+        let old =
+            SandboxId::parse(&create(&home, &dist, &CreateOptions::default()).unwrap().id).unwrap();
+        let path = home.sandbox(&old).meta();
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("name");
+        value.as_object_mut().unwrap().remove("idle_timeout_secs");
+        fs::write(&path, value.to_string()).unwrap();
+        assert_eq!(load(&home, &old).unwrap().name, None);
+    }
+
+    #[test]
+    fn a_running_sandbox_is_listed_as_running() {
+        let (_tmp, home, dist) = fixture("store-busy");
+        let id = new_sandbox(&home, &dist);
+        let paths = home.sandbox(&id);
+        let standin = running_vm(&paths);
 
         let info = &list(&home).unwrap()[0];
         assert!(info.running);
@@ -988,7 +1471,7 @@ mod tests {
         let (_tmp, home, dist) = fixture("store-last-used");
         let id = new_sandbox(&home, &dist);
         let paths = home.sandbox(&id);
-        assert_eq!(last_used(&paths), None);
+        assert_eq!(last_used_secs(&paths), None);
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         let touch = |path: &Path, secs: u64| {
             fs::write(path, b"{}").unwrap();
@@ -1002,16 +1485,16 @@ mod tests {
         // An exec of 0.1.0, which has a spec.json and no request.json.
         fs::create_dir_all(paths.exec(1).dir()).unwrap();
         touch(&paths.exec(1).old_spec(), 1_700_000_000);
-        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_000)));
+        assert_eq!(last_used_secs(&paths), Some(1_700_000_000));
         // One of now, with its request.
         fs::create_dir_all(paths.exec(2).dir()).unwrap();
         touch(&paths.exec(2).request(), 1_700_000_100);
-        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_100)));
+        assert_eq!(last_used_secs(&paths), Some(1_700_000_100));
         // The supervisor marked a later use, its shutdown.
         touch(&paths.used(), 1_700_000_500);
-        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_500)));
+        assert_eq!(last_used_secs(&paths), Some(1_700_000_500));
         touch(&paths.used(), 1_600_000_000);
-        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_100)));
+        assert_eq!(last_used_secs(&paths), Some(1_700_000_100));
     }
 
     #[test]
@@ -1107,30 +1590,37 @@ mod tests {
         let value = |text: &'static str| Some(OsStr::new(text));
         // A machine of 8 cores and 16 GiB. Unset and empty are the same.
         for unset in [None, value("")] {
-            assert_eq!(default_cpus_from(unset, 8).unwrap(), DEFAULT_CPUS);
+            assert_eq!(default_cpus_from(unset, None, 8).unwrap(), DEFAULT_CPUS);
             assert_eq!(
-                default_memory_from(unset, 8192).unwrap(),
+                default_memory_from(unset, None, 8192).unwrap(),
                 DEFAULT_MEMORY_MIB
             );
         }
         assert_eq!((DEFAULT_CPUS, DEFAULT_MEMORY_MIB), (2, 2048));
         // The built-in defaults are lowered to fit a small machine.
-        assert_eq!(default_cpus_from(None, 1).unwrap(), 1);
-        assert_eq!(default_memory_from(None, 1024).unwrap(), 1024);
+        assert_eq!(default_cpus_from(None, None, 1).unwrap(), 1);
+        assert_eq!(default_memory_from(None, None, 1024).unwrap(), 1024);
 
-        assert_eq!(default_cpus_from(value("4"), 8).unwrap(), 4);
-        assert_eq!(default_memory_from(value("1024"), 8192).unwrap(), 1024);
+        assert_eq!(default_cpus_from(value("4"), None, 8).unwrap(), 4);
+        assert_eq!(
+            default_memory_from(value("1024"), None, 8192).unwrap(),
+            1024
+        );
         // The limits themselves are allowed, as they are for the flags.
-        assert_eq!(default_cpus_from(value("8"), 8).unwrap(), 8);
-        assert_eq!(default_memory_from(value("128"), 8192).unwrap(), 128);
-        assert_eq!(default_memory_from(value("8192"), 8192).unwrap(), 8192);
+        assert_eq!(default_cpus_from(value("8"), None, 8).unwrap(), 8);
+        assert_eq!(default_memory_from(value("128"), None, 8192).unwrap(), 128);
+        assert_eq!(
+            default_memory_from(value("8192"), None, 8192).unwrap(),
+            8192
+        );
     }
 
     #[test]
     fn a_bad_size_in_the_environment_is_refused_by_name() {
         let refused = |outcome: Result<u32>| format!("{:#}", outcome.unwrap_err());
-        let cpus = |text: &'static str| default_cpus_from(Some(OsStr::new(text)), 8).map(u32::from);
-        let memory = |text: &'static str| default_memory_from(Some(OsStr::new(text)), 8192);
+        let cpus =
+            |text: &'static str| default_cpus_from(Some(OsStr::new(text)), None, 8).map(u32::from);
+        let memory = |text: &'static str| default_memory_from(Some(OsStr::new(text)), None, 8192);
 
         // Not a number, in the words the flags use.
         for text in ["many", "2.5", "-1", " 2", "2 ", "300", "0x2"] {

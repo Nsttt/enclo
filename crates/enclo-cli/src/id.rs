@@ -81,9 +81,82 @@ fn shown(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(40).collect()
 }
 
+/// The name of a sandbox, which works wherever its id does: a lowercase
+/// letter, then up to 31 lowercase letters, digits and hyphens, not ending
+/// in a hyphen. `current` and `all` are words of the command line and not
+/// names. A name has no underscore, so it is never an id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Name(String);
+
+/// The longest a name may be.
+pub const MAX_NAME: usize = 32;
+
+impl Name {
+    pub fn parse(text: &str) -> Result<Name> {
+        let bytes = text.as_bytes();
+        let well_formed = !bytes.is_empty()
+            && bytes.len() <= MAX_NAME
+            && bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !text.ends_with('-');
+        if !well_formed {
+            bail!(
+                "{:?} is not a sandbox name. A name is a lowercase letter, then up to {} \
+                 lowercase letters, digits and hyphens, not ending in a hyphen, such as dev or \
+                 web-2",
+                shown(text),
+                MAX_NAME - 1
+            );
+        }
+        if text == "current" || text == "all" {
+            bail!("{text:?} is a word of the command line, and cannot be a sandbox's name");
+        }
+        Ok(Name(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_follow_their_grammar_and_are_never_ids() {
+        for good in ["dev", "web-2", "a", "x1", &"a".repeat(32)] {
+            assert!(Name::parse(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "Dev",
+            "2dev",
+            "-dev",
+            "dev-",
+            "dev_1",
+            "d.v",
+            "dé",
+            "sb_k3m9x2pq",
+            "current",
+            "all",
+            &"a".repeat(33),
+        ] {
+            assert!(Name::parse(bad).is_err(), "{bad}");
+        }
+        // An id never parses as a name, and a name never as an id.
+        let id = SandboxId::generate().unwrap();
+        assert!(Name::parse(id.as_str()).is_err());
+        assert!(SandboxId::parse("dev").is_err());
+    }
 
     #[test]
     fn a_well_formed_id_is_accepted() {

@@ -22,7 +22,7 @@ use anyhow::{Result, bail};
 
 use crate::error::{Code, coded, coded_retry};
 use crate::exec::{EndedBy, ExecResult, Offsets, Progress, Request, Status};
-use crate::id::{ALPHABET, SandboxId};
+use crate::id::{ALPHABET, Name, SandboxId};
 use crate::ignore::Rules;
 use crate::output::cap_middle;
 use crate::push::{PushOptions, PushSummary};
@@ -71,6 +71,12 @@ pub struct Inner {
     pub hang_transfers: bool,
     /// The ends of pushes that never finish, kept so they stay open.
     pub hung_pushes: Vec<mpsc::Sender<Result<PushSummary>>>,
+    /// `session.base`, as a name or an id.
+    pub base: Option<String>,
+    /// The sizes the environment or the config would set.
+    pub session_sizes: (Option<u8>, Option<u32>),
+    /// How many times prune ran.
+    pub pruned: usize,
     /// Set to make `list` panic, as a bug in a tool would.
     pub explode: bool,
     /// What the command line's `current` would mean: the user's own
@@ -96,6 +102,8 @@ pub struct Fake {
     /// call returns: the moment in which a call that waits on the same
     /// command sees it end.
     pub on_kill: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// When set, `prune` waits for a message on it before it does anything.
+    pub prune_gate: Mutex<Option<Arc<Mutex<mpsc::Receiver<()>>>>>,
 }
 
 pub fn result(id: &str, exec: u64, status: Status, code: i32) -> ExecResult {
@@ -205,6 +213,7 @@ impl Backend for Fake {
             forked_from: options.from.as_ref().map(SandboxId::to_string),
             label: options.label.clone(),
             idle_timeout_secs: options.idle_timeout_secs,
+            name: options.name.as_ref().map(|name| name.as_str().to_owned()),
         };
         if let Some(from) = &options.from {
             let copied = inner.files.get(from.as_str()).cloned().unwrap_or_default();
@@ -213,6 +222,57 @@ impl Backend for Fake {
         assert!(!options.make_current, "the server must not move `current`");
         inner.sandboxes.push(meta.clone());
         Ok(meta)
+    }
+
+    fn resolve_name(&self, name: &Name) -> Result<Option<SandboxId>> {
+        let inner = self.lock();
+        Ok(inner
+            .sandboxes
+            .iter()
+            .find(|meta| meta.name.as_deref() == Some(name.as_str()))
+            .map(|meta| SandboxId::parse(&meta.id).unwrap()))
+    }
+
+    fn session_options(&self) -> Result<CreateOptions> {
+        let (base, (cpus, memory_mib)) = {
+            let inner = self.lock();
+            (inner.base.clone(), inner.session_sizes)
+        };
+        let from = match base {
+            None => None,
+            Some(base) => {
+                let found = match SandboxId::parse(&base) {
+                    Ok(id) => self.exists(&id)?.then_some(id),
+                    Err(_) => self.resolve_name(&Name::parse(&base)?)?,
+                };
+                Some(found.ok_or_else(|| {
+                    coded(
+                        Code::NotFound,
+                        format!(
+                            "the session base {base:?} does not exist. Remove the setting with \
+                             `enclo config unset session.base`"
+                        ),
+                    )
+                })?)
+            }
+        };
+        Ok(CreateOptions {
+            cpus,
+            memory_mib,
+            from,
+            label: Some("mcp".to_owned()),
+            ..CreateOptions::default()
+        })
+    }
+
+    fn prune(&self) -> Result<()> {
+        // A test can hold the gate shut to see that nothing waits for it.
+        let gate = self.prune_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            let _ = gate.lock().unwrap().recv();
+        }
+        self.lock().pruned += 1;
+        Ok(())
     }
 
     fn exists(&self, id: &SandboxId) -> Result<bool> {
@@ -241,6 +301,7 @@ impl Backend for Fake {
                     state: if up { State::Running } else { State::Stopped },
                     commands: inner.running(&meta.id).len(),
                     current: false,
+                    active_secs: 0,
                 }
             })
             .collect())

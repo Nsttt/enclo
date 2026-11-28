@@ -49,10 +49,10 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
 use crate::cli::{human_bytes, state_word};
-use crate::error::{Code, code_of, is_retry};
+use crate::error::{Code, code_of, coded, is_retry};
 use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Offsets, Progress, Request, Status};
 use crate::home::{Dist, Home};
-use crate::id::SandboxId;
+use crate::id::{Name, SandboxId};
 use crate::output::{Window, cap_middle};
 use crate::push::{PushOptions, PushSummary};
 use crate::store::{self, CreateOptions, Info, Meta};
@@ -102,6 +102,15 @@ pub trait Backend: Send + Sync {
     fn create(&self, options: &CreateOptions) -> Result<Meta>;
     /// Whether there is a sandbox with this id.
     fn exists(&self, id: &SandboxId) -> Result<bool>;
+    /// The sandbox a name stands for. `Ok(None)` when no sandbox has it.
+    fn resolve_name(&self, name: &Name) -> Result<Option<SandboxId>>;
+    /// How this session's sandbox is made: from the configured base, and
+    /// with a size only when the environment or the config sets one, so
+    /// that otherwise it keeps the base's.
+    fn session_options(&self) -> Result<CreateOptions>;
+    /// Removes old sandboxes this server made. Run once, when the server
+    /// starts.
+    fn prune(&self) -> Result<()>;
     /// Reads nothing from disk: `tools/list` asks for it.
     fn limits(&self) -> Limits;
     fn list(&self) -> Result<Vec<Info>>;
@@ -160,12 +169,70 @@ impl Backend for Local {
         store::create(&home, &dist, options)
     }
 
+    fn resolve_name(&self, name: &Name) -> Result<Option<SandboxId>> {
+        store::named(&Local::home()?, name)
+    }
+
+    fn session_options(&self) -> Result<CreateOptions> {
+        let home = Local::home()?;
+        let config = crate::config::load(&home)?;
+        let from = match &config.base {
+            None => None,
+            Some(base) => Some(store::resolve(&home, base).map_err(|_| {
+                coded(
+                    Code::NotFound,
+                    format!(
+                        "the session base {base:?}, which {} names, does not exist. Make it again, \
+                         or remove the setting with `enclo config unset {}`",
+                        crate::config::BASE,
+                        crate::config::BASE
+                    ),
+                )
+            })?),
+        };
+        let (cpus, memory_mib) = store::sizes_set(&home)?;
+        Ok(CreateOptions {
+            cpus,
+            memory_mib,
+            from,
+            label: Some(LABEL.to_owned()),
+            ..CreateOptions::default()
+        })
+    }
+
+    fn prune(&self) -> Result<()> {
+        let home = Local::home()?;
+        // A machine where enclo was never used has nothing to prune, and
+        // is not made to have a home by this.
+        if !home.sandboxes().is_dir() {
+            return Ok(());
+        }
+        let days = match crate::config::load(&home)?.prune_days {
+            Some(0) => return Ok(()),
+            Some(days) => days,
+            None => crate::config::DEFAULT_PRUNE_DAYS,
+        };
+        store::prune(
+            &home,
+            &store::PruneOptions {
+                older_than_days: days,
+                labels: vec![LABEL],
+                dry_run: false,
+                limit: Some(20),
+            },
+        )
+        .map(|_| ())
+    }
+
     fn exists(&self, id: &SandboxId) -> Result<bool> {
         Ok(Local::home()?.sandbox(id).meta().is_file())
     }
 
     fn limits(&self) -> Limits {
         let (max_cpus, max_memory_mib) = (store::max_cpus(), store::max_memory_mib());
+        // Read without creating the home: `tools/list` comes before any
+        // install, and a missing home is the defaults.
+        let home = Local::home().ok();
         Limits {
             max_cpus,
             max_memory_mib,
@@ -173,8 +240,13 @@ impl Backend for Local {
             // sandbox really gets when ENCLO_CPUS or ENCLO_MEMORY_MIB is
             // set. A value it would refuse cannot be shown as a default, so
             // the schema falls back and `create` is the one to say why.
-            default_cpus: store::default_cpus().unwrap_or(store::DEFAULT_CPUS.min(max_cpus)),
-            default_memory_mib: store::default_memory_mib()
+            default_cpus: home
+                .as_ref()
+                .and_then(|home| store::default_cpus(home).ok())
+                .unwrap_or(store::DEFAULT_CPUS.min(max_cpus)),
+            default_memory_mib: home
+                .as_ref()
+                .and_then(|home| store::default_memory_mib(home).ok())
                 .unwrap_or(store::DEFAULT_MEMORY_MIB.min(max_memory_mib)),
         }
     }
@@ -546,6 +618,11 @@ impl<B: Backend> Tools<B> {
         Some(outcome.unwrap_or_else(|err| Reply::error(format!("{name} failed: {err:#}"))))
     }
 
+    /// Removes old sandboxes this server made, through the backend.
+    pub fn prune(&self) -> Result<()> {
+        self.backend.prune()
+    }
+
     /// What `tools/list` answers, with this machine's limits in the schema.
     pub fn definitions(&self) -> Value {
         definitions(self.backend.limits())
@@ -566,17 +643,26 @@ impl<B: Backend> Tools<B> {
                  which the list tool shows{or_omit}"
             );
         }
-        let id = SandboxId::parse(text).map_err(|_| {
+        if let Ok(id) = SandboxId::parse(text) {
+            if !self.backend.exists(&id)? {
+                bail!("sandbox {id} does not exist. The list tool shows the ones that do");
+            }
+            return Ok(id);
+        }
+        let name = Name::parse(text).map_err(|_| {
             anyhow!(
-                "{:?} is not a sandbox id. An id looks like sb_k3m9x2pq, and the list tool \
-                 shows the ones there are. Pass one for `{argument}`{or_omit}",
+                "{:?} is not a sandbox id or name. An id looks like sb_k3m9x2pq, a name like \
+                 dev, and the list tool shows the ones there are. Pass one for \
+                 `{argument}`{or_omit}",
                 shown(text)
             )
         })?;
-        if !self.backend.exists(&id)? {
-            bail!("sandbox {id} does not exist. The list tool shows the ones that do");
-        }
-        Ok(id)
+        self.backend.resolve_name(&name)?.ok_or_else(|| {
+            coded(
+                Code::NotFound,
+                format!("no sandbox is called {name}. The list tool shows the ones there are"),
+            )
+        })
     }
 
     /// The sandbox a call is for, and a line for the model when that
@@ -594,10 +680,7 @@ impl<B: Backend> Tools<B> {
             }
             other => other.clone(),
         };
-        let options = CreateOptions {
-            label: Some(LABEL.to_owned()),
-            ..CreateOptions::default()
-        };
+        let options = self.backend.session_options()?;
         let id = SandboxId::parse(&self.backend.create(&options)?.id)?;
         state.session = Some(id.clone());
         let note = match lost {
@@ -968,6 +1051,7 @@ impl<B: Backend> Tools<B> {
                 .transpose()?,
             label: Some(LABEL.to_owned()),
             idle_timeout_secs: None,
+            name: None,
             make_current: false,
         };
         let meta = self.backend.create(&options)?;
@@ -3210,6 +3294,65 @@ mod tests {
             "{text}"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_session_starts_from_the_base_with_the_configured_size() {
+        let tools = tools();
+        let base = tools
+            .backend
+            .create(&CreateOptions {
+                name: Some(Name::parse("dev").unwrap()),
+                ..CreateOptions::default()
+            })
+            .unwrap();
+        tools
+            .backend
+            .lock()
+            .files
+            .entry(base.id.clone())
+            .or_default()
+            .insert("/root/from-base".to_owned(), b"yes".to_vec());
+        {
+            let mut inner = tools.backend.lock();
+            inner.base = Some("dev".to_owned());
+            inner.session_sizes = (Some(1), None);
+        }
+        let text = ok(&tools, "read_file", json!({ "path": "/root/from-base" }));
+        assert!(
+            text.starts_with(&format!("Created sandbox {SECOND} for this session.")),
+            "{text}"
+        );
+        let session = tools.backend.lock().sandboxes[1].clone();
+        assert_eq!(session.forked_from.as_deref(), Some(base.id.as_str()));
+        assert_eq!(session.label.as_deref(), Some("mcp"));
+        assert_eq!(session.cpus, 1);
+
+        // Every tool takes a name where it takes an id.
+        let text = ok(
+            &tools,
+            "run",
+            json!({ "command": "true", "sandbox": "dev" }),
+        );
+        assert!(
+            text.starts_with(&format!("sandbox {FIRST}, exec 1")),
+            "{text}"
+        );
+        let text = refused(
+            &tools,
+            "run",
+            json!({ "command": "true", "sandbox": "nobody" }),
+        );
+        assert!(text.contains("no sandbox is called nobody"), "{text}");
+    }
+
+    #[test]
+    fn a_base_that_is_gone_is_an_error_on_the_call() {
+        let tools = tools();
+        tools.backend.lock().base = Some("gone".to_owned());
+        let text = refused(&tools, "run", json!({ "command": "true" }));
+        assert!(text.contains("enclo config unset session.base"), "{text}");
+        assert!(tools.backend.lock().sandboxes.is_empty());
     }
 
     #[test]

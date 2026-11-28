@@ -36,6 +36,7 @@
 pub mod base64;
 pub mod cli;
 pub mod clock;
+pub mod config;
 pub mod ctl;
 pub mod doctor;
 pub mod error;

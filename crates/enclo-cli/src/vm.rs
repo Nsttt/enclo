@@ -457,7 +457,7 @@ pub fn status(home: &Home, id: &SandboxId) -> Result<Option<StatusReply>> {
 
 /// The idle timeout a boot of this sandbox gets: its own, then the
 /// environment's, then the default.
-pub fn idle_timeout_secs(meta: &Meta) -> Result<u64> {
+pub fn idle_timeout_secs(home: &Home, meta: &Meta) -> Result<u64> {
     if let Some(secs) = meta.idle_timeout_secs {
         return Ok(secs);
     }
@@ -468,8 +468,50 @@ pub fn idle_timeout_secs(meta: &Meta) -> Result<u64> {
                 format!("in {IDLE_TIMEOUT_VAR}: {why}"),
             )
         }),
-        _ => Ok(DEFAULT_IDLE_TIMEOUT_SECS),
+        _ => Ok(crate::config::load(home)?
+            .idle_timeout_secs
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)),
     }
+}
+
+/// A frozen disk: writes to the sandbox's filesystem wait until it is
+/// released or dropped, which thaws it.
+pub struct FreezeGuard {
+    conn: Option<Conn>,
+}
+
+impl FreezeGuard {
+    /// Thaws the disk and says whether the freeze held to the end. False
+    /// means its timeout or a shutdown thawed it first, and a copy taken
+    /// meanwhile may not be consistent.
+    pub fn release(mut self) -> Result<bool> {
+        let mut conn = self.conn.take().expect("a guard holds its connection");
+        let reply = conn
+            .request(&Request::Thaw {}, Instant::now() + Duration::from_secs(30))
+            .context("thawing the disk")?;
+        let thawed: enclo_ctl::ThawReply = parse_reply(reply).map_err(refused)?;
+        Ok(thawed.held)
+    }
+}
+
+impl Drop for FreezeGuard {
+    fn drop(&mut self) {
+        // Closing the connection thaws the disk.
+        drop(self.conn.take());
+    }
+}
+
+/// Freezes the disk of a running sandbox for at most `timeout_ms`, so its
+/// image can be copied consistently. `Ok(None)` means the sandbox is not
+/// running. A supervisor that refuses is an error with its code.
+pub fn freeze(home: &Home, id: &SandboxId, timeout_ms: u64) -> Result<Option<FreezeGuard>> {
+    let request = Request::Freeze { timeout_ms };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    Ok(
+        call(home, id, &request, Start::Never, deadline)?.map(|called| FreezeGuard {
+            conn: Some(called.conn),
+        }),
+    )
 }
 
 /// The guest's network: a private range that exists only inside the shim,
@@ -513,7 +555,7 @@ pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs
 /// Writes `run/spec.json` for the next boot and returns its path.
 pub fn write_spec(home: &Home, dist: &Dist, id: &SandboxId, meta: &Meta) -> Result<PathBuf> {
     let paths = home.sandbox(id);
-    let spec = spec_of(dist, &paths, meta, idle_timeout_secs(meta)?);
+    let spec = spec_of(dist, &paths, meta, idle_timeout_secs(home, meta)?);
     let path = paths.vm_spec();
     files::write_atomic(&path, format!("{spec:#}\n").as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
@@ -1502,8 +1544,14 @@ mod tests {
             forked_from: None,
             label: None,
             idle_timeout_secs: Some(3),
+            name: None,
         };
-        let spec = spec_of(&dist, &paths, &meta, idle_timeout_secs(&meta).unwrap());
+        let spec = spec_of(
+            &dist,
+            &paths,
+            &meta,
+            idle_timeout_secs(&home, &meta).unwrap(),
+        );
         assert_eq!(spec["vcpus"], 4);
         assert_eq!(spec["memory_mib"], 512);
         assert_eq!(spec["system_image"], "/d/system.erofs");
@@ -1523,7 +1571,12 @@ mod tests {
 
         meta.network = false;
         meta.idle_timeout_secs = Some(0);
-        let spec = spec_of(&dist, &paths, &meta, idle_timeout_secs(&meta).unwrap());
+        let spec = spec_of(
+            &dist,
+            &paths,
+            &meta,
+            idle_timeout_secs(&home, &meta).unwrap(),
+        );
         assert!(spec["network"].is_null());
         assert_eq!(spec["serve"]["idle_timeout_secs"], 0);
     }

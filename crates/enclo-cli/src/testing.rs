@@ -233,11 +233,21 @@ fn answer(mut conn: UnixStream, script: &Script, seen: &Mutex<Vec<Value>>, stop:
         return;
     }
     // Held open until the client is done, as a real supervisor holds a
-    // connection that waits for an event.
+    // connection that waits for an event. A request sent on it, as a thaw
+    // is sent on its freeze's connection, is answered by the script too.
     let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
     while let Ok(frame) = read_frame(&mut conn) {
-        if frame == Frame::Eof {
-            break;
+        match frame {
+            Frame::Eof => break,
+            Frame::Json(request) => {
+                seen.lock().unwrap().push(request.clone());
+                for frame in &script(&request).frames {
+                    if write_json(&mut conn, frame).is_err() {
+                        return;
+                    }
+                }
+            }
+            Frame::Data { .. } => {}
         }
     }
 }

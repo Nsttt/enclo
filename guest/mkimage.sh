@@ -12,8 +12,8 @@
 # architecture: it downloads it from Alpine unless the file is already there
 # with the right checksum. `rootfs` turns that tarball into the root image.
 # `all` does the three steps for an install: it leaves `rootfs.erofs` and
-# `sandbox-template.ext4` in DIR and keeps no tarball. It does nothing when
-# both are already there.
+# `sandbox-template.ext4` in DIR and keeps no tarball. It makes only what is
+# missing, and a template of another size again.
 #
 # `guest/build.sh` calls this, and a release carries a copy of it. So an
 # install from a release, such as the one Homebrew does, makes these images
@@ -33,8 +33,14 @@ ALPINE_SHA256_x86_64=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb2749
 # the block size is pinned and an image built anywhere boots anywhere.
 EROFS_BLOCK_SIZE=4096
 # The size of a sandbox's disk. It is sparse, so this is a ceiling, not a
-# cost: an empty one takes a few megabytes on the host.
-SANDBOX_SIZE=8G
+# cost: an empty one takes about 5.5 MB on the host. SANDBOX_BYTES is the
+# same number, for checking a template that is already there.
+SANDBOX_SIZE=64G
+SANDBOX_BYTES=68719476736
+# The journal's size in MiB. mke2fs would give a 64 GiB filesystem a 512 MiB
+# journal, which the guest fills in on the host as it writes. 64 MiB is
+# what mke2fs gives an 8 GiB one.
+JOURNAL_MIB=64
 
 die() {
     echo "mkimage.sh: $*" >&2
@@ -133,7 +139,7 @@ case $action in
         # root_owner: the filesystem root would otherwise belong to the user
         # running this script. The lazy options keep mkfs from writing the
         # whole inode table.
-        "$mke2fs" -q -F -t ext4 -m 0 -L enclo-upper \
+        "$mke2fs" -q -F -t ext4 -m 0 -L enclo-upper -J size="$JOURNAL_MIB" \
             -E root_owner=0:0,lazy_itable_init=1,lazy_journal_init=1 \
             "$out.tmp" "$size"
         mv "$out.tmp" "$out"
@@ -146,16 +152,22 @@ case $action in
         # is there is whole. Homebrew runs this again when it puts an old
         # version back after a failed upgrade, and that must not depend on
         # Alpine's server answering.
-        if [ -f "$dir/rootfs.erofs" ] && [ -f "$dir/sandbox-template.ext4" ]; then
-            exit 0
-        fi
-        tarball=$dir/alpine-minirootfs.tar.gz
+        # Only what is missing is made. A template of another size, from an
+        # older release, is made again, which needs no network.
         # "$BASH" and not "$0" alone: a script started as `bash mkimage.sh`
         # has a name bash would look up on PATH.
-        "$BASH" "$0" alpine "$tarball"
-        "$BASH" "$0" rootfs "$mkfs_erofs" "$tarball" "$dir/rootfs.erofs"
-        rm -f "$tarball"
-        "$BASH" "$0" disk "$mke2fs" "$dir/sandbox-template.ext4"
+        if [ ! -f "$dir/rootfs.erofs" ]; then
+            tarball=$dir/alpine-minirootfs.tar.gz
+            "$BASH" "$0" alpine "$tarball"
+            "$BASH" "$0" rootfs "$mkfs_erofs" "$tarball" "$dir/rootfs.erofs"
+            rm -f "$tarball"
+        fi
+        template=$dir/sandbox-template.ext4
+        length=
+        [ -f "$template" ] && length=$(ls -ln "$template" | awk '{print $5}')
+        if [ "$length" != "$SANDBOX_BYTES" ]; then
+            "$BASH" "$0" disk "$mke2fs" "$template"
+        fi
         ;;
     *)
         usage

@@ -434,6 +434,20 @@ fn remove(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
 
 fn print(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
     writeln!(deps.out, "Nothing was registered. To do it by hand:\n")?;
+    let sizes: Vec<&str> = deps
+        .carried
+        .iter()
+        .filter(|(key, _)| SIZE_VARS.contains(&key.as_str()))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !sizes.is_empty() {
+        writeln!(
+            deps.out,
+            "Carried from this shell: {}. A value carried here wins over `enclo config`. Run \
+             `enclo setup` again without the variable to stop carrying it.\n",
+            sizes.join(", ")
+        )?;
+    }
     for harness in plan.harnesses() {
         writeln!(
             deps.out,
@@ -523,6 +537,47 @@ fn carried_env(
     Ok(carried)
 }
 
+/// The variables that size a sandbox, carried into the registration when
+/// they are set, so a harness's sandboxes get them however it starts its
+/// servers. Each is checked first: a registration that would fail on every
+/// tool call is refused now.
+const SIZE_VARS: [&str; 3] = [
+    crate::store::CPUS_VAR,
+    crate::store::MEMORY_VAR,
+    crate::vm::IDLE_TIMEOUT_VAR,
+];
+
+fn carried_sizes(values: [Option<&OsStr>; 3]) -> Result<Vec<(String, String)>> {
+    let mut carried = Vec::new();
+    for (name, value) in SIZE_VARS.iter().zip(values) {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let text = value.to_string_lossy().into_owned();
+        let valid = match *name {
+            crate::store::CPUS_VAR => text
+                .parse::<u8>()
+                .ok()
+                .and_then(|cpus| crate::store::check_cpus(cpus).ok())
+                .is_some(),
+            crate::store::MEMORY_VAR => text
+                .parse::<u32>()
+                .ok()
+                .and_then(|mib| crate::store::check_memory(mib).ok())
+                .is_some(),
+            _ => crate::units::parse_duration_secs(&text).is_ok(),
+        };
+        if !valid {
+            bail!(
+                "{name} is {text:?}, which a sandbox cannot use, so it was not registered. Fix \
+                 it or unset it, and run `enclo setup` again"
+            );
+        }
+        carried.push(((*name).to_owned(), text));
+    }
+    Ok(carried)
+}
+
 /// Finds an executable file called `program` in the directories of `path`.
 fn find_on_path(program: &str, path: &OsStr) -> Option<PathBuf> {
     env::split_paths(path)
@@ -607,12 +662,18 @@ pub fn run(args: &[String]) -> ExitCode {
     let outcome = (|| -> Result<u8> {
         let enclo = own_path()?;
         let cwd = env::current_dir().context("finding the working directory")?;
-        let carried = carried_env(
+        let mut carried = carried_env(
             env::var_os("ENCLO_HOME").as_deref(),
             env::var_os("ENCLO_DIST").as_deref(),
             env::var_os("HOME").as_deref(),
             &cwd,
         )?;
+        let sizes = SIZE_VARS.map(env::var_os);
+        carried.extend(carried_sizes([
+            sizes[0].as_deref(),
+            sizes[1].as_deref(),
+            sizes[2].as_deref(),
+        ])?);
         let path = env::var_os("PATH").unwrap_or_default();
         let mut out = io::stdout().lock();
         let mut deps = Deps {
@@ -843,6 +904,30 @@ mod tests {
             json_entry(ENCLO, &carried),
             r#"{"mcpServers":{"enclo":{"command":"/Users/me/.enclo/bin/enclo","args":["mcp"],"env":{"ENCLO_HOME":"/srv/enclo home","ENCLO_DIST":"/srv/dist"}}}}"#
         );
+    }
+
+    #[test]
+    fn the_size_variables_are_carried_when_set_and_valid() {
+        let os = |text: &'static str| Some(OsStr::new(text));
+        assert!(carried_sizes([None, None, None]).unwrap().is_empty());
+        assert!(carried_sizes([os(""), os(""), os("")]).unwrap().is_empty());
+        assert_eq!(
+            carried_sizes([os("1"), os("1024"), os("30m")]).unwrap(),
+            [
+                ("ENCLO_CPUS".to_owned(), "1".to_owned()),
+                ("ENCLO_MEMORY_MIB".to_owned(), "1024".to_owned()),
+                ("ENCLO_IDLE_TIMEOUT_SECS".to_owned(), "30m".to_owned()),
+            ]
+        );
+        for bad in [
+            [os("many"), None, None],
+            [None, os("2GiB"), None],
+            [None, None, os("soon")],
+            [os("0"), None, None],
+        ] {
+            let err = format!("{:#}", carried_sizes(bad).unwrap_err());
+            assert!(err.contains("run `enclo setup` again"), "{err}");
+        }
     }
 
     #[test]

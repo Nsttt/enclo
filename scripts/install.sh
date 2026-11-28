@@ -51,7 +51,7 @@ if [ -d "$home" ]; then
     for entry in "$home"/* "$home"/.[!.]* "$home"/..?*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         case ${entry##*/} in
-            dist | bin | sandboxes | current | current.tmp* | doctor.log | .DS_Store) ;;
+            dist | bin | sandboxes | current | current.tmp* | config.json | config.json.tmp* | names.lock | doctor.log | .DS_Store) ;;
             *) foreign="$foreign ${entry##*/}" ;;
         esac
     done
@@ -77,7 +77,7 @@ put() {
     mv -f "$to.new" "$to"
 }
 
-# The template is 8 GiB of mostly holes. Clone it where the filesystem can,
+# The template is 64 GiB of mostly holes. Clone it where the filesystem can,
 # and keep the holes where it cannot, the way a sandbox's disk is made.
 put_sparse() {
     local from=$1 to=$2

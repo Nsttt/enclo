@@ -90,6 +90,17 @@ impl Home {
         self.root.join("current")
     }
 
+    /// The settings `enclo config` writes. See `config.rs`.
+    pub fn config_file(&self) -> PathBuf {
+        self.root.join("config.json")
+    }
+
+    /// Held while a name is looked up and taken, so two sandboxes never get
+    /// one name. Beside `sandboxes`, not in it, where only sandboxes are.
+    pub fn names_lock(&self) -> PathBuf {
+        self.root.join("names.lock")
+    }
+
     pub fn sandbox(&self, id: &SandboxId) -> SandboxPaths {
         SandboxPaths {
             dir: self.sandboxes().join(id.as_str()),
