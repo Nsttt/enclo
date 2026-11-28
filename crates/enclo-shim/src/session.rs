@@ -195,7 +195,7 @@ impl Sink {
                 match open_output(path) {
                     Ok(file) => (Target::File(file), name),
                     Err(err) => {
-                        eprintln!(
+                        say!(
                             "enclo-shim: the output file {name} cannot be opened, so what the \
                              command writes there is dropped: {err}"
                         );
@@ -250,7 +250,7 @@ impl Sink {
         };
         if let Err(err) = written {
             // Said once. From here on the stream is only counted.
-            eprintln!(
+            say!(
                 "enclo-shim: writing {} failed, so the rest of that stream is dropped: {err}",
                 self.name
             );

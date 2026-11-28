@@ -354,7 +354,10 @@ fn block_stop_signals() -> io::Result<libc::sigset_t> {
 /// `stop` when it comes. The run then ends as a finished one does: the
 /// command in progress is ended, the rest are not run, the guest is powered
 /// off, and the report is written.
-fn wait_for_stop_signals(set: libc::sigset_t, stop: Arc<Flag>) -> io::Result<()> {
+fn wait_for_stop_signals(
+    set: libc::sigset_t,
+    stop: Arc<Flag>,
+) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("signals".to_owned())
         .spawn(move || {
@@ -375,11 +378,10 @@ fn wait_for_stop_signals(set: libc::sigset_t, stop: Arc<Flag>) -> io::Result<()>
                     libc::SIGHUP => "SIGHUP",
                     _ => "a signal",
                 };
-                eprintln!("enclo-shim: got {name}, so the run ends here and the guest powers off");
+                say!("enclo-shim: got {name}, so the run ends here and the guest powers off");
                 stop.raise();
             }
         })
-        .map(drop)
 }
 
 /// Makes a panic on any thread end the process, after saying what it was.
@@ -540,7 +542,7 @@ fn supervise(
         } => {
             let status = vm.wait(deadlines.stop);
             if status.is_none() {
-                eprintln!(
+                say!(
                     "enclo-shim: the guest did not stop within {}s of poweroff, so the VM \
                      process is killed",
                     deadlines.stop.as_secs_f64()
@@ -570,7 +572,7 @@ fn supervise(
         Ended::Broken { error, connected } => {
             // Said before the console is quoted. A reader of this log takes
             // what comes before the quote for the shim's own words.
-            eprintln!("enclo-shim: {error:#}");
+            say!("enclo-shim: {error:#}");
             // Decided from the error alone. A guest whose agent this shim
             // refused stops at once when the session closes, so whether the
             // VM process has ended by the time anyone looks says nothing
@@ -595,7 +597,7 @@ fn supervise(
                 // reports that as a successful exit, so the session that
                 // broke first is the only sign of it.
                 Some(status) if status.success() && went_away => {
-                    eprintln!("enclo-shim: the guest stopped before the run finished");
+                    say!("enclo-shim: the guest stopped before the run finished");
                     Ok(ExitCode::from(EXIT_GUEST_STOPPED))
                 }
                 Some(status) if status.success() => {
@@ -677,16 +679,18 @@ impl Run<'_> {
                 Err(error) => return broken(error),
             };
             match (result.outcome, result.code) {
-                (Outcome::TimedOut, _) => eprintln!(
+                (Outcome::TimedOut, _) => say!(
                     "enclo-shim: {:?} timed out after {}s",
-                    result.argv, exec.timeout_secs
+                    result.argv,
+                    exec.timeout_secs
                 ),
-                (Outcome::Signaled, _) => eprintln!(
+                (Outcome::Signaled, _) => say!(
                     "enclo-shim: {:?} was killed by signal {}",
-                    result.argv, result.signal
+                    result.argv,
+                    result.signal
                 ),
                 (_, Some(code)) if code != 0 => {
-                    eprintln!("enclo-shim: {:?} exited with status {code}", result.argv);
+                    say!("enclo-shim: {:?} exited with status {code}", result.argv);
                 }
                 _ => {}
             }
@@ -708,7 +712,7 @@ impl Run<'_> {
         let bye = match session.poweroff(self.setting.grace_ms, patience) {
             Ok(bye) => {
                 if !bye.detail.is_empty() {
-                    eprintln!(
+                    say!(
                         "enclo-shim: the guest reported while shutting down: {}",
                         session::printable(&bye.detail)
                     );
@@ -726,7 +730,7 @@ impl Run<'_> {
             // results are known, so the report is written all the same,
             // and says that the VM was ended as it was.
             Err(error) => {
-                eprintln!("enclo-shim: {error:#}");
+                say!("enclo-shim: {error:#}");
                 None
             }
         };
@@ -849,7 +853,7 @@ fn millis(duration: Duration) -> f64 {
 
 fn summarize(report: &serde_json::Value) {
     let boot = &report["boot_ms"];
-    eprintln!(
+    say!(
         "enclo-shim: {} ms to hello, {} ms to ready, guest kernel to agent {} ms, result {}",
         boot["shim_start_to_hello"],
         boot["shim_start_to_ready"],
@@ -863,6 +867,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::os::fd::RawFd;
     use std::os::unix::net::UnixStream;
+    use std::os::unix::thread::JoinHandleExt;
     use std::sync::MutexGuard as Guard;
 
     use enclo_proto::{
@@ -1298,5 +1303,145 @@ mod tests {
         );
         agent.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Set in the child that [`passes_with_stderr_unread`] starts.
+    const STDERR_UNREAD: &str = "ENCLO_SV_STDERR_UNREAD";
+
+    /// Runs the test `name` again in a child process whose stderr is a pipe
+    /// with no reader, as it is for a supervisor whose terminal hung up or
+    /// whose log reader died, and says whether it passed there. The child
+    /// aborts on a panic, as the supervisor does, so a failed write to
+    /// stderr that panics shows up as SIGABRT.
+    ///
+    /// `dir_name` is the name the child gives [`run_dir`], if it makes one.
+    fn passes_with_stderr_unread(name: &str, dir_name: &str) -> bool {
+        let (unread, stderr) = session::pipe().unwrap();
+        // Gone before the child starts, so its first write already fails.
+        drop(unread);
+        // A file and not a pipe: a child that dies leaves its stand-in VM
+        // process behind, and that one would hold a pipe open for ever.
+        let log = PathBuf::from(format!(
+            "/tmp/enclo-sv-{}-{dir_name}.log",
+            std::process::id()
+        ));
+        // `--nocapture`, because a captured test writes its messages to a
+        // buffer, which never fails, and not to the descriptor.
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(STDERR_UNREAD, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(&log).unwrap())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let status = child.wait().unwrap();
+
+        // A child that passed has cleaned up. One that died has left a
+        // stand-in that waits for a stop file its agent will never write.
+        let left = PathBuf::from(format!("/tmp/enclo-sv-{}-{dir_name}", child.id()));
+        if let Some(pid) = fs::read_to_string(left.join("vm.pid"))
+            .ok()
+            .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+        {
+            // SAFETY: kill takes no pointers. The stand-in never ends by
+            // itself, so the number is still its own.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = fs::remove_dir_all(&left);
+        let stdout = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+
+        assert_eq!(
+            status.signal(),
+            None,
+            "the child died of a signal, after this on its stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("1 passed") || !status.success(),
+            "the child ran no test: {stdout}"
+        );
+        status.success()
+    }
+
+    #[test]
+    fn a_run_whose_stderr_has_no_reader_still_runs_every_command_and_reports() {
+        if env::var_os(STDERR_UNREAD).is_none() {
+            let _turn = one_at_a_time();
+            assert!(passes_with_stderr_unread(
+                "supervisor::tests::a_run_whose_stderr_has_no_reader_still_runs_every_command_and_reports",
+                "unread",
+            ));
+            return;
+        }
+        abort_on_panic();
+        let dir = run_dir("unread", false);
+        // Two commands. The first names no file for its stderr, so what it
+        // prints there goes to the shim's own, and then it fails, which the
+        // supervisor says there too. Both writes fail.
+        let spec = fs::read_to_string(dir.join("spec.json"))
+            .unwrap()
+            .replace(r#""exec": ["#, r#""exec": [{ "argv": ["false"] },"#);
+        fs::write(dir.join("spec.json"), spec).unwrap();
+        let mut ready = well_behaved(&dir);
+        let agent = agent(&dir, move |frame| match &frame.body {
+            Some(Body::ExecStart(_)) if frame.stream == 1 => Answer::Send(vec![
+                Frame::on(
+                    frame.stream,
+                    Body::ExecOutput(ExecOutput {
+                        fd: 2,
+                        data: b"oops\n".to_vec(),
+                    }),
+                ),
+                Frame::on(
+                    frame.stream,
+                    Body::ExecExit(ExecExit {
+                        code: 4,
+                        ..Default::default()
+                    }),
+                ),
+            ]),
+            _ => ready(frame),
+        });
+        let err = supervise_with(&dir, UNTIL_STOPPED).unwrap_err();
+        assert!(format!("{err:#}").contains("a command failed"), "{err:#}");
+        let report = report_of(&dir);
+        assert_eq!(report["shutdown"], "clean");
+        assert_eq!(report["exec"][0]["code"], 4);
+        assert_eq!(report["exec"][0]["stderr_truncated"], true);
+        assert_eq!(report["exec"][1]["status"], "exited");
+        assert_eq!(fs::read(dir.join("out")).unwrap(), b"hi\n");
+        agent.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stop_signal_is_taken_when_stderr_has_no_reader() {
+        if env::var_os(STDERR_UNREAD).is_none() {
+            let _turn = one_at_a_time();
+            assert!(passes_with_stderr_unread(
+                "supervisor::tests::a_stop_signal_is_taken_when_stderr_has_no_reader",
+                "signal",
+            ));
+            return;
+        }
+        // SIGHUP, which is what a terminal that closed sends, and after
+        // which every write to that terminal fails.
+        let blocked = block_stop_signals().unwrap();
+        abort_on_panic();
+        let stop = Arc::new(Flag::new().unwrap());
+        let signals = wait_for_stop_signals(blocked, Arc::clone(&stop)).unwrap();
+        // To that thread alone. The test harness's own threads do not block
+        // the signal, and one sent to the process could land on them.
+        // SAFETY: the thread never returns, so the handle still names it. A
+        // signal that comes before it reaches sigwait waits for it, since
+        // the thread was started with the signal blocked.
+        let sent = unsafe { libc::pthread_kill(signals.as_pthread_t() as _, libc::SIGHUP) };
+        assert_eq!(sent, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stop.is_raised() {
+            assert!(Instant::now() < deadline, "the stop flag was never raised");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

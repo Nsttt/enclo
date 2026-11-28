@@ -33,8 +33,10 @@
 //! Nobody unlocks the sandbox for anybody else. Every holder lets go by
 //! closing its own descriptor, so the lock is free only when the runner, the
 //! shim and the VM are all gone. When the shim is killed and leaves its VM
-//! behind, the runner records the result and then ends its whole process
-//! group, itself included, so that no VM outlives the command it was for.
+//! behind, the runner records the result and leaves the VM to end by
+//! itself: the guest sees its connection close, unmounts and stops, and a
+//! guest that does not is ended by its lifeline. The VM holds the lock
+//! until then, so no second VM can boot on the disk in the meantime.
 //!
 //! What this file leaves out: stdin, a terminal for the command, and keeping
 //! processes alive between commands. A command that runs out of time is
@@ -796,16 +798,17 @@ pub fn run_detached(home: &Home, id: &SandboxId, number: u64, lock_fd: RawFd) ->
     *done = true;
     prune(&sandbox, KEEP_EXECS);
     let written = write_result(&exec, &result);
-    if orphaned {
-        // The result is recorded. Now everything in this process group goes,
-        // this process with it, so that no VM is left running on the disk,
-        // and the lock goes with the last of them. `runner.pid` stays until
-        // then, so a `stop` in between still finds the group, and whoever
-        // next finds the lock free removes it.
-        // SAFETY: killpg takes no pointers. The group is this process's own.
-        unsafe { libc::killpg(libc::getpgrp(), libc::SIGKILL) };
+    if !orphaned {
+        let _ = fs::remove_file(sandbox.runner_pid());
     }
-    let _ = fs::remove_file(sandbox.runner_pid());
+    // A shim that was killed may have left its VM process running, and it
+    // is not ended from here. A SIGKILL would stop the guest with its disk
+    // mounted, while left alone the guest unmounts within a second of
+    // losing the shim, and its lifeline ends it if it does not. It holds
+    // the lock for as long as it runs. It also stays in this process group,
+    // whose number is in `runner.pid`, so the file is left: a `stop` in
+    // the meantime still finds the VM by it, and whoever next finds the
+    // lock free removes it.
     // The result is in place, so now the sandbox can be used again. This
     // order is what lets a reader trust a free lock: see the top of the
     // file. Closing the descriptor is all this process does to the lock. It

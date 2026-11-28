@@ -18,7 +18,7 @@
 use std::convert::Infallible;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -220,10 +220,9 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
     let mut console = console_of_last_resort().context("opening the guest console")?;
     watch_lifeline(inherited.lifeline, move || {
         drain(&mut console, orphan);
-        // Not `eprintln`, which panics when stderr is a pipe whose reader
-        // died with the supervisor, and the exit below must be reached.
-        let _ = writeln!(
-            io::stderr(),
+        // The exit below must be reached even when stderr is a pipe whose
+        // reader died with the supervisor. See `say!`.
+        say!(
             "enclo-shim: the supervisor is gone and the guest did not stop within {}s, so the \
              VM is ended as it is",
             orphan.as_secs()
@@ -314,6 +313,7 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc::channel;

@@ -34,6 +34,22 @@
 //! connection close and unmounts by itself, and the VM process is gone
 //! within seconds.
 
+/// Writes one line to stderr, and carries on when the write fails.
+///
+/// `eprintln!` panics when it cannot write, which is what happens once the
+/// terminal the shim was started from has hung up, or the reader of the
+/// pipe its stderr goes to has died. The supervisor turns every panic into
+/// an abort, so one lost line would lose the run: the commands after it,
+/// the power-off and the report. What the shim says is for a reader, and a
+/// run whose reader is gone still has to end properly. Every message of
+/// this crate goes through here, and not through `eprintln!`.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod console;
 mod session;
 mod spec;
@@ -79,19 +95,19 @@ fn main() -> ExitCode {
             Ok(inherited) => vm::run(Path::new(spec), inherited, Deadlines::default().orphan)
                 .map(|never| match never {}),
             Err(usage) => {
-                eprintln!("{usage}");
+                say!("{usage}");
                 return ExitCode::from(EXIT_USAGE);
             }
         },
         _ => {
-            eprintln!("usage: enclo-shim run <spec.json>");
+            say!("usage: enclo-shim run <spec.json>");
             return ExitCode::from(EXIT_USAGE);
         }
     };
     match result {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("enclo-shim: {err:#}");
+            say!("enclo-shim: {err:#}");
             ExitCode::from(EXIT_FAILED)
         }
     }
@@ -151,9 +167,9 @@ pub fn print_console_tail(path: &Path) {
     if lines.is_empty() {
         return;
     }
-    eprintln!("enclo-shim: last lines of the guest console:");
+    say!("enclo-shim: last lines of the guest console:");
     for line in lines {
-        eprintln!("  {line}");
+        say!("  {line}");
     }
 }
 

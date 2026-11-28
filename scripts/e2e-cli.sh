@@ -532,6 +532,12 @@ holds "and says the shim was killed" "$(cat "$tmp/orphan.err")" 'enclo-shim was 
 # The lock is the VM's to hold until it is gone. The runner used to unlock
 # for it, and the next command then booted a second VM on the same disk.
 check "the VM does not outlive the result" wait_gone "$vm"
+# The runner leaves the VM to stop by itself. Its guest saw the connection
+# close and unmounted. A runner that killed the group would leave a mounted
+# disk with its journal to replay.
+if [ -n "$dumpe2fs" ]; then
+    check "and its guest unmounted the disk on the way down" unmounted "$sandboxes/$id/disk.ext4"
+fi
 run "$enclo" exec current "echo b1 > /root/b1; echo b2 > /root/b2; sync; ls /root | grep -c '^b'"
 same "the next command has the disk to itself" "$out$status" 20
 run "$enclo" exec current "cat /root/b1 /root/b2 /root/note"
