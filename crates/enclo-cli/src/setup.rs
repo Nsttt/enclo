@@ -228,6 +228,17 @@ pub struct Ran {
     pub output: String,
 }
 
+thread_local! {
+    /// What was done for each harness, as name, action and command, for
+    /// `--json`.
+    static DONE: std::cell::RefCell<Vec<(&'static str, &'static str, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record(harness: &'static str, action: &'static str, command: String) {
+    DONE.with(|done| done.borrow_mut().push((harness, action, command)));
+}
+
 /// Everything `enclo setup` needs from outside, so the tests can stand in
 /// for the harnesses, the doctor and the terminal.
 struct Deps<'a> {
@@ -337,6 +348,7 @@ fn register(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
         let add = harness.add(deps.enclo, deps.carried);
         writeln!(deps.out, "{}:", harness.name())?;
         let Some(program) = program else {
+            record(harness.name(), "skipped", command_line(name, &add));
             writeln!(
                 deps.out,
                 "  `{name}` is not on PATH, so it was skipped. Once it is installed, run:\n    {}",
@@ -363,9 +375,11 @@ fn register(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
             }
         }
         if ran.success {
+            record(harness.name(), "registered", command_line(name, &add));
             writeln!(deps.out, "  registered.")?;
             registered.push(harness.name());
         } else {
+            record(harness.name(), "failed", command_line(name, &add));
             failed = true;
             writeln!(deps.out, "  it failed, and said:")?;
             show_output(deps.out, &ran.output)?;
@@ -402,6 +416,7 @@ fn remove(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
         let args = harness.remove();
         writeln!(deps.out, "{}:", harness.name())?;
         let Some(program) = (deps.find)(name) else {
+            record(harness.name(), "skipped", command_line(name, &args));
             writeln!(
                 deps.out,
                 "  `{name}` is not on PATH, so there is nothing to remove."
@@ -410,10 +425,13 @@ fn remove(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
         };
         let ran = run_shown(deps, &program, name, &args)?;
         if harness.says_not_there(&ran.output) {
+            record(harness.name(), "absent", command_line(name, &args));
             writeln!(deps.out, "  enclo was not registered there.")?;
         } else if ran.success {
+            record(harness.name(), "removed", command_line(name, &args));
             writeln!(deps.out, "  removed.")?;
         } else {
+            record(harness.name(), "failed", command_line(name, &args));
             failed = true;
             writeln!(deps.out, "  it failed, and said:")?;
             show_output(deps.out, &ran.output)?;
@@ -449,12 +467,9 @@ fn print(plan: Plan, deps: &mut Deps) -> io::Result<u8> {
         )?;
     }
     for harness in plan.harnesses() {
-        writeln!(
-            deps.out,
-            "{}:\n  {}",
-            harness.name(),
-            command_line(harness.program(), &harness.add(deps.enclo, deps.carried))
-        )?;
+        let command = command_line(harness.program(), &harness.add(deps.enclo, deps.carried));
+        record(harness.name(), "print", command.clone());
+        writeln!(deps.out, "{}:\n  {}", harness.name(), command)?;
     }
     writeln!(
         deps.out,
@@ -656,6 +671,12 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(plan) => plan,
         Err(message) => {
             eprintln!("enclo: {message}\nRun `enclo setup --help` for the usage.");
+            if crate::cli::json_mode() {
+                println!(
+                    "{}",
+                    serde_json::json!({ "error": message, "error_code": "invalid_argument" })
+                );
+            }
             return ExitCode::from(EXIT_USAGE);
         }
     };
@@ -675,7 +696,13 @@ pub fn run(args: &[String]) -> ExitCode {
             sizes[2].as_deref(),
         ])?);
         let path = env::var_os("PATH").unwrap_or_default();
-        let mut out = io::stdout().lock();
+        let json = crate::cli::json_mode();
+        // With --json the text goes to stderr, and stdout gets the document.
+        let mut out: Box<dyn Write> = if json {
+            Box::new(io::stderr().lock())
+        } else {
+            Box::new(io::stdout().lock())
+        };
         let mut deps = Deps {
             enclo: &enclo,
             carried: &carried,
@@ -696,12 +723,40 @@ pub fn run(args: &[String]) -> ExitCode {
             },
             out: &mut out,
         };
-        Ok(execute(plan, &mut deps)?)
+        let status = execute(plan, &mut deps)?;
+        // The text is out before the document.
+        drop(out);
+        if json {
+            let harnesses: Vec<serde_json::Value> = DONE.with(|done| {
+                done.borrow()
+                    .iter()
+                    .map(|(name, action, command)| {
+                        serde_json::json!({ "name": name, "action": action, "command": command })
+                    })
+                    .collect()
+            });
+            let entry: serde_json::Value =
+                serde_json::from_str(&json_entry(&enclo, &carried)).unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::json!({ "harnesses": harnesses, "entry": entry, "ok": status == 0 })
+            );
+        }
+        Ok(status)
     })();
     match outcome {
         Ok(status) => ExitCode::from(status),
         Err(err) => {
             eprintln!("enclo: {err:#}");
+            if crate::cli::json_mode() {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "error": format!("{err:#}"),
+                        "error_code": crate::error::code_of(&err).as_str(),
+                    })
+                );
+            }
             ExitCode::from(EXIT_FAILURE)
         }
     }

@@ -1016,6 +1016,118 @@ else
     rm -f "$ENCLO_HOME/current"
 fi
 
+echo "==> --json for every command"
+current_before=$(cat "$ENCLO_HOME/current" 2>/dev/null)
+# jcheck WHAT STATUS EXPR COMMAND...: runs COMMAND, then checks its exit
+# status and that its last stdout line is a JSON object for which the
+# Python expression EXPR, over `d`, holds.
+jcheck() {
+    local what=$1 want=$2 expr=$3 last
+    shift 3
+    out=$("$@" 2>"$tmp/stderr")
+    status=$?
+    last=$(printf '%s\n' "$out" | tail -1)
+    # A success may be one document over several lines, as new and ls
+    # print it. A failure's document is its last line.
+    if printf '%s' "$out" | python3 -I -c "
+import json, sys
+text = sys.stdin.read()
+try:
+    d = json.loads(text)
+except ValueError:
+    d = json.loads(text.strip().splitlines()[-1])
+sys.exit(0 if isinstance(d, (dict, list)) and ($expr) else 1)" 2>/dev/null; then
+        same "$what" "$status" "$want"
+    else
+        bad "$what" "last line: $last"
+    fi
+}
+jcheck "new --json describes the sandbox" 0 'd["name"] == "json-box"' "$enclo" new --name json-box --json
+jcheck "and a taken name is conflict" 1 'd["error_code"] == "conflict" and "json-box" in d["error"]' \
+    "$enclo" new --name json-box --json
+jcheck "exec --json has the output and no error" 0 'd["stdout"] == "hi\n" and d["error_code"] is None' \
+    "$enclo" exec json-box --json "echo hi"
+jcheck "and an unknown sandbox is not_found, with exit 125" 125 'd["error_code"] == "not_found" and d["exit_code"] == 125' \
+    "$enclo" exec sb_zzzzzzzz --json true
+jcheck "run --json says its sandbox was removed" 0 'd["stdout"] == "r\n" and d["removed"] is True' \
+    "$enclo" run --json "echo r"
+jcheck "and too many vCPUs is invalid_argument" 125 'd["error_code"] == "invalid_argument"' \
+    "$enclo" run --json --cpus 250 true
+jcheck "push --json counts what it sent" 0 'd["files"] >= 1 and d["dest"] == "/root/src"' \
+    "$enclo" push json-box "$tree/app/src" --json
+jcheck "and a missing sandbox is not_found" 1 'd["error_code"] == "not_found"' \
+    "$enclo" push nobody-here "$tree/app/src" --json
+mkdir -p "$tmp/jpull"
+jcheck "pull --json says where it wrote" 0 'd["files"] >= 1 and d["skipped"] == []' \
+    "$enclo" pull json-box /root/src "$tmp/jpull" --json
+jcheck "and a missing path is not_found" 1 'd["error_code"] == "not_found"' \
+    "$enclo" pull json-box /nowhere "$tmp/jpull" --json
+jcheck "kill --json with nothing running" 0 'd["ended"] == [] and d["pending"] == []' \
+    "$enclo" kill json-box --json
+jcheck "and an unknown name is not_found" 1 'd["error_code"] == "not_found"' \
+    "$enclo" kill nobody-here --json
+jcheck "ls --json lists" 0 'any(s["name"] == "json-box" for s in d)' "$enclo" ls --json
+jcheck "config --json lists the settings" 0 'len(d["settings"]) == 5' "$enclo" config --json
+jcheck "and an unknown key is not_supported" 1 'd["error_code"] == "not_supported"' \
+    "$enclo" config set sandbox.gpus 1 --json
+jcheck "prune --json --dry-run says it was a dry run" 0 'd["dry_run"] is True and "removed" in d' \
+    "$enclo" prune --dry-run --json
+jcheck "and a bad age is invalid_argument, as usage" 2 'd["error_code"] == "invalid_argument"' \
+    "$enclo" prune --older-than soon --json
+jcheck "stop --json says how it stopped" 0 'd["stopped"][0]["was_running"] is True and d["stopped"][0]["clean"] is True' \
+    "$enclo" stop json-box --json
+jcheck "and an unknown sandbox is not_found" 1 'd["error_code"] == "not_found"' \
+    "$enclo" stop nobody-here --json
+jcheck "rm --json names what it removed" 0 'len(d["removed"]) == 1' "$enclo" rm json-box --json
+jcheck "and an unknown sandbox is not_found" 1 'd["error_code"] == "not_found"' \
+    "$enclo" rm json-box --json
+jcheck "doctor --json reports each check" 0 'd["ok"] is True and len(d["checks"]) >= 3' "$enclo" doctor --json
+jcheck "and a missing runtime fails it" 1 'd["ok"] is False' env ENCLO_DIST="$tmp/nowhere" "$enclo" doctor --json
+jcheck "setup --print --json gives the commands and the entry" 0 'len(d["harnesses"]) == 2 and d["entry"]["mcpServers"]["enclo"]["args"] == ["mcp"]' \
+    "$enclo" setup --print --json
+jcheck "and a bad option is invalid_argument" 2 'd["error_code"] == "invalid_argument"' \
+    "$enclo" setup --bogus --json
+jcheck "version --json" 0 'd["version"].count(".") == 2' "$enclo" version --json
+jcheck "an option no command has is invalid_argument" 2 'd["error_code"] == "invalid_argument"' \
+    "$enclo" stop --bogus --json
+
+streamer=$("$enclo" new)
+"$enclo" exec "$streamer" "echo warm" >/dev/null
+"$enclo" exec "$streamer" --json --stream "echo first; sleep 3; echo second" >"$tmp/stream.jsonl" 2>/dev/null &
+streaming=$!
+python3 -I - "$tmp/stream.jsonl" <<'PY' >"$tmp/stream.check"
+import json, sys, time
+path = sys.argv[1]
+seen, times, deadline = [], [], time.monotonic() + 30
+offset = 0
+while time.monotonic() < deadline:
+    with open(path) as handle:
+        handle.seek(offset)
+        for line in handle:
+            if not line.endswith("\n"):
+                break
+            offset += len(line.encode())
+            seen.append(json.loads(line))
+            times.append(time.monotonic())
+    if seen and seen[-1].get("type") == "result":
+        break
+    time.sleep(0.05)
+kinds = [d["type"] for d in seen]
+first_output = next(i for i, d in enumerate(seen) if d["type"] == "stdout")
+gap = times[-1] - times[first_output]
+ok = kinds[0] == "started" and kinds[-1] == "result" and seen[-1]["stdout"] == "" and gap >= 2.5
+print("ok" if ok else f"bad {kinds} gap {gap:.1f}s")
+PY
+wait "$streaming"
+same "exec --json --stream sends a started line, output as it comes, then the result" \
+    "$(cat "$tmp/stream.check")$?" ok0
+"$enclo" rm --force "$streamer" >/dev/null
+if [ -n "$current_before" ]; then
+    printf '%s\n' "$current_before" >"$ENCLO_HOME/current"
+else
+    rm -f "$ENCLO_HOME/current"
+fi
+
 echo "==> a home that other users can write to"
 open=$tmp/open
 mkdir -p "$open/sandboxes"

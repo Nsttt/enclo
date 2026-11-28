@@ -473,27 +473,7 @@ fn shown(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(60).collect()
 }
 
-/// How many bytes at the end of `bytes` are the start of a UTF-8 character
-/// whose rest is missing. Zero when the bytes end between characters, or
-/// with something that could never become one.
-pub fn incomplete_suffix(bytes: &[u8]) -> usize {
-    // A character is at most four bytes, so the first byte of a cut one is
-    // among the last three.
-    for back in 1..=bytes.len().min(3) {
-        let byte = bytes[bytes.len() - back];
-        if byte & 0xC0 == 0x80 {
-            continue;
-        }
-        let needed = match byte {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => 1,
-        };
-        return if needed > back { back } else { 0 };
-    }
-    0
-}
+pub use crate::output::incomplete_suffix;
 
 /// Moves the cuts of a window off the middle of UTF-8 characters, so a cut
 /// never shows up as a replacement character that was not in the output.

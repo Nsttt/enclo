@@ -22,12 +22,12 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use enclo_ctl::Reason;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::doctor;
 use crate::error::{Code, code_of, coded};
@@ -64,7 +64,9 @@ usage:
   enclo mcp
   enclo version | help
 
-new, exec and ls also take --json.
+Every command but mcp and help takes --json: one JSON document on stdout, and
+on failure a last line {\"error\": MESSAGE, \"error_code\": CODE}. exec --json
+--stream prints JSON lines as output arrives.
 ID is a sandbox id such as sb_k3m9x2pq, a name, or `current` for the last one.
 COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
   enclo exec current \"apk add git && git --version\"
@@ -76,10 +78,9 @@ sandbox, runs COMMAND and removes it; --push copies DIR in first and runs
 COMMAND there. push copies DIR's contents to DEST, /root/<name of DIR> by
 default, leaving out what .gitignore does. pull copies PATH to DEST, the
 current directory by default. DUR is seconds or a number with s, m, h or d;
-0 means never. A sandbox gets at most the host's cores as vCPUs and half its
-memory, and 2 vCPUs and 2048 MiB when it asks for no size. ENCLO_CPUS,
-ENCLO_MEMORY_MIB and ENCLO_IDLE_TIMEOUT_SECS change those defaults.
-Sandboxes live under $ENCLO_HOME, which defaults to ~/.enclo.
+0 means never. A sandbox gets 2 vCPUs and 2048 MiB unless `enclo config`,
+ENCLO_CPUS or ENCLO_MEMORY_MIB says otherwise; ENCLO_IDLE_TIMEOUT_SECS sets
+the idle timeout. Sandboxes live under $ENCLO_HOME, by default ~/.enclo.
 ";
 
 /// The longest grace `stop` takes: what its processes get before SIGKILL.
@@ -130,6 +131,8 @@ pub enum Invocation {
         cwd: Option<String>,
         env: Vec<String>,
         json: bool,
+        /// With `json`: JSON lines as the output comes.
+        stream: bool,
     },
     Run {
         cpus: Option<u8>,
@@ -365,7 +368,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             })
         }
         "exec" => {
-            let scan = scan("exec", rest, &["timeout", "cwd", "env"], &["json"])?;
+            let scan = scan(
+                "exec",
+                rest,
+                &["timeout", "cwd", "env"],
+                &["json", "stream"],
+            )?;
+            if scan.switch("stream") && !scan.switch("json") {
+                return Err("--stream goes with --json: it prints JSON lines".to_owned());
+            }
             let Some(target) = scan.positional.first().cloned() else {
                 return Err(
                     "`enclo exec` needs a sandbox id, or `current`, and then a command".to_owned(),
@@ -378,6 +389,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 cwd: scan.value("cwd").map(str::to_owned),
                 env: scan.all("env"),
                 json: scan.switch("json"),
+                stream: scan.switch("stream"),
             })
         }
         "run" => {
@@ -563,6 +575,50 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
 }
 
 /// Runs `enclo` with the arguments after the program name.
+/// Whether this run was asked for JSON: one document on stdout, and on
+/// failure a last line `{"error": .., "error_code": ..}`.
+static JSON: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn json_mode() -> bool {
+    JSON.load(Ordering::Relaxed)
+}
+
+/// Prints one JSON document on stdout, on one line.
+fn print_doc(value: &Value) {
+    println!("{value}");
+}
+
+/// The commands that read `--json` themselves. For the rest it is taken
+/// out of the arguments here, so every command takes it.
+const PARSES_JSON: [&str; 3] = ["new", "exec", "ls"];
+
+/// Finds `--json` among the options, which end at `--`, and takes it out
+/// for a command that does not parse it itself. `mcp` and `help` take no
+/// `--json`, so theirs is left for their parser to refuse.
+fn take_json(args: &[String]) -> (Vec<String>, bool) {
+    let command = args.first().map(String::as_str).unwrap_or("");
+    let options_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let json = args[..options_end].iter().any(|a| a == "--json");
+    if !json || matches!(command, "mcp" | "help" | "--help" | "-h") {
+        return (args.to_vec(), false);
+    }
+    if PARSES_JSON.contains(&command) {
+        return (args.to_vec(), true);
+    }
+    let kept = args
+        .iter()
+        .enumerate()
+        .filter(|(at, arg)| !(*at < options_end && *arg == "--json"))
+        .map(|(_, arg)| arg.clone())
+        .collect();
+    (kept, true)
+}
+
+/// The last line of a command that failed under `--json`.
+fn error_doc(message: &str, code: Code) -> Value {
+    json!({ "error": message, "error_code": code.as_str() })
+}
+
 pub fn main(args: &[String]) -> ExitCode {
     // What a failure of enclo itself exits with, which depends on the
     // subcommand: see the top of the file.
@@ -572,6 +628,9 @@ pub fn main(args: &[String]) -> ExitCode {
     } else {
         EXIT_FAILURE
     };
+    let (args, json) = take_json(args);
+    JSON.store(json, Ordering::Relaxed);
+    let args = &args[..];
 
     let invocation = match parse(args) {
         Ok(invocation) => invocation,
@@ -580,6 +639,9 @@ pub fn main(args: &[String]) -> ExitCode {
                 eprint!("{USAGE}");
             } else {
                 eprintln!("enclo: {message}\nRun `enclo help` for the usage.");
+                if json {
+                    print_doc(&error_doc(&message, Code::InvalidArgument));
+                }
             }
             return ExitCode::from(if promises_125 {
                 EXIT_ENCLO_FAILED
@@ -595,7 +657,11 @@ pub fn main(args: &[String]) -> ExitCode {
             Ok(0)
         }
         Invocation::Version => {
-            println!("enclo {}", env!("CARGO_PKG_VERSION"));
+            if json {
+                print_doc(&json!({ "version": env!("CARGO_PKG_VERSION") }));
+            } else {
+                println!("enclo {}", env!("CARGO_PKG_VERSION"));
+            }
             Ok(0)
         }
         Invocation::Setup(rest) => return setup::run(&rest),
@@ -624,7 +690,8 @@ pub fn main(args: &[String]) -> ExitCode {
             cwd,
             env,
             json,
-        } => exec_in(&target, command, timeout_secs, cwd, env, json),
+            stream,
+        } => exec_in(&target, command, timeout_secs, cwd, env, json, stream),
         Invocation::Run {
             cpus,
             memory_mib,
@@ -664,6 +731,15 @@ pub fn main(args: &[String]) -> ExitCode {
         Ok(status) => ExitCode::from(status),
         Err(err) => {
             eprintln!("enclo: {err:#}");
+            if json {
+                let message = format!("{err:#}");
+                // exec and run answer with their own object, the error in it.
+                print_doc(&if promises_125 {
+                    failed_exec_doc(&message, code_of(&err))
+                } else {
+                    error_doc(&message, code_of(&err))
+                });
+            }
             ExitCode::from(failure)
         }
     }
@@ -730,6 +806,7 @@ fn exec_in(
     cwd: Option<String>,
     env: Vec<String>,
     json: bool,
+    json_stream: bool,
 ) -> Result<u8> {
     let command = command_spec(line, timeout_secs, cwd, env);
     let mut target_id = None;
@@ -749,24 +826,127 @@ fn exec_in(
         Err(err) if err.is::<vm::Interrupted>() && target_id.is_some() => {
             return Ok(interrupted_status(target_id.as_ref().unwrap(), None));
         }
-        Err(err) => {
-            if json {
-                // A caller that asked for JSON gets JSON, whatever happened.
-                print_json(&json!({
-                    "sandbox": null, "exec": null, "exit_code": exec::EXIT_FAILED,
-                    "signal": null, "timed_out": false, "stdout": "", "stderr": "",
-                    "duration_ms": 0, "stdout_truncated": false, "stderr_truncated": false,
-                    "error": format!("{err:#}"), "error_code": code_of(&err).as_str(),
-                    "ended_by": null,
-                }));
-            }
-            return Err(err);
-        }
+        // `main` prints the JSON of a failure.
+        Err(err) => return Err(err),
     };
-    if json {
-        collect(&home, &id, number)
-    } else {
-        stream(&home, &id, number, command.timeout_secs)
+    match (json, json_stream) {
+        (true, true) => stream_json(&home, &id, number),
+        (true, false) => {
+            let (doc, status) = collect(&home, &id, number)?;
+            print_json(&doc);
+            Ok(status)
+        }
+        _ => stream(&home, &id, number, command.timeout_secs),
+    }
+}
+
+/// The exec object of a command that enclo could not run or follow, with
+/// the error in it and nothing else, so a caller that asked for JSON gets
+/// the shape it expects whatever happened.
+fn failed_exec_doc(message: &str, code: Code) -> Value {
+    json!({
+        "sandbox": null, "exec": null, "exit_code": exec::EXIT_FAILED,
+        "signal": null, "timed_out": false, "stdout": "", "stderr": "",
+        "duration_ms": 0, "stdout_truncated": false, "stderr_truncated": false,
+        "error": message, "error_code": code.as_str(), "ended_by": null,
+    })
+}
+
+/// `exec --json --stream`: JSON Lines as the output comes. A started line,
+/// then stdout and stderr lines, then the result with its output left out,
+/// since it was all sent already.
+fn stream_json(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
+    print_json(&json!({ "type": "started", "sandbox": id.as_str(), "exec": number }));
+    let followed = {
+        let mut out = JsonLines::new("stdout");
+        let mut err = JsonLines::new("stderr");
+        let followed = exec::follow(home, id, number, &mut out, &mut err, &INTERRUPTED)?;
+        out.finish();
+        err.finish();
+        followed
+    };
+    let result = match followed {
+        Followed::Finished(result) => result,
+        Followed::Interrupted(_) => return Ok(interrupted_status(id, Some(number))),
+    };
+    print_json(&json!({
+        "type": "result",
+        "sandbox": result.sandbox,
+        "exec": result.exec,
+        "exit_code": result.exit_code,
+        "signal": result.signal,
+        "timed_out": result.timed_out,
+        "stdout": "",
+        "stderr": "",
+        "duration_ms": result.duration_ms,
+        "stdout_truncated": result.stdout_truncated,
+        "stderr_truncated": result.stderr_truncated,
+        "error": result.error,
+        "error_code": result.error_code,
+        "ended_by": result.ended_by,
+    }));
+    if let Some(error) = &result.error {
+        eprintln!("enclo: {error}");
+    }
+    Ok(exit_status(&result))
+}
+
+/// A sink that turns what a command writes into JSON lines of one stream:
+/// `{"type": "stdout", "data": ..}` for text, cut only between characters,
+/// and `"data_base64"` for bytes that are not text.
+struct JsonLines {
+    kind: &'static str,
+    /// The start of a character whose end has not come yet.
+    pending: Vec<u8>,
+}
+
+impl JsonLines {
+    fn new(kind: &'static str) -> JsonLines {
+        JsonLines {
+            kind,
+            pending: Vec::new(),
+        }
+    }
+
+    /// The lines for `bytes`, with what may be the start of a character
+    /// kept for the next call, unless `last`.
+    fn encode(&mut self, bytes: &[u8], last: bool) -> Vec<Value> {
+        self.pending.extend_from_slice(bytes);
+        let keep = if last {
+            0
+        } else {
+            crate::output::incomplete_suffix(&self.pending)
+        };
+        let ready: Vec<u8> = self.pending.drain(..self.pending.len() - keep).collect();
+        if ready.is_empty() {
+            return Vec::new();
+        }
+        vec![match String::from_utf8(ready) {
+            Ok(text) => json!({ "type": self.kind, "data": text }),
+            Err(e) => json!({
+                "type": self.kind,
+                "data_base64": crate::base64::encode(e.as_bytes()),
+            }),
+        }]
+    }
+
+    fn finish(&mut self) {
+        for line in self.encode(&[], true) {
+            print_json(&line);
+        }
+    }
+}
+
+impl Write for JsonLines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for line in self.encode(bytes, false) {
+            print_json(&line);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -834,6 +1014,7 @@ fn run(
         .map(|_| ()),
         _ => Ok(()),
     };
+    let mut document = None;
     let outcome = if INTERRUPTED.load(Ordering::Relaxed) {
         Ok(interrupted_status(&id, None))
     } else if let Err(err) = copied {
@@ -841,14 +1022,23 @@ fn run(
     } else {
         match exec::start(&home, &dist, &id, &request) {
             Err(err) if err.is::<vm::Interrupted>() => Ok(interrupted_status(&id, None)),
+            started if json_mode() => started.and_then(|number| {
+                let (doc, status) = collect(&home, &id, number)?;
+                document = Some(doc);
+                Ok(status)
+            }),
             started => started.and_then(|number| stream(&home, &id, number, command.timeout_secs)),
         }
     };
     // The VM goes at once, with its disk unmounted, and then the sandbox.
-    if let Err(err) =
-        vm::shutdown(&home, &id, 0, Reason::Run).and_then(|_| store::remove(&home, &id, true))
-    {
+    let removed =
+        vm::shutdown(&home, &id, 0, Reason::Run).and_then(|_| store::remove(&home, &id, true));
+    if let Err(err) = &removed {
         eprintln!("enclo: the sandbox {id} was left behind: {err:#}");
+    }
+    if let Some(mut doc) = document {
+        doc["removed"] = json!(removed.is_ok());
+        print_json(&doc);
     }
     outcome
 }
@@ -879,6 +1069,14 @@ fn push_dir(
     )?;
     for (path, why) in done.host_skipped.iter().take(20) {
         eprintln!("enclo: skipped {}: {why}", path.display());
+    }
+    if json_mode() {
+        print_doc(&json!({
+            "sandbox": id.as_str(), "dest": done.dest, "files": done.files, "dirs": done.dirs,
+            "links": done.links, "bytes": done.bytes, "ignored": done.ignored,
+            "skipped": done.skipped,
+        }));
+        return Ok(0);
     }
     println!(
         "pushed {} to {} in {id}{}{}",
@@ -912,6 +1110,19 @@ fn pull_path(target: &str, path: &str, dest: Option<&str>) -> Result<u8> {
     for (member, why) in done.skipped.iter().take(20) {
         eprintln!("enclo: skipped {}: {why}", String::from_utf8_lossy(member));
     }
+    if json_mode() {
+        let skipped: Vec<Value> = done
+            .skipped
+            .iter()
+            .map(|(member, why)| json!({ "path": String::from_utf8_lossy(member), "reason": why }))
+            .collect();
+        print_doc(&json!({
+            "sandbox": id.as_str(), "path": path, "dest": done.target.display().to_string(),
+            "files": done.files, "dirs": done.dirs, "links": done.links, "bytes": done.bytes,
+            "skipped": skipped,
+        }));
+        return Ok(0);
+    }
     println!(
         "pulled {} from {path} in {id} to {}{}",
         counted(done.files, done.dirs, done.links, done.bytes),
@@ -942,6 +1153,8 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
             None => crate::config::DEFAULT_PRUNE_DAYS,
         },
     };
+    // What each one was, for the JSON: they are gone once pruned.
+    let before = store::list(&home)?;
     let report = store::prune(
         &home,
         &store::PruneOptions {
@@ -951,6 +1164,37 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
             limit: None,
         },
     )?;
+    if json_mode() {
+        let removed: Vec<Value> = report
+            .removed
+            .iter()
+            .map(|id| {
+                let info = before.iter().find(|info| info.meta.id == id.as_str());
+                json!({
+                    "id": id.as_str(),
+                    "label": info.and_then(|info| info.meta.label.clone()),
+                    "last_used": info.and_then(|info| info.last_used.clone()),
+                })
+            })
+            .collect();
+        let kept: Vec<Value> = report
+            .kept
+            .iter()
+            .map(|(id, why)| json!({ "id": id.as_str(), "reason": why }))
+            .collect();
+        print_doc(&json!({ "removed": removed, "kept": kept, "dry_run": dry_run }));
+        if let Some((id, why)) = report.failed.first() {
+            print_doc(&error_doc(
+                &format!("could not remove {id}: {why}"),
+                Code::Internal,
+            ));
+        }
+        return Ok(if report.failed.is_empty() {
+            0
+        } else {
+            EXIT_FAILURE
+        });
+    }
     let verb = if dry_run { "would remove" } else { "removed" };
     for id in &report.removed {
         println!("{verb} {id}");
@@ -985,6 +1229,10 @@ fn config_command(action: ConfigAction) -> Result<u8> {
             if let Err(err) = &loaded {
                 eprintln!("enclo: {err:#}");
             }
+            if json_mode() {
+                print_settings(&config::effective(loaded.as_ref().ok()));
+                return Ok(0);
+            }
             for setting in config::effective(loaded.as_ref().ok()) {
                 println!(
                     "{:<30} {:<10} {}",
@@ -996,7 +1244,12 @@ fn config_command(action: ConfigAction) -> Result<u8> {
         }
         ConfigAction::Get(key) => {
             let config = config::load(&home)?;
-            match config::get(&config, &key)? {
+            let value = config::get(&config, &key)?;
+            if json_mode() {
+                print_doc(&json!({ "key": key, "value": value }));
+                return Ok(if value.is_some() { 0 } else { EXIT_FAILURE });
+            }
+            match value {
                 Some(value) => println!("{value}"),
                 None => return Ok(EXIT_FAILURE),
             }
@@ -1012,7 +1265,19 @@ fn config_command(action: ConfigAction) -> Result<u8> {
         }
         ConfigAction::Unset(key) => config::unset(&home, &key)?,
     }
+    // After a change, the settings as they now are.
+    if json_mode() {
+        print_settings(&config::effective(config::load(&home).ok().as_ref()));
+    }
     Ok(0)
+}
+
+fn print_settings(settings: &[crate::config::Setting]) {
+    let settings: Vec<Value> = settings
+        .iter()
+        .map(|s| json!({ "key": s.key, "value": s.value, "source": s.source }))
+        .collect();
+    print_doc(&json!({ "settings": settings }));
 }
 
 /// "3 files (1.2M), 2 directories, 1 link", leaving out what is zero.
@@ -1123,7 +1388,7 @@ fn stream(home: &Home, id: &SandboxId, number: u64, timeout_secs: u64) -> Result
 }
 
 /// Waits for an exec without printing, then prints one JSON object.
-fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
+fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<(Value, u8)> {
     let result = loop {
         let soon = Instant::now() + Duration::from_millis(100);
         if let Some(result) = exec::wait(home, id, number, Some(soon))? {
@@ -1137,14 +1402,15 @@ fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
                 number,
                 Some(Instant::now() + Duration::from_secs(10)),
             );
-            return Ok(interrupted_status(id, Some(number)));
+            let status = interrupted_status(id, Some(number));
+            return Ok((failed_exec_doc("interrupted", Code::Internal), status));
         }
     };
     // Both files are bounded by the output limit, so they fit in memory.
     let limit = exec::DEFAULT_OUTPUT_LIMIT as usize;
     let far = Instant::now();
     let output = exec::wait_with_output(home, id, number, Offsets::default(), far, limit)?;
-    print_json(&json!({
+    let doc = json!({
         "sandbox": result.sandbox,
         "exec": result.exec,
         "exit_code": result.exit_code,
@@ -1158,11 +1424,11 @@ fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
         "error": result.error,
         "error_code": result.error_code,
         "ended_by": result.ended_by,
-    }));
+    });
     if let Some(error) = &result.error {
         eprintln!("enclo: {error}");
     }
-    Ok(exit_status(&result))
+    Ok((doc, exit_status(&result)))
 }
 
 fn print_json(value: &serde_json::Value) {
@@ -1241,14 +1507,20 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 
 fn rm(targets: &[String], all: bool, force: bool) -> Result<u8> {
     let home = Home::from_env()?;
-    let mut failed = false;
+    let mut failed: Option<anyhow::Error> = None;
+    let mut removed = Vec::new();
     let mut remove = |id: Result<SandboxId>| match id
         .and_then(|id| store::remove(&home, &id, force).map(|()| id))
     {
-        Ok(id) => println!("{id}"),
+        Ok(id) => {
+            if !json_mode() {
+                println!("{id}");
+            }
+            removed.push(id.to_string());
+        }
         Err(err) => {
             eprintln!("enclo: {err:#}");
-            failed = true;
+            failed = Some(err);
         }
     };
     if all {
@@ -1260,17 +1532,34 @@ fn rm(targets: &[String], all: bool, force: bool) -> Result<u8> {
             remove(store::resolve(&home, target));
         }
     }
-    Ok(if failed { EXIT_FAILURE } else { 0 })
+    if json_mode() {
+        print_doc(&json!({ "removed": removed }));
+        if let Some(err) = &failed {
+            // The last line says what failed, as for any command.
+            print_doc(&error_doc(&format!("{err:#}"), code_of(err)));
+        }
+    }
+    Ok(if failed.is_some() { EXIT_FAILURE } else { 0 })
 }
 
 fn doctor_command() -> Result<u8> {
     let home = Home::from_env()?;
+    let mut checks = Vec::new();
     let passed = doctor::run(&home, &mut |check| {
-        println!("{}", check.line());
-        if let Some(note) = check.note_line() {
-            println!("{note}");
+        if json_mode() {
+            checks.push(json!({
+                "name": check.name, "ok": check.ok, "detail": check.detail, "note": check.note,
+            }));
+        } else {
+            println!("{}", check.line());
+            if let Some(note) = check.note_line() {
+                println!("{note}");
+            }
         }
     });
+    if json_mode() {
+        print_doc(&json!({ "ok": passed, "checks": checks }));
+    }
     Ok(if passed { 0 } else { EXIT_FAILURE })
 }
 
@@ -1282,7 +1571,11 @@ fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {
         (None, true) => None,
         (None, false) => match exec::running(&home, &id)?.as_slice() {
             [] => {
-                println!("sandbox {id} is not running a command");
+                if json_mode() {
+                    print_doc(&json!({ "sandbox": id.as_str(), "ended": [], "pending": [] }));
+                } else {
+                    println!("sandbox {id} is not running a command");
+                }
                 return Ok(0);
             }
             [only] => Some(*only),
@@ -1301,6 +1594,16 @@ fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {
         },
     };
     let reply = exec::kill_reply(&home, &id, which)?;
+    if json_mode() {
+        print_doc(&json!({
+            "sandbox": id.as_str(), "ended": reply.ended, "pending": reply.pending,
+        }));
+        return Ok(if reply.pending.is_empty() {
+            0
+        } else {
+            EXIT_FAILURE
+        });
+    }
     if reply.ended.is_empty() && reply.pending.is_empty() {
         println!("sandbox {id} is not running a command");
     }
@@ -1337,6 +1640,27 @@ fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
             })
             .collect()
     };
+    if json_mode() {
+        let mut stopped_docs = Vec::new();
+        let mut failure = None;
+        for (id, outcome) in outcomes {
+            match outcome {
+                Ok(stopped) => stopped_docs.push(json!({
+                    "sandbox": id, "was_running": stopped.was_running, "clean": stopped.clean,
+                    "forced": stopped.forced, "detail": stopped.detail,
+                })),
+                Err(err) => {
+                    eprintln!("enclo: {err:#}");
+                    failure = Some(err);
+                }
+            }
+        }
+        print_doc(&json!({ "stopped": stopped_docs }));
+        if let Some(err) = &failure {
+            print_doc(&error_doc(&format!("{err:#}"), code_of(err)));
+        }
+        return Ok(if failure.is_some() { EXIT_FAILURE } else { 0 });
+    }
     let mut failed = false;
     for (id, outcome) in outcomes {
         match outcome {
@@ -1363,6 +1687,165 @@ fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn json_is_found_before_the_command_and_taken_out_where_it_is_not_parsed() {
+        // A command that parses it keeps it.
+        let (args, json) = take_json(&strings(&["exec", "dev", "--json", "ls"]));
+        assert!(json);
+        assert_eq!(args, strings(&["exec", "dev", "--json", "ls"]));
+        // One that does not has it removed.
+        let (args, json) = take_json(&strings(&["stop", "--json", "dev"]));
+        assert!(json);
+        assert_eq!(args, strings(&["stop", "dev"]));
+        // After `--` it belongs to the command in the sandbox.
+        let (args, json) = take_json(&strings(&["run", "--", "tool", "--json"]));
+        assert!(!json);
+        assert_eq!(args, strings(&["run", "--", "tool", "--json"]));
+        // mcp and help take none, so theirs reaches their parser.
+        let (args, json) = take_json(&strings(&["mcp", "--json"]));
+        assert!(!json);
+        assert_eq!(args, strings(&["mcp", "--json"]));
+        // Every command but those two parses with it.
+        for command in [
+            &["new"][..],
+            &["exec", "dev", "true"],
+            &["run", "true"],
+            &["push", "dev", "dir"],
+            &["pull", "dev", "/x"],
+            &["kill", "dev"],
+            &["stop", "dev"],
+            &["ls"],
+            &["rm", "dev"],
+            &["prune"],
+            &["config"],
+            &["doctor"],
+            &["version"],
+        ] {
+            let mut words = strings(command);
+            words.push("--json".to_owned());
+            let (args, json) = take_json(&words);
+            assert!(json, "{command:?}");
+            assert!(parse(&args).is_ok(), "{command:?}: {:?}", parse(&args));
+        }
+    }
+
+    #[test]
+    fn a_failure_line_has_a_message_and_a_known_code() {
+        let line = error_doc("sandbox x does not exist", Code::NotFound);
+        assert_eq!(line["error"], "sandbox x does not exist");
+        assert_eq!(line["error_code"], "not_found");
+        assert_eq!(line.as_object().unwrap().len(), 2);
+        let words: Vec<&str> = Code::ALL.iter().map(|code| code.as_str()).collect();
+        let mut unique = words.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), words.len());
+        assert!(
+            words
+                .iter()
+                .all(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        );
+        // The exec object of a failure has the 0.1.0 keys, the code and how
+        // it ended, and nothing else.
+        let doc = failed_exec_doc("no", Code::Unavailable);
+        let mut keys: Vec<&String> = doc.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "duration_ms",
+                "ended_by",
+                "error",
+                "error_code",
+                "exec",
+                "exit_code",
+                "sandbox",
+                "signal",
+                "stderr",
+                "stderr_truncated",
+                "stdout",
+                "stdout_truncated",
+                "timed_out"
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_on_the_common_paths_carry_their_codes() {
+        let code = |result: Result<()>| crate::error::code_of(&result.unwrap_err());
+        assert_eq!(
+            code(store::check_cpus_within(0, 8).map(|_| ())),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            code(store::check_cpus_within(9, 8).map(|_| ())),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            code(store::check_memory_within(64, 8192).map(|_| ())),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            code(crate::config::normalise("x.y", "1", 8, 8192).map(|_| ())),
+            Code::NotSupported
+        );
+        assert_eq!(
+            code(crate::push::check_guest_path("rel", "x")),
+            Code::InvalidArgument
+        );
+        let tmp = crate::testing::TempDir::new("cli-codes");
+        let home = Home::at(tmp.path());
+        assert_eq!(
+            code(store::resolve(&home, "sb_abcdefgh").map(|_| ())),
+            Code::NotFound
+        );
+        assert_eq!(
+            code(store::resolve(&home, "nobody").map(|_| ())),
+            Code::NotFound
+        );
+        assert_eq!(
+            code(store::resolve(&home, "Not!").map(|_| ())),
+            Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn the_stream_encoder_cuts_only_between_characters() {
+        let mut lines = JsonLines::new("stdout");
+        let crab = "\u{1f980}".as_bytes();
+        // A character cut in two arrives whole in the second line.
+        assert_eq!(
+            lines.encode(&[b'a', crab[0], crab[1]], false),
+            [json!({"type": "stdout", "data": "a"})]
+        );
+        assert_eq!(
+            lines.encode(&crab[2..], false),
+            [json!({"type": "stdout", "data": "\u{1f980}"})]
+        );
+        // Bytes that are not text go as base64.
+        let got = lines.encode(&[0xff, 0xfe, b'x'], false);
+        assert_eq!(
+            got[0]["data_base64"],
+            crate::base64::encode(&[0xff, 0xfe, b'x'])
+        );
+        // A start of a character with nothing after it is sent at the end.
+        assert!(lines.encode(&crab[..1], false).is_empty());
+        assert_eq!(lines.encode(&[], true).len(), 1);
+    }
+
+    #[test]
+    fn stream_needs_json() {
+        assert!(refused(&["exec", "dev", "--stream", "ls"]).contains("--stream goes with --json"));
+        match parsed(&["exec", "dev", "--json", "--stream", "ls"]) {
+            Invocation::Exec { json, stream, .. } => assert!(json && stream),
+            other => panic!("{other:?}"),
+        }
+    }
 
     fn args(text: &[&str]) -> Vec<String> {
         text.iter().map(|s| (*s).to_owned()).collect()
@@ -1445,7 +1928,8 @@ mod tests {
                 timeout_secs: None,
                 cwd: None,
                 env: Vec::new(),
-                json: false
+                json: false,
+                stream: false,
             }
         );
     }
@@ -1469,7 +1953,8 @@ mod tests {
                 timeout_secs: None,
                 cwd: None,
                 env: Vec::new(),
-                json: false
+                json: false,
+                stream: false,
             }
         );
         // One argument after the dashes is still an argv, not a shell line.
@@ -1490,6 +1975,7 @@ mod tests {
             cwd: Some("/src".to_owned()),
             env: args(&["A=1", "B=two words", "C=x=y"]),
             json: true,
+            stream: false,
         };
         assert_eq!(
             parsed(&[

@@ -223,13 +223,19 @@ pub fn check_cpus(cpus: u8) -> Result<u8> {
 /// The check with the machine's limit passed in.
 pub fn check_cpus_within(cpus: u8, max: u8) -> Result<u8> {
     if cpus == 0 {
-        bail!("a sandbox needs at least 1 vCPU");
+        return Err(coded(
+            Code::InvalidArgument,
+            "a sandbox needs at least 1 vCPU".to_owned(),
+        ));
     }
     if cpus > max {
-        bail!(
-            "a sandbox can have at most {max} vCPUs on this machine, one for each of its \
+        return Err(coded(
+            Code::InvalidArgument,
+            format!(
+                "a sandbox can have at most {max} vCPUs on this machine, one for each of its \
              cores, got {cpus}"
-        );
+            ),
+        ));
     }
     Ok(cpus)
 }
@@ -241,13 +247,19 @@ pub fn check_memory(memory_mib: u32) -> Result<u32> {
 /// The check with the machine's limit passed in.
 pub fn check_memory_within(memory_mib: u32, max: u32) -> Result<u32> {
     if memory_mib < MIN_MEMORY_MIB {
-        bail!("a sandbox needs at least {MIN_MEMORY_MIB} MiB of memory, got {memory_mib}");
+        return Err(coded(
+            Code::InvalidArgument,
+            format!("a sandbox needs at least {MIN_MEMORY_MIB} MiB of memory, got {memory_mib}"),
+        ));
     }
     if memory_mib > max {
-        bail!(
-            "a sandbox can have at most {max} MiB of memory on this machine, half of what it \
+        return Err(coded(
+            Code::InvalidArgument,
+            format!(
+                "a sandbox can have at most {max} MiB of memory on this machine, half of what it \
              has, got {memory_mib}"
-        );
+            ),
+        ));
     }
     Ok(memory_mib)
 }

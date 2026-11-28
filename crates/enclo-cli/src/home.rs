@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::error::{Code, coded};
 use crate::id::SandboxId;
 
 /// The files of a dist, by the names `make install` and a release give them.
@@ -347,6 +348,7 @@ impl Dist {
             });
         let exe = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
         Dist::locate(from_env.as_deref(), home, exe.as_deref())
+            .map_err(|e| coded(Code::ImageNotFound, format!("{e:#}")))
     }
 
     /// The search itself, with everything it depends on passed in.
