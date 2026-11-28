@@ -128,6 +128,7 @@ fn session(agent_start: u64) -> io::Result<()> {
                 capability::POWEROFF_GRACE,
                 capability::FS_FREEZE,
                 capability::CLOCK,
+                capability::FS_TAR,
             ]
             .map(str::to_owned)
             .to_vec(),

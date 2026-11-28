@@ -55,6 +55,7 @@ whole test with sandboxes that boot faster.
 Prints one ok or FAIL line per check, and ends with PASS or FAIL.
 """
 
+import base64
 import glob
 import hashlib
 import json
@@ -500,8 +501,9 @@ def run_checks(tmp, home, enclo, env, start):
     same("ping answers with an empty result", server.request("ping")["result"], {})
 
     tools = server.request("tools/list")["result"]["tools"]
-    same("tools/list names the eight tools", [tool["name"] for tool in tools],
-         ["run", "create", "write_file", "read_file", "list", "remove", "stop", "shutdown"])
+    same("tools/list names the nine tools", [tool["name"] for tool in tools],
+         ["run", "create", "write_file", "read_file", "push", "list", "remove", "stop",
+          "shutdown"])
     sizes = tools[1]["inputSchema"]["properties"]
     check("the create schema states the largest sandbox this machine takes",
           isinstance(sizes["cpus"].get("maximum"), int) and sizes["cpus"]["maximum"] >= 1
@@ -582,7 +584,7 @@ def run_checks(tmp, home, enclo, env, start):
     unsized = start(ENCLO_MEMORY_MIB="lots")
     unsized.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
     check("with a default that is not a number the server still lists its tools",
-          len(unsized.request("tools/list")["result"]["tools"]) == 8)
+          len(unsized.request("tools/list")["result"]["tools"]) == 9)
     for tool, arguments in [("run", {"command": "true"}), ("create", {})]:
         holds(f"and {tool} fails by the name of the variable",
               unsized.refusal(tool, arguments),
@@ -888,6 +890,34 @@ def run_checks(tmp, home, enclo, env, start):
           r"stdout:\nserved\n.*no-server\n")
     check("on a new supervisor", vm_pid(home, session) not in (None, supervisor),
           f"{supervisor} then {vm_pid(home, session)}")
+
+    print("==> push and binary reads")
+    project = os.path.join(tmp, "project")
+    os.makedirs(os.path.join(project, "src"), exist_ok=True)
+    with open(os.path.join(project, ".gitignore"), "w") as handle:
+        handle.write("*.log\n")
+    with open(os.path.join(project, "src", "app.py"), "w") as handle:
+        handle.write("print('pushed')\n")
+    with open(os.path.join(project, "noise.log"), "w") as handle:
+        handle.write("left out\n")
+    every_byte = bytes(range(256)) * 64
+    with open(os.path.join(project, "blob.bin"), "wb") as handle:
+        handle.write(every_byte)
+    text = server.text("push", {"path": project})
+    holds("push copies a directory into the session's sandbox", text,
+          rf"^Pushed 3 files \(.*\), 1 directory from \S*/project to /root/project in "
+          rf"sandbox {session}\.")
+    holds("and says what .gitignore left out", text, r"1 path was left out by \.gitignore")
+    text = server.text("run", {"command": "cd /root/project && cat src/app.py && ls -A"})
+    holds("run sees the pushed files, and not the ignored one", text,
+          r"stdout:\nprint\('pushed'\)\n\.gitignore\nblob\.bin\nsrc\n$")
+    blocks, is_error = server.call("read_file", {"path": "/root/project/blob.bin",
+                                                 "encoding": "base64"})
+    check("read_file with base64 returns a binary file byte for byte",
+          not is_error and len(blocks) == 2 and base64.b64decode(blocks[1]) == every_byte,
+          blocks[0][:200])
+    holds("push refuses the home directory", server.refusal("push", {"path": os.path.expanduser("~")}),
+          r"too wide to push")
 
     print("==> the user's own sandboxes")
     theirs = cli("new").stdout.strip()

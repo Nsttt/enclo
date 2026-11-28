@@ -13,7 +13,9 @@
 //! so.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::io::{Cursor, Read};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
@@ -21,9 +23,11 @@ use anyhow::{Result, bail};
 use crate::error::{Code, coded, coded_retry};
 use crate::exec::{EndedBy, ExecResult, Offsets, Progress, Request, Status};
 use crate::id::{ALPHABET, SandboxId};
+use crate::ignore::Rules;
 use crate::output::cap_middle;
+use crate::push::{PushOptions, PushSummary};
 use crate::store::{self, CreateOptions, Info, Meta, State};
-use crate::tools::{Backend, Limits};
+use crate::tools::{Backend, Limits, PushJob};
 use crate::transfer;
 use crate::vm::Stopped;
 
@@ -63,8 +67,10 @@ pub struct Inner {
     pub conflicts: usize,
     /// Set to make `create` fail the way a missing install does.
     pub not_installed: bool,
-    /// Set to make a transfer never finish.
+    /// Set to make a transfer never finish, a push included.
     pub hang_transfers: bool,
+    /// The ends of pushes that never finish, kept so they stay open.
+    pub hung_pushes: Vec<mpsc::Sender<Result<PushSummary>>>,
     /// Set to make `list` panic, as a bug in a tool would.
     pub explode: bool,
     /// What the command line's `current` would mean: the user's own
@@ -389,6 +395,79 @@ impl Backend for Fake {
             seen();
         }
         Ok(targets)
+    }
+
+    /// Packs the directory with the real code, ignore rules included, and
+    /// unpacks the files into the sandbox's map under `dest`.
+    fn push(
+        &self,
+        id: &SandboxId,
+        dir: &Path,
+        dest: Option<&str>,
+        options: &PushOptions,
+        _deadline: Instant,
+    ) -> Result<PushJob> {
+        let dest = dest.map_or_else(|| crate::push::default_dest(dir), str::to_owned);
+        let mut rules = Rules::new(dir, &options.excludes, options.no_ignore);
+        let mut writer = enclo_tar::Writer::new(Vec::new());
+        let packed = enclo_tar::pack(
+            dir,
+            &mut |path, is_dir| !rules.is_ignored(path, is_dir),
+            false,
+            &mut writer,
+        )?;
+        let bytes = writer.finish()?;
+        let mut inner = self.lock();
+        if !inner.has(id.as_str()) {
+            bail!("sandbox {id} does not exist");
+        }
+        if !inner.up.iter().any(|up| up == id.as_str()) {
+            inner.up.push(id.to_string());
+        }
+        let number = 1 + inner
+            .execs
+            .iter()
+            .filter(|e| e.sandbox == id.as_str())
+            .count() as u64;
+        let (done_tx, done) = mpsc::channel();
+        let hang = inner.hang_transfers;
+        let files = inner.files.entry(id.to_string()).or_default();
+        let mut reader = enclo_tar::Reader::new(Cursor::new(bytes));
+        let mut summary = PushSummary {
+            dest: dest.clone(),
+            exec: number,
+            ignored: packed.ignored,
+            ..PushSummary::default()
+        };
+        while let Some(entry) = reader.next()? {
+            let mut data = Vec::new();
+            reader.data().read_to_end(&mut data)?;
+            match entry.kind {
+                enclo_tar::Kind::File => {
+                    let name = String::from_utf8_lossy(&entry.path);
+                    files.insert(format!("{dest}/{name}"), data);
+                    summary.files += 1;
+                    summary.bytes += entry.size;
+                }
+                enclo_tar::Kind::Dir => summary.dirs += 1,
+                enclo_tar::Kind::Symlink => summary.links += 1,
+                _ => summary.skipped += 1,
+            }
+        }
+        inner.execs.push(FakeExec {
+            sandbox: id.to_string(),
+            number,
+            request: Request::one(crate::exec::CommandSpec::shell("tar-in")),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            result: (!hang).then(|| result(id.as_str(), number, Status::Exited, 0)),
+        });
+        if hang {
+            inner.hung_pushes.push(done_tx);
+        } else {
+            let _ = done_tx.send(Ok(summary));
+        }
+        Ok(PushJob { exec: number, done })
     }
 
     fn shutdown(&self, id: &SandboxId) -> Result<Stopped> {

@@ -74,6 +74,7 @@ name = "enclo-agent"
 version = "0.1.0"
 dependencies = [
  "enclo-proto",
+ "enclo-tar",
  "libc",
 ]
 
@@ -84,6 +85,7 @@ dependencies = [
  "anyhow",
  "enclo-ctl",
  "enclo-proto",
+ "enclo-tar",
  "libc",
  "prost",
  "serde",
@@ -126,6 +128,13 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "enclo-tar"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

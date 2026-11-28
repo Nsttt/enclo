@@ -1,5 +1,5 @@
 //! The tools the MCP server offers: `run`, `create`, `write_file`,
-//! `read_file`, `list`, `remove`, `stop` and `shutdown`.
+//! `read_file`, `push`, `list`, `remove`, `stop` and `shutdown`.
 //!
 //! Each tool is a short function over the rest of the crate: `store` for the
 //! sandboxes, `exec` for commands, `transfer` for files. What this file adds
@@ -40,7 +40,8 @@
 //! a size and turned into text with invalid bytes replaced. A file's reply
 //! is parsed strictly. No id and no path is ever built from it.
 
-use std::sync::{Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,7 @@ use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Offsets, Progress, Req
 use crate::home::{Dist, Home};
 use crate::id::SandboxId;
 use crate::output::{Window, cap_middle};
+use crate::push::{PushOptions, PushSummary};
 use crate::store::{self, CreateOptions, Info, Meta};
 use crate::transfer;
 use crate::vm::{self, Stopped};
@@ -77,6 +79,12 @@ const BUSY_PAUSE: Duration = Duration::from_millis(50);
 /// How many commands the server remembers its place in. A sandbox keeps the
 /// files of its last 20, so this covers a dozen busy sandboxes.
 const MAX_TRACKED: usize = 256;
+
+/// A push under way: its exec, and how it ends when it does.
+pub struct PushJob {
+    pub exec: u64,
+    pub done: mpsc::Receiver<Result<PushSummary>>,
+}
 
 /// The largest sandbox the machine takes, and the size of one that asks for
 /// none.
@@ -119,6 +127,17 @@ pub trait Backend: Send + Sync {
     fn kill(&self, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>>;
     /// Powers the sandbox's VM off, its files kept.
     fn shutdown(&self, id: &SandboxId) -> Result<Stopped>;
+    /// Starts copying the host directory `dir` to `dest` in the sandbox, on
+    /// a thread of its own, and returns once the copy has its exec number.
+    /// The copy goes on whether or not anyone waits for `done`.
+    fn push(
+        &self,
+        id: &SandboxId,
+        dir: &Path,
+        dest: Option<&str>,
+        options: &PushOptions,
+        deadline: Instant,
+    ) -> Result<PushJob>;
 }
 
 /// The sandboxes of this machine, under `ENCLO_HOME`.
@@ -187,6 +206,60 @@ impl Backend for Local {
 
     fn kill(&self, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>> {
         exec::kill(&Local::home()?, id, exec)
+    }
+
+    fn push(
+        &self,
+        id: &SandboxId,
+        dir: &Path,
+        dest: Option<&str>,
+        options: &PushOptions,
+        deadline: Instant,
+    ) -> Result<PushJob> {
+        let home = Local::home()?;
+        let dist = Dist::find(&home)?;
+        let (started_tx, started) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let (id, dir, dest, options) = (
+            id.clone(),
+            dir.to_owned(),
+            dest.map(str::to_owned),
+            options.clone(),
+        );
+        thread::Builder::new()
+            .name("push".to_owned())
+            .spawn(move || {
+                let mut began = false;
+                let pushed = crate::push::push(
+                    &home,
+                    &dist,
+                    &id,
+                    &dir,
+                    dest.as_deref(),
+                    &options,
+                    deadline,
+                    &mut |exec| {
+                        began = true;
+                        let _ = started_tx.send(Ok(exec));
+                    },
+                );
+                match pushed {
+                    // Failed before it had a number: the caller is still
+                    // waiting for one.
+                    Err(err) if !began => {
+                        let _ = started_tx.send(Err(err));
+                    }
+                    pushed => {
+                        let _ = done_tx.send(pushed);
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("starting the push: {e}"))?;
+        match started.recv() {
+            Ok(Ok(exec)) => Ok(PushJob { exec, done }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(anyhow!("the push ended before it started")),
+        }
     }
 
     fn shutdown(&self, id: &SandboxId) -> Result<Stopped> {
@@ -463,6 +536,7 @@ impl<B: Backend> Tools<B> {
             "create" => self.create(&args),
             "write_file" => self.write_file(&args),
             "read_file" => self.read_file(&args),
+            "push" => self.push(&args),
             "list" => self.list(&args),
             "remove" => self.remove(&args),
             "stop" => self.stop(&args),
@@ -1015,11 +1089,19 @@ impl<B: Backend> Tools<B> {
     }
 
     fn read_file(&self, args: &Args) -> Result<Reply> {
-        args.allow(&["path", "sandbox", "max_bytes"])?;
+        args.allow(&["path", "sandbox", "max_bytes", "encoding"])?;
         let path = args.need_text("path")?;
         let max_bytes = args
             .number("max_bytes")?
             .unwrap_or(transfer::DEFAULT_READ_BYTES);
+        let base64 = match args.text("encoding")? {
+            None | Some("text") => false,
+            Some("base64") => true,
+            Some(other) => bail!(
+                "`encoding` is \"text\" or \"base64\", got {:?}",
+                shown(other)
+            ),
+        };
         let request = transfer::read_request(path, max_bytes)?;
 
         let (id, note) = self.target(args.text("sandbox")?)?;
@@ -1037,6 +1119,28 @@ impl<B: Backend> Tools<B> {
         let mut file = transfer::parse_read(&done.stdout, max_bytes)?;
         let size = file.size.max(file.bytes.len() as u64);
         let partial = (file.bytes.len() as u64) < size;
+        if base64 {
+            let mut head = note.map(|note| note + "\n").unwrap_or_default();
+            head.push_str(&format!("sandbox {id}: {path} is {size} bytes. "));
+            if file.bytes.is_empty() {
+                head.push_str("It is empty.");
+                return Ok(Reply::text(head));
+            }
+            head.push_str(&if partial {
+                format!(
+                    "Its first {} bytes follow, as base64. Ask for more with `max_bytes`, up \
+                     to {}.",
+                    file.bytes.len(),
+                    transfer::MAX_READ_BYTES
+                )
+            } else {
+                "They follow, as base64.".to_owned()
+            });
+            return Ok(Reply {
+                blocks: vec![head, crate::base64::encode(&file.bytes)],
+                is_error: false,
+            });
+        }
         let mut halved = false;
         if partial {
             // The cut may have landed inside a character. That is not a
@@ -1052,8 +1156,9 @@ impl<B: Backend> Tools<B> {
             Ok(text) if !text.contains('\0') => text,
             _ => {
                 head.push_str(&format!(
-                    "a binary file of {size} bytes, so its content is not shown. Look inside \
-                     with run and a tool such as xxd or strings."
+                    "a binary file of {size} bytes, so its content is not shown. Read it with \
+                     `encoding: \"base64\"`, or look inside with run and a tool such as xxd \
+                     or strings."
                 ));
                 return Ok(Reply::text(head));
             }
@@ -1097,6 +1202,135 @@ impl<B: Backend> Tools<B> {
             blocks: vec![head, text],
             is_error: false,
         })
+    }
+
+    /// Copies a host directory into a sandbox. The copy runs on a thread of
+    /// its own: a call that waits its time out leaves it going, tracked as
+    /// an exec that `run` waits for and `stop` cancels.
+    fn push(&self, args: &Args) -> Result<Reply> {
+        args.allow(&["path", "dest", "sandbox", "exclude"])?;
+        let path = args.need_text("path")?;
+        if !path.starts_with('/') {
+            bail!(
+                "`path` must be an absolute path of a directory on the user's machine, got {:?}",
+                shown(path)
+            );
+        }
+        let dir = std::fs::canonicalize(path)
+            .map_err(|e| anyhow!("{} on the user's machine: {e}", shown(path)))?;
+        if !dir.is_dir() {
+            bail!("{} is not a directory", dir.display());
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| std::fs::canonicalize(home).ok());
+        if dir == Path::new("/") || Some(&dir) == home.as_ref() {
+            bail!(
+                "{} is too wide to push. Name the directory of a project inside it",
+                dir.display()
+            );
+        }
+        let dest = args.text("dest")?;
+        if let Some(dest) = dest {
+            crate::push::check_guest_path(dest, "`dest`")?;
+        }
+        let excludes = match args.get("exclude") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str().map(str::to_owned).ok_or_else(|| {
+                        anyhow!("`exclude` is a list of patterns, each one a string")
+                    })
+                })
+                .collect::<Result<_>>()?,
+            Some(_) => bail!("`exclude` is a list of patterns, each one a string"),
+        };
+        let options = PushOptions {
+            excludes,
+            no_ignore: false,
+        };
+
+        let (id, note) = self.target(args.text("sandbox")?)?;
+        let deadline = Instant::now() + self.wait;
+        let job = self.backend.push(&id, &dir, dest, &options, deadline)?;
+        let shown_dest = dest.map_or_else(|| crate::push::default_dest(&dir), str::to_owned);
+        let mut text = note.map(|note| note + "\n").unwrap_or_default();
+        match job
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(Ok(done)) => {
+                let mut parts = vec![format!(
+                    "{} file{} ({})",
+                    done.files,
+                    if done.files == 1 { "" } else { "s" },
+                    human_bytes(done.bytes)
+                )];
+                if done.dirs > 0 {
+                    parts.push(format!(
+                        "{} director{}",
+                        done.dirs,
+                        if done.dirs == 1 { "y" } else { "ies" }
+                    ));
+                }
+                if done.links > 0 {
+                    parts.push(format!(
+                        "{} link{}",
+                        done.links,
+                        if done.links == 1 { "" } else { "s" }
+                    ));
+                }
+                text.push_str(&format!(
+                    "Pushed {} from {} to {} in sandbox {id}.",
+                    parts.join(", "),
+                    dir.display(),
+                    done.dest
+                ));
+                if done.ignored > 0 {
+                    text.push_str(&format!(
+                        " {} path{} left out by .gitignore or `exclude`.",
+                        done.ignored,
+                        if done.ignored == 1 { " was" } else { "s were" }
+                    ));
+                }
+                if done.skipped > 0 {
+                    text.push_str(&format!(
+                        " {} path{} skipped: devices, FIFOs or files that could not be read.",
+                        done.skipped,
+                        if done.skipped == 1 { " was" } else { "s were" }
+                    ));
+                }
+                Ok(Reply::text(text))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                let exec = job.exec;
+                {
+                    let mut state = self.state();
+                    if state.execs.len() >= MAX_TRACKED {
+                        let oldest = state.execs.iter().position(|t| t.finished);
+                        state.execs.remove(oldest.unwrap_or(0));
+                    }
+                    state.execs.push(Tracked {
+                        sandbox: id.clone(),
+                        exec,
+                        next: Offsets::default(),
+                        finished: false,
+                        waiting: false,
+                        ends: None,
+                    });
+                }
+                text.push_str(&format!(
+                    "sandbox {id}: still copying {} to {shown_dest} after {}, as exec {exec}. \
+                     Call run with sandbox \"{id}\" and exec_id {exec} to wait for it, or stop \
+                     with exec_id {exec} to cancel it. A cancelled push leaves only whole files.",
+                    dir.display(),
+                    seconds(self.wait.as_millis() as u64)
+                ));
+                Ok(Reply::text(text))
+            }
+        }
     }
 
     /// The sandboxes this server's tools made. A person's own are counted
@@ -1467,8 +1701,8 @@ pub fn definitions(limits: Limits) -> Value {
         {
             "name": "read_file",
             "title": "Read a file from a sandbox",
-            "description": "Read a text file from a sandbox. Returns the text, or only \
-                            the size when the file is binary.",
+            "description": "Read a file from a sandbox. Returns the text, or with \
+                            encoding \"base64\" the bytes of any file, binary included.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1484,11 +1718,54 @@ pub fn definitions(limits: Limits) -> Value {
                         "default": transfer::DEFAULT_READ_BYTES,
                         "description": "The most to return, counted from the start of the file.",
                     },
+                    "encoding": {
+                        "type": "string",
+                        "enum": ["text", "base64"],
+                        "default": "text",
+                        "description": "\"base64\" returns the bytes as base64, for a binary \
+                                        file.",
+                    },
                 },
                 "required": ["path"],
                 "additionalProperties": false,
             },
             "annotations": { "readOnlyHint": true },
+        },
+        {
+            "name": "push",
+            "title": "Copy a directory into a sandbox",
+            "description": format!(
+                "Copy a directory from the user's machine into a sandbox, merged over what \
+                 is there. What .gitignore leaves out is not copied, and .git is. Faster \
+                 than write_file for a project. A copy that takes longer than {wait} \
+                 seconds comes back with an exec_id: run with it waits, stop with it \
+                 cancels."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "The absolute path of the directory on the user's \
+                                        machine. Not / and not the home directory itself.",
+                    },
+                    "dest": {
+                        "type": "string",
+                        "description": "Where its contents go in the sandbox, absolute. \
+                                        Default /root/<name of the directory>.",
+                    },
+                    "sandbox": sandbox_property(),
+                    "exclude": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "More patterns to leave out, in .gitignore syntax, \
+                                        such as \"node_modules/\".",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
         },
         {
             "name": "list",
@@ -2812,6 +3089,129 @@ mod tests {
         }
     }
 
+    fn host_tree(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("enclo-tools-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(root.join("src/main.c"), "int main;\n").unwrap();
+        std::fs::write(root.join("debug.log"), "noise").unwrap();
+        std::fs::write(root.join("bytes"), (0..=255u8).collect::<Vec<u8>>()).unwrap();
+        root
+    }
+
+    #[test]
+    fn push_copies_a_tree_and_base64_reads_it_back_byte_for_byte() {
+        let tools = tools();
+        let root = host_tree("push");
+        let path = root.to_str().unwrap();
+        let text = ok(&tools, "push", json!({ "path": path }));
+        let name = root.file_name().unwrap().to_str().unwrap();
+        assert!(
+            text.contains("Pushed 3 files (")
+                && text.contains(&format!("to /root/{name} in sandbox {FIRST}")),
+            "{text}"
+        );
+        assert!(text.contains("1 path was left out by .gitignore"), "{text}");
+        let files = tools.backend.lock().files[FIRST].clone();
+        assert!(files.contains_key(&format!("/root/{name}/src/main.c")));
+        assert!(!files.contains_key(&format!("/root/{name}/debug.log")));
+
+        let reply = call(
+            &tools,
+            "read_file",
+            json!({ "path": format!("/root/{name}/bytes"), "encoding": "base64" }),
+        );
+        assert!(!reply.is_error, "{:?}", reply.blocks);
+        assert!(
+            reply.blocks[0].ends_with("is 256 bytes. They follow, as base64."),
+            "{:?}",
+            reply.blocks
+        );
+        assert_eq!(
+            crate::base64::decode(reply.blocks[1].as_bytes()).unwrap(),
+            (0..=255u8).collect::<Vec<u8>>()
+        );
+        // Read as text, a binary file names the way to read it.
+        let text = ok(
+            &tools,
+            "read_file",
+            json!({ "path": format!("/root/{name}/bytes") }),
+        );
+        assert!(text.contains("encoding: \"base64\""), "{text}");
+        let text = refused(
+            &tools,
+            "read_file",
+            json!({ "path": "/x", "encoding": "hex" }),
+        );
+        assert!(text.contains("`encoding` is"), "{text}");
+
+        // With a destination and more patterns.
+        ok(
+            &tools,
+            "push",
+            json!({ "path": path, "dest": "/srv/app", "exclude": ["src/"] }),
+        );
+        let files = tools.backend.lock().files[FIRST].clone();
+        assert!(files.contains_key("/srv/app/bytes"));
+        assert!(!files.contains_key("/srv/app/src/main.c"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn push_refuses_what_it_should_not_copy() {
+        let tools = tools();
+        let root = host_tree("guards");
+        let home = std::env::var("HOME").unwrap();
+        for (arguments, why) in [
+            (
+                json!({ "path": "relative/dir" }),
+                "must be an absolute path",
+            ),
+            (json!({ "path": "/" }), "too wide to push"),
+            (json!({ "path": home }), "too wide to push"),
+            (
+                json!({ "path": root.join("bytes").to_str().unwrap() }),
+                "is not a directory",
+            ),
+            (json!({ "path": "/no/such/dir/anywhere" }), "No such file"),
+            (
+                json!({ "path": root.to_str().unwrap(), "dest": "relative" }),
+                "must be an absolute path in the sandbox",
+            ),
+            (
+                json!({ "path": root.to_str().unwrap(), "exclude": "src/" }),
+                "`exclude` is a list",
+            ),
+            (
+                json!({ "path": root.to_str().unwrap(), "sandbox": "current" }),
+                "`current` does not name",
+            ),
+        ] {
+            let text = refused(&tools, "push", arguments.clone());
+            assert!(text.contains(why), "{arguments}: {text}");
+        }
+        // Nothing was made for a refused call.
+        assert!(tools.backend.lock().sandboxes.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_push_that_outlasts_its_call_is_waited_for_and_stopped_by_its_exec_id() {
+        let tools = tools();
+        let root = host_tree("slow");
+        tools.backend.lock().hang_transfers = true;
+        let text = ok(&tools, "push", json!({ "path": root.to_str().unwrap() }));
+        assert!(text.contains("still copying"), "{text}");
+        assert!(text.contains("exec_id 1"), "{text}");
+        let text = ok(&tools, "stop", json!({ "exec_id": 1 }));
+        assert!(
+            text.starts_with(&format!("Stopped exec 1 in {FIRST}")),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn no_description_says_what_a_sandbox_no_longer_does() {
         let text = definitions(LIMITS).to_string().to_lowercase();
@@ -2883,6 +3283,7 @@ mod tests {
                 "create",
                 "write_file",
                 "read_file",
+                "push",
                 "list",
                 "remove",
                 "stop",

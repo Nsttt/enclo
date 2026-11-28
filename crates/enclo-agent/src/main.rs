@@ -15,6 +15,8 @@
 mod exec;
 mod flow;
 #[cfg(target_os = "linux")]
+mod fs;
+#[cfg(target_os = "linux")]
 mod guest;
 mod mounts;
 #[cfg(target_os = "linux")]
@@ -23,18 +25,6 @@ mod reaper;
 mod sys;
 mod table;
 
-/// What `enclo-agent fs ...` exits with while it has no operation to run.
-#[cfg(target_os = "linux")]
-const EXIT_USAGE: i32 = 2;
-
-/// The agent started again as a helper for moving files, by `exec::spawn`
-/// for an `ExecStart` that names one. It has no operations yet.
-#[cfg(target_os = "linux")]
-fn fs_helper() -> ! {
-    eprintln!("enclo-agent: this build has no fs helper");
-    std::process::exit(EXIT_USAGE)
-}
-
 fn main() {
     #[cfg(target_os = "linux")]
     {
@@ -42,7 +32,8 @@ fn main() {
         // process that names `fs` is a helper started by `exec::spawn`.
         let helper = std::env::args_os().nth(1).is_some_and(|arg| arg == "fs");
         if helper && std::process::id() != 1 {
-            fs_helper();
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+            fs::helper(&args);
         }
         guest::run();
     }

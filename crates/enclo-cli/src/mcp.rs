@@ -98,8 +98,8 @@ It speaks JSON-RPC 2.0 on stdin and stdout, one message per line, and is
 started by the harness, not by hand. `enclo setup` registers it with Claude
 Code and Codex, and `enclo setup --print` shows the entry for any other.
 
-Its tools are run, create, write_file, read_file, list, remove, stop and
-shutdown. The sandboxes it creates are kept, and left running, when it
+Its tools are run, create, write_file, read_file, push, list, remove, stop
+and shutdown. The sandboxes it creates are kept, and left running, when it
 exits: `enclo ls` lists them and `enclo rm` removes them.
 ";
 
@@ -118,7 +118,9 @@ Leave `sandbox` out to use this session's sandbox, which is created on first use
 afterwards. \
 Install tools with `apk add`, for example `apk add git python3 build-base`. The system is musl, \
 so a binary built for glibc does not run as it is. Get code in with `git clone` after \
-`apk add git`, or with write_file. Docker and other container runtimes do not work inside a \
+`apk add git`, with write_file, or with push, which copies a directory from the user's machine \
+and leaves out what .gitignore does. read_file with `encoding: \"base64\"` reads a binary file. \
+Docker and other container runtimes do not work inside a \
 sandbox: start services directly. \
 A run call waits at most 45 seconds. A longer command comes back as still running with an \
 exec_id, and calling run again with that exec_id waits for more and returns the output since \
@@ -964,6 +966,7 @@ mod tests {
                 "create",
                 "write_file",
                 "read_file",
+                "push",
                 "list",
                 "remove",
                 "stop",

@@ -281,6 +281,26 @@ same "and every line after the input still comes back" "$(cat "$tmp/half.out")" 
 done"
 holds "with no kill in its record" "$(tail -1 "$tmp/half.err")" '"ended_by":null'
 
+echo "==> a tree through the tar helpers"
+# Made by the host's own tar and read back by it, so the helpers speak
+# tar and not only each other.
+mkdir -p "$tmp/tree/sub/empty"
+printf 'one\n' >"$tmp/tree/a"
+head -c 300000 /dev/urandom >"$tmp/tree/sub/b"
+chmod 755 "$tmp/tree/a"
+COPYFILE_DISABLE=1 tar -cf "$tmp/tree.tar" -C "$tmp/tree" a sub
+ctl stream --helper tar-in --timeout 60 -- /root/tree <"$tmp/tree.tar" >/dev/null 2>"$tmp/tarin.err"
+same "tar-in takes the host's archive" "$?" 0
+ctl stream --helper tar-out --timeout 60 -- /root/tree </dev/null >"$tmp/tree.out.tar" 2>"$tmp/tarout.err"
+same "tar-out sends it back" "$?" 0
+mkdir -p "$tmp/tree.back"
+tar -xf "$tmp/tree.out.tar" -C "$tmp/tree.back"
+same "and the host's tar reads the same tree out of it" \
+    "$(diff -r "$tmp/tree" "$tmp/tree.back" >/dev/null && echo same)" same
+same "with its modes" "$(stat -f %Lp "$tmp/tree.back/a" 2>/dev/null || stat -c %a "$tmp/tree.back/a")" 755
+ctl stream --helper tar-out --timeout 60 -- /root/nothing-here </dev/null >/dev/null 2>"$tmp/tarout.err"
+same "tar-out of a path that is not there exits 66" "$?" 66
+
 echo "==> a request's timeout is checked"
 for timeout in 0 86401 18446744073709551615; do
     out=$(ctl exec --timeout "$timeout" -- true)

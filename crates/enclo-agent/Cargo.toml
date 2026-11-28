@@ -11,4 +11,5 @@ publish.workspace = true
 enclo-proto.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+enclo-tar.workspace = true
 libc.workspace = true

@@ -20,6 +20,7 @@
 //! their own files untouched.
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -48,7 +49,10 @@ usage:
   enclo new [--cpus N] [--memory MIB] [--from ID] [--idle-timeout DUR]
             [--no-network]
   enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... COMMAND
-  enclo run [--cpus N] [--memory MIB] [--no-network] [--timeout SECS] COMMAND
+  enclo run [--cpus N] [--memory MIB] [--no-network] [--timeout SECS]
+            [--push DIR] COMMAND
+  enclo push ID DIR [DEST] [--exclude PATTERN]... [--no-ignore]
+  enclo pull ID PATH [DEST]
   enclo kill ID [EXEC | --all]
   enclo stop ID... | --all [--grace SECS]
   enclo ls
@@ -66,9 +70,12 @@ COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
 exec and run exit with the command's status, 124 if it timed out, and 125 if
 enclo failed or the sandbox went down. kill ends a running command and leaves
 the sandbox up; stop shuts it down cleanly and keeps its disk. run makes a
-sandbox, runs COMMAND and removes it. DUR is seconds or a number with s, m, h
-or d; 0 means never. A sandbox gets at most the host's cores as vCPUs and half
-its memory, and 2 vCPUs and 2048 MiB when it asks for no size. ENCLO_CPUS,
+sandbox, runs COMMAND and removes it; --push copies DIR in first and runs
+COMMAND there. push copies DIR's contents to DEST, /root/<name of DIR> by
+default, leaving out what .gitignore does. pull copies PATH to DEST, the
+current directory by default. DUR is seconds or a number with s, m, h or d;
+0 means never. A sandbox gets at most the host's cores as vCPUs and half its
+memory, and 2 vCPUs and 2048 MiB when it asks for no size. ENCLO_CPUS,
 ENCLO_MEMORY_MIB and ENCLO_IDLE_TIMEOUT_SECS change those defaults.
 Sandboxes live under $ENCLO_HOME, which defaults to ~/.enclo.
 ";
@@ -117,6 +124,22 @@ pub enum Invocation {
         no_network: bool,
         timeout_secs: Option<u64>,
         command: CommandLine,
+        /// A host directory to copy in first, and run the command in.
+        push: Option<String>,
+    },
+    /// Copies a host directory into a sandbox.
+    Push {
+        target: String,
+        dir: String,
+        dest: Option<String>,
+        excludes: Vec<String>,
+        no_ignore: bool,
+    },
+    /// Copies a path in a sandbox onto the host.
+    Pull {
+        target: String,
+        path: String,
+        dest: Option<String>,
     },
     Ls {
         json: bool,
@@ -332,14 +355,60 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             })
         }
         "run" => {
-            let scan = scan("run", rest, &["cpus", "memory", "timeout"], &["no-network"])?;
+            let scan = scan(
+                "run",
+                rest,
+                &["cpus", "memory", "timeout", "push"],
+                &["no-network"],
+            )?;
             Ok(Invocation::Run {
                 cpus: scan.number("cpus", "a number of vCPUs")?,
                 memory_mib: scan.number("memory", "a size in MiB")?,
                 no_network: scan.switch("no-network"),
                 timeout_secs: scan.number("timeout", "a number of seconds")?,
                 command: command_line("run", &scan, 0)?,
+                push: scan.value("push").map(str::to_owned),
             })
+        }
+        "push" => {
+            let scan = scan("push", rest, &["exclude"], &["no-ignore"])?;
+            let mut words = scan.positional.clone();
+            words.extend(scan.rest.iter().flatten().cloned());
+            let (target, dir, dest) = match words.as_slice() {
+                [target, dir] => (target.clone(), dir.clone(), None),
+                [target, dir, dest] => (target.clone(), dir.clone(), Some(dest.clone())),
+                _ => {
+                    return Err(
+                        "`enclo push` takes a sandbox id, a host directory and at most one \
+                         destination in the sandbox"
+                            .to_owned(),
+                    );
+                }
+            };
+            Ok(Invocation::Push {
+                target,
+                dir,
+                dest,
+                excludes: scan.all("exclude"),
+                no_ignore: scan.switch("no-ignore"),
+            })
+        }
+        "pull" => {
+            let scan = scan("pull", rest, &[], &[])?;
+            let mut words = scan.positional.clone();
+            words.extend(scan.rest.iter().flatten().cloned());
+            let (target, path, dest) = match words.as_slice() {
+                [target, path] => (target.clone(), path.clone(), None),
+                [target, path, dest] => (target.clone(), path.clone(), Some(dest.clone())),
+                _ => {
+                    return Err(
+                        "`enclo pull` takes a sandbox id, a path in the sandbox and at most \
+                         one destination on this machine"
+                            .to_owned(),
+                    );
+                }
+            };
+            Ok(Invocation::Pull { target, path, dest })
         }
         "ls" | "list" => {
             let scan = scan("ls", rest, &[], &["json"])?;
@@ -496,7 +565,16 @@ pub fn main(args: &[String]) -> ExitCode {
             no_network,
             timeout_secs,
             command,
-        } => run(cpus, memory_mib, no_network, timeout_secs, command),
+            push,
+        } => run(cpus, memory_mib, no_network, timeout_secs, command, push),
+        Invocation::Push {
+            target,
+            dir,
+            dest,
+            excludes,
+            no_ignore,
+        } => push_dir(&target, &dir, dest.as_deref(), excludes, no_ignore),
+        Invocation::Pull { target, path, dest } => pull_path(&target, &path, dest.as_deref()),
         Invocation::Ls { json } => ls(json),
         Invocation::Rm {
             targets,
@@ -625,10 +703,32 @@ fn run(
     no_network: bool,
     timeout_secs: Option<u64>,
     line: CommandLine,
+    push: Option<String>,
 ) -> Result<u8> {
     let home = Home::from_env()?;
     let dist = Dist::find(&home)?;
-    let command = command_spec(line, timeout_secs, None, Vec::new());
+    // Where the pushed directory lands, which is where the command runs.
+    let pushed = match &push {
+        Some(dir) => {
+            let dir = std::fs::canonicalize(dir)
+                .map_err(|e| coded(Code::NotFound, format!("{dir}: {e}")))?;
+            if !dir.is_dir() {
+                return Err(coded(
+                    Code::InvalidArgument,
+                    format!("--push needs a directory, and {} is not one", dir.display()),
+                ));
+            }
+            let dest = crate::push::default_dest(&dir);
+            Some((dir, dest))
+        }
+        None => None,
+    };
+    let command = command_spec(
+        line,
+        timeout_secs,
+        pushed.as_ref().map(|(_, dest)| dest.clone()),
+        Vec::new(),
+    );
     // Checked before the sandbox is made, so a bad timeout costs nothing.
     let request = Request::one(command.clone());
     request.check()?;
@@ -647,8 +747,24 @@ fn run(
     let meta = store::create(&home, &dist, &options)?;
     let id = SandboxId::parse(&meta.id)?;
 
+    let copied = match &pushed {
+        Some((dir, dest)) if !INTERRUPTED.load(Ordering::Relaxed) => crate::push::push(
+            &home,
+            &dist,
+            &id,
+            dir,
+            Some(dest),
+            &crate::push::PushOptions::default(),
+            Instant::now() + vm::START_WAIT,
+            &mut |_| {},
+        )
+        .map(|_| ()),
+        _ => Ok(()),
+    };
     let outcome = if INTERRUPTED.load(Ordering::Relaxed) {
         Ok(interrupted_status(&id, None))
+    } else if let Err(err) = copied {
+        Err(err)
     } else {
         match exec::start(&home, &dist, &id, &request) {
             Err(err) if err.is::<vm::Interrupted>() => Ok(interrupted_status(&id, None)),
@@ -662,6 +778,94 @@ fn run(
         eprintln!("enclo: the sandbox {id} was left behind: {err:#}");
     }
     outcome
+}
+
+fn push_dir(
+    target: &str,
+    dir: &str,
+    dest: Option<&str>,
+    excludes: Vec<String>,
+    no_ignore: bool,
+) -> Result<u8> {
+    let home = Home::from_env()?;
+    let dist = Dist::find(&home)?;
+    let id = store::resolve(&home, target)?;
+    let options = crate::push::PushOptions {
+        excludes,
+        no_ignore,
+    };
+    let done = crate::push::push(
+        &home,
+        &dist,
+        &id,
+        Path::new(dir),
+        dest,
+        &options,
+        Instant::now() + vm::START_WAIT,
+        &mut |_| {},
+    )?;
+    for (path, why) in done.host_skipped.iter().take(20) {
+        eprintln!("enclo: skipped {}: {why}", path.display());
+    }
+    println!(
+        "pushed {} to {} in {id}{}{}",
+        counted(done.files, done.dirs, done.links, done.bytes),
+        done.dest,
+        match done.ignored {
+            0 => String::new(),
+            n => format!(", {n} ignored"),
+        },
+        match done.skipped {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        },
+    );
+    Ok(0)
+}
+
+fn pull_path(target: &str, path: &str, dest: Option<&str>) -> Result<u8> {
+    let home = Home::from_env()?;
+    let dist = Dist::find(&home)?;
+    let id = store::resolve(&home, target)?;
+    catch_signals();
+    let done = crate::pull::pull(
+        &home,
+        &dist,
+        &id,
+        path,
+        Path::new(dest.unwrap_or(".")),
+        Instant::now() + vm::START_WAIT,
+    )?;
+    for (member, why) in done.skipped.iter().take(20) {
+        eprintln!("enclo: skipped {}: {why}", String::from_utf8_lossy(member));
+    }
+    println!(
+        "pulled {} from {path} in {id} to {}{}",
+        counted(done.files, done.dirs, done.links, done.bytes),
+        done.target.display(),
+        match done.skipped_count {
+            0 => String::new(),
+            n => format!(", {n} skipped"),
+        },
+    );
+    Ok(0)
+}
+
+/// "3 files (1.2M), 2 directories, 1 link", leaving out what is zero.
+fn counted(files: u64, dirs: u64, links: u64, bytes: u64) -> String {
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = vec![format!(
+        "{} ({})",
+        plural(files, "file", "files"),
+        human_bytes(bytes)
+    )];
+    if dirs > 0 {
+        parts.push(plural(dirs, "directory", "directories"));
+    }
+    if links > 0 {
+        parts.push(plural(links, "link", "links"));
+    }
+    parts.join(", ")
 }
 
 /// Which signal it was, for the exit status.
@@ -1164,6 +1368,7 @@ mod tests {
                 no_network: true,
                 timeout_secs: Some(9),
                 command: CommandLine::Shell("uname -a".to_owned()),
+                push: None,
             }
         );
         match parsed(&["run", "--", "uname", "-a"]) {

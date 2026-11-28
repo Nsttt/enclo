@@ -745,6 +745,129 @@ check "a flag wins over either variable" \
     test "$(printf '%s\n' "$out" | sed -n 1p)" = 2 -a "${kb:-0}" -gt 131072 -a "${kb:-0}" -le 262144
 same "and these left no sandbox behind either" "$("$enclo" ls --json | grep -c '"id":')" "$before"
 
+echo "==> push and pull"
+tree=$tmp/tree
+long=$(printf 'a%.0s' $(seq 1 60))/$(printf 'b%.0s' $(seq 1 60))/$(printf 'c%.0s' $(seq 1 55))
+mkdir -p "$tree/app/src" "$tree/app/empty" "$tree/app/.git" "$tree/app/logs" "$tree/app/$(dirname "$long")"
+printf 'target/\n*.log\n' >"$tree/app/.gitignore"
+printf '!keep.log\n' >"$tree/app/logs/.gitignore"
+echo keep >"$tree/app/logs/keep.log"
+echo drop >"$tree/app/logs/drop.log"
+echo drop >"$tree/app/top.log"
+mkdir -p "$tree/app/target" && echo build >"$tree/app/target/out"
+echo 'ref: refs/heads/main' >"$tree/app/.git/HEAD"
+printf '#!/bin/sh\necho ran\n' >"$tree/app/run.sh" && chmod 755 "$tree/app/run.sh"
+ln -s src/main.c "$tree/app/link"
+echo 'int main;' >"$tree/app/src/main.c"
+echo deep >"$tree/app/$long"
+python3 -I -c 'import sys; open(sys.argv[1], "wb").write(bytes(range(256)))' "$tree/app/bytes"
+head -c 73400320 /dev/urandom >"$tree/app/big"
+run "$enclo" push "$fork" "$tree/app"
+same "push succeeds" "$status" 0
+holds "and says what it sent and what it left out" "$out" "^pushed 9 files \(70\.0M\), 6 directories, 1 link to /root/app in $fork, 3 ignored\$"
+sums=$(cd "$tree/app" && shasum -a 256 bytes big run.sh "$long" | cut -c1-64 | tr '\n' ' ')
+run "$enclo" exec "$fork" "cd /root/app && sha256sum bytes big run.sh '$long' | cut -c1-64 | tr '\n' ' '"
+same "the files arrive byte for byte, the 70 MiB one and a ${#long}-byte path included" "$out" "$sums"
+run "$enclo" exec "$fork" "cd /root/app && stat -c %a run.sh && readlink link && test -d empty && test -f .git/HEAD && test -f logs/keep.log && echo present"
+same "with modes, the link, the empty directory, .git and a re-included file" "$(echo $out)" "755 src/main.c present"
+run "$enclo" exec "$fork" "cd /root/app && ls top.log logs/drop.log target 2>&1 | grep -c 'No such file'"
+same "what .gitignore leaves out is not there" "$out" 3
+run "$enclo" push "$fork" "$tree/app" /root/noext --exclude .git --exclude big
+run "$enclo" exec "$fork" "test -e /root/noext/.git || test -e /root/noext/big || echo absent"
+same "--exclude leaves out .git and a file" "$out" absent
+
+mkdir -p "$tmp/pulled"
+run "$enclo" pull "$fork" /root/app "$tmp/pulled"
+same "pull succeeds" "$status" 0
+diffs=$(diff -r "$tree/app" "$tmp/pulled/app" 2>&1 | grep -v -e '^Only in .*: top.log$' -e '^Only in .*: drop.log$' -e '^Only in .*: target$')
+same "pull brings back the same tree, less what was never pushed" "$diffs" ""
+same "with the executable bit" "$(stat -f %Lp "$tmp/pulled/app/run.sh" 2>/dev/null || stat -c %a "$tmp/pulled/app/run.sh")" 755
+run "$enclo" pull "$fork" /root/app/bytes "$tmp/renamed.bin"
+check "a file pulled to a new name is the same file" cmp -s "$tmp/renamed.bin" "$tree/app/bytes"
+mkdir -p "$tmp/into"
+run "$enclo" pull "$fork" /root/app/bytes "$tmp/into"
+check "and one pulled into a directory lands inside it" cmp -s "$tmp/into/bytes" "$tree/app/bytes"
+"$enclo" exec "$fork" "echo extra > /root/app/extra" >/dev/null
+echo mine >"$tmp/pulled/app/mine"
+run "$enclo" pull "$fork" /root/app "$tmp/pulled"
+same "a pull into an existing directory merges" "$(cat "$tmp/pulled/app/extra" "$tmp/pulled/app/mine")" "extra
+mine"
+mkdir -p "$tmp/conflict/bytes"
+run "$enclo" pull "$fork" /root/app/bytes "$tmp/conflict"
+holds "a directory where a file goes is refused" "$err" "conflict/bytes is a directory, and bytes is not"
+run "$enclo" pull "$fork" /nowhere "$tmp"
+same "a path that is not there fails" "$status" 1
+holds "and says so" "$err" "/nowhere does not exist in sandbox $fork"
+
+"$enclo" exec "$fork" "mkdir -p /root/hostile && ln -s /etc /root/hostile/evil && ln -s ../../.. /root/hostile/up && echo fine > /root/hostile/ok" >/dev/null
+mkdir -p "$tmp/catch/dest" "$tmp/catch/sibling"
+run "$enclo" pull "$fork" /root/hostile "$tmp/catch/dest"
+same "a pull with links that point out succeeds" "$status" 0
+holds "and names the links it skipped" "$err" "skipped evil: it is a link that points outside"
+same "nothing lands outside the destination" "$(ls "$tmp/catch/sibling" | wc -l | tr -d ' ')$(ls "$tmp/catch" | tr '\n' ' ')" "0dest sibling "
+same "and the rest arrives" "$(ls "$tmp/catch/dest/hostile")" ok
+
+"$enclo" exec "$fork" "rm -rf /root/app" >/dev/null
+"$enclo" push "$fork" "$tree/app" >/dev/null 2>&1 &
+pusher=$!
+sleep 0.15
+kill -9 "$pusher" 2>/dev/null
+wait "$pusher" 2>/dev/null
+running_after=
+for _ in $(seq 1 50); do
+    running_after=$("$enclo" ls --json | python3 -I -c "import json,sys; print([s['commands'] for s in json.load(sys.stdin) if s['id']=='$fork'][0])")
+    [ "$running_after" = 0 ] && break
+    sleep 0.1
+done
+same "a push killed halfway leaves no command running" "$running_after" 0
+run "$enclo" exec "$fork" "find /root/app -name '.enclo-tmp-*' | wc -l"
+same "and no half-written file" "$(echo $out)" 0
+"$enclo" push "$fork" "$tree/app" >/dev/null
+run "$enclo" exec "$fork" "cd /root/app && sha256sum bytes big run.sh '$long' | cut -c1-64 | tr '\n' ' '"
+same "the same push again makes the tree whole" "$out" "$sums"
+
+# The pull may finish before the signal lands. Either way the destination
+# is whole or absent, and no staging directory is left.
+"$enclo" pull "$fork" /root/app "$tmp/killed" >/dev/null 2>&1 &
+puller=$!
+sleep 0.05
+kill -INT "$puller" 2>/dev/null
+wait "$puller"
+if [ $? = 0 ]; then
+    check "a pull that finished before its interrupt is whole" cmp -s "$tmp/killed/big" "$tree/app/big"
+else
+    check "an interrupted pull leaves no destination" test ! -e "$tmp/killed"
+fi
+same "and no staging directory" "$(ls -a "$tmp" | grep -c '^\.enclo-pull-')" 0
+rm -rf "$tmp/killed"
+"$enclo" pull "$fork" /root/app "$tmp/killed" >/dev/null 2>&1 &
+puller=$!
+sleep 0.05
+kill -9 "$puller" 2>/dev/null
+wait "$puller" 2>/dev/null
+"$enclo" pull "$fork" /root/app/bytes "$tmp/swept.bin" >/dev/null
+same "a staging directory left by a killed pull is swept by the next one" \
+    "$(ls -a "$tmp" | grep -c '^\.enclo-pull-')" 0
+
+run "$enclo" exec "$fork" "rm -rf /root/noext; fallocate -l \$(( \$(df -k / | tail -1 | awk '{print \$4}') - 20000 ))k /root/fill"
+run "$enclo" push "$fork" "$tree/app" /root/again
+same "a push into a full disk fails" "$status" 1
+holds "and says the disk is full" "$err" "the sandbox's disk is full"
+"$enclo" exec "$fork" "rm -f /root/fill; rm -rf /root/again" >/dev/null
+
+bare=$("$enclo" new)
+"$enclo" exec "$bare" "rm -f /bin/busybox" >/dev/null 2>&1
+run "$enclo" push "$bare" "$tree/app/src"
+same "push works in a sandbox without busybox" "$status" 0
+run "$enclo" pull "$bare" /root/src/main.c "$tmp/from-bare.c"
+check "and so does pull" cmp -s "$tmp/from-bare.c" "$tree/app/src/main.c"
+"$enclo" rm --force "$bare" >/dev/null
+
+before=$("$enclo" ls --json | grep -c '"id":')
+run "$enclo" run --push "$tree/app/src" "pwd; ls"
+same "run --push runs the command in the pushed directory" "$(echo $out)" "/root/src main.c"
+same "and leaves no sandbox" "$("$enclo" ls --json | grep -c '"id":')" "$before"
+
 echo "==> a home that other users can write to"
 open=$tmp/open
 mkdir -p "$open/sandboxes"
