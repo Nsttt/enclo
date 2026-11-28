@@ -1,27 +1,27 @@
 //! `enclo-shim`: the host side of one sandbox, as two processes.
 //!
-//! Milestone 0 scope: this is the spike from the roadmap. It boots one VM
-//! from three block devices, runs the spec's commands through the agent,
-//! powers the guest off, and exits. There is no daemon, no control socket, no
-//! confinement, and no policy beyond the egress mode. It exists to answer the
-//! roadmap's questions about libkrun, and it writes its measurements to
-//! `report.json` in the run directory.
+//! It boots one VM from three block devices and runs commands in it through
+//! the agent. There is no daemon: each sandbox that is up has its own pair
+//! of processes, and nothing listens anywhere but on two Unix sockets in
+//! the sandbox's own directory.
 //!
-//! The `enclo` command builds on `run`: it writes a spec with one command,
-//! names files for that command's output, and reads the report to learn how
-//! the command ended. The report says for each command whether it exited,
-//! was killed by a signal, timed out or never ran.
+//! The subcommands, two of them because of how libkrun ends a process:
 //!
-//! Two subcommands, because of how libkrun ends a process:
-//!
-//! - `enclo-shim run <spec>` is the supervisor. It owns the agent socket and
-//!   the session on it, the network stack and the console, starts `vm` as
-//!   its child, and writes the report. It is what a caller starts, signals
-//!   and waits for.
+//! - `enclo-shim serve [--lock-fd N] <spec>` is the supervisor of a sandbox
+//!   that stays up. It owns the agent socket and the session on it, the
+//!   network stack and the console, starts `vm` as its child, takes
+//!   commands over `ctl.sock` and runs them side by side, and shuts the VM
+//!   down when it is told to or has been idle too long. This is what the
+//!   `enclo` command starts.
+//! - `enclo-shim run <spec>` is the same supervisor for one run: it boots,
+//!   runs the spec's commands in order, powers off and writes `report.json`
+//!   in the run directory. The tests and the benchmarks use it.
 //! - `enclo-shim vm <spec>` links libkrun and becomes the VM, and holds
 //!   nothing else. libkrun ends it with `_exit` when the guest stops, with
 //!   status 0 whatever happened inside the guest, so its exit status says
 //!   little. Only the supervisor starts it: see `vm.rs`.
+//! - `enclo-shim ctl <run_dir> ...` talks to a serving supervisor by hand.
+//!   See `client.rs`.
 //!
 //! `run` exits with 0 when every command succeeded, 1 when one did not or
 //! the shim itself failed, 2 for a usage error, and 3 when the guest shut
@@ -50,10 +50,16 @@ macro_rules! say {
     }};
 }
 
+mod client;
 mod console;
+mod ctl;
+mod jobs;
+mod mux;
 mod session;
 mod spec;
+mod state;
 mod supervisor;
+mod timers;
 mod vm;
 
 use std::env;
@@ -76,6 +82,12 @@ pub const CONSOLE_PIPE: &str = "console.pipe";
 pub const ENTER_MARK: &str = "enter.mark";
 pub const REPORT: &str = "report.json";
 
+const USAGE: &str = "usage: enclo-shim run <spec.json>
+       enclo-shim serve [--lock-fd N] <spec.json>
+       enclo-shim ctl <run_dir> status | exec [--timeout SECS] [--detach] -- ARGV...
+                      | wait EXEC | kill [EXEC] | shutdown [--grace MS]
+                      | stream [--helper NAME] -- ARGS... | freeze MS";
+
 const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 /// The guest stopped by itself before the run was over.
@@ -90,6 +102,32 @@ fn main() -> ExitCode {
                 supervisor::one_shot(start, Path::new(spec), &launcher, &Deadlines::default())
             })
         }
+        [_, command, rest @ ..] if command == "serve" => {
+            let (lock_fd, spec) = match rest {
+                [spec] => (None, spec),
+                [flag, fd, spec] if flag == "--lock-fd" => match fd.parse() {
+                    Ok(fd) => (Some(fd), spec),
+                    Err(_) => {
+                        say!("enclo-shim serve: --lock-fd takes a descriptor number\n{USAGE}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                },
+                _ => {
+                    say!("{USAGE}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            };
+            VmLauncher::this_executable().and_then(|launcher| {
+                supervisor::serve(
+                    start,
+                    Path::new(spec),
+                    lock_fd,
+                    &launcher,
+                    &Deadlines::default(),
+                )
+            })
+        }
+        [_, command, rest @ ..] if command == "ctl" => return client::main(rest),
         [_, command, spec] if command == "vm" => match vm::Inherited::from_env() {
             // On success this never returns: libkrun ends the process.
             Ok(inherited) => vm::run(Path::new(spec), inherited, Deadlines::default().orphan)
@@ -100,7 +138,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            say!("usage: enclo-shim run <spec.json>");
+            say!("{USAGE}");
             return ExitCode::from(EXIT_USAGE);
         }
     };

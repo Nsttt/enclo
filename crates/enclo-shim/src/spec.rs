@@ -1,13 +1,13 @@
-//! The spec file: what one run of the shim boots and executes.
+//! The spec file: what one boot of the shim starts, and what it does then.
 //!
-//! Milestone 0 scope: this is a hand-written file for a spike, not the spec
-//! the daemon will write. It names the commands to run because there is no
-//! daemon yet to send them.
+//! A spec with a `serve` table is for `enclo-shim serve`: it names the
+//! sandbox's lock, its exec directories and its timeouts, and no commands,
+//! since those come over the control socket. A spec without one is for
+//! `enclo-shim run`, which runs the spec's own `exec` list and stops. The
+//! hand-written specs of the tests and benchmarks are of that kind.
 //!
-//! The `enclo` command writes one of these for every command it runs. The
-//! fields it needs and the hand-written files leave out are the output files
-//! of an exec entry, `output_limit_bytes` and `stop_on_failure`. All of them
-//! are optional, so a spec from before they existed means what it always did.
+//! Every field added since the first spec is optional, so a spec from
+//! before it existed means what it always did.
 
 use std::fs;
 use std::net::Ipv4Addr;
@@ -52,6 +52,59 @@ pub struct Spec {
     /// of a hand-written spec are independent probes.
     #[serde(default)]
     pub stop_on_failure: bool,
+    /// Present for `enclo-shim serve`, which keeps the VM up and takes its
+    /// commands over the control socket. A spec with it names no `exec`.
+    pub serve: Option<ServeSpec>,
+}
+
+/// What a supervisor that stays up needs to know about its sandbox.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeSpec {
+    /// The sandbox's id, which every record names.
+    pub sandbox: String,
+    /// Where each exec gets a numbered directory.
+    pub execs_dir: PathBuf,
+    /// The sandbox's lock. The supervisor holds it for as long as it runs.
+    pub lock_file: PathBuf,
+    /// An empty file whose modification time is the last use.
+    pub used_file: PathBuf,
+    /// How long the VM stays up with nothing running. Zero means for ever.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// The most execs and streams that run at once.
+    #[serde(default = "default_max_execs")]
+    pub max_execs: usize,
+    /// How many finished exec directories are kept.
+    #[serde(default = "default_keep_execs")]
+    pub keep_execs: usize,
+    /// Between SIGTERM and SIGKILL for a command whose time is up.
+    #[serde(default = "default_kill_grace_ms")]
+    pub kill_grace_ms: u64,
+    /// The free space on the host volume below which no exec starts. Half
+    /// of it shuts the VM down.
+    #[serde(default = "default_min_free_bytes")]
+    pub min_free_bytes: u64,
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    900
+}
+
+fn default_max_execs() -> usize {
+    32
+}
+
+fn default_keep_execs() -> usize {
+    20
+}
+
+fn default_kill_grace_ms() -> u64 {
+    5000
+}
+
+fn default_min_free_bytes() -> u64 {
+    64 << 20
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,6 +207,15 @@ impl Spec {
                 *file = base.join(&*file);
             }
         }
+        if let Some(serve) = &mut spec.serve {
+            for file in [
+                &mut serve.execs_dir,
+                &mut serve.lock_file,
+                &mut serve.used_file,
+            ] {
+                *file = base.join(&*file);
+            }
+        }
 
         spec.validate()?;
         Ok(spec)
@@ -168,6 +230,17 @@ impl Spec {
         }
         if self.hostname.is_empty() || self.hostname.len() > 63 {
             bail!("hostname must be 1 to 63 bytes");
+        }
+        if let Some(serve) = &self.serve {
+            if !self.exec.is_empty() {
+                bail!("a spec with a serve table runs no exec of its own");
+            }
+            if serve.sandbox.is_empty() {
+                bail!("serve.sandbox names no sandbox");
+            }
+            if serve.max_execs == 0 {
+                bail!("serve.max_execs must be at least 1");
+            }
         }
         for (index, exec) in self.exec.iter().enumerate() {
             if exec.argv.is_empty() {
@@ -336,6 +409,40 @@ mod tests {
         assert_eq!(spec.output_limit_bytes, None);
         assert!(!spec.stop_on_failure);
         assert!(spec.exec[0].stdout_file.is_none() && spec.exec[0].stderr_file.is_none());
+    }
+
+    const SERVE: &str = r#", "serve": { "sandbox": "sb_k3m9x2pq", "execs_dir": "execs",
+        "lock_file": "/abs/lock", "used_file": "used" }"#;
+
+    #[test]
+    fn a_serve_table_fills_in_its_defaults_and_resolves_its_paths() {
+        let fixture = Fixture::new("serve", SERVE);
+        let spec = fixture.load().unwrap();
+        let base = fixture.dir.canonicalize().unwrap();
+        let serve = spec.serve.unwrap();
+        assert_eq!(serve.sandbox, "sb_k3m9x2pq");
+        assert_eq!(serve.execs_dir, base.join("execs"));
+        assert_eq!(serve.lock_file, PathBuf::from("/abs/lock"));
+        assert_eq!(serve.used_file, base.join("used"));
+        assert_eq!(
+            (serve.idle_timeout_secs, serve.max_execs, serve.keep_execs),
+            (900, 32, 20)
+        );
+        assert_eq!(
+            (serve.kill_grace_ms, serve.min_free_bytes),
+            (5000, 64 << 20)
+        );
+        assert!(Fixture::new("noserve", "").load().unwrap().serve.is_none());
+    }
+
+    #[test]
+    fn a_serve_spec_runs_no_exec_of_its_own() {
+        let extra = format!(r#"{SERVE}, "exec": [{{ "argv": ["true"] }}]"#);
+        let err = Fixture::new("serve-exec", &extra).load().unwrap_err();
+        assert!(format!("{err:#}").contains("no exec"), "{err:#}");
+        let extra = SERVE.replace(r#""used" }"#, r#""used", "idle": 3 }"#);
+        let err = Fixture::new("serve-unknown", &extra).load().unwrap_err();
+        assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
     }
 
     #[test]

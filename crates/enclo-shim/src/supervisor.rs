@@ -16,31 +16,53 @@
 //! off first, and a supervisor that is killed leaves an agent that sees its
 //! connection close and unmounts by itself.
 //!
-//! What this file leaves out: a VM that stays up between commands. `run`
-//! boots, runs the spec's commands, powers off and reports.
+//! The supervisor runs in one of two modes, on one engine: the
+//! multiplexer of `mux.rs` over the agent link, and the command ladder of
+//! `jobs.rs`.
+//!
+//! - `run` boots, runs the spec's commands one after the other, powers off
+//!   and writes `report.json`. See [`one_shot`].
+//! - `serve` boots and stays up. It takes commands over `ctl.sock`, runs
+//!   them side by side, and shuts down when it is told to, when it has been
+//!   idle for its timeout, or when something outside ends the VM. See
+//!   [`serve`].
 
 use std::env;
-use std::ffi::OsString;
-use std::fs;
+use std::ffi::{CString, OsString};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddrV4;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use enclo_ctl::{LastShutdown, NetCounters, Reason, ShutdownReply, VmPhase, VmState, files};
 use enclo_net::{Egress, StackConfig, StatsSnapshot};
-use enclo_proto::Bye;
+use enclo_proto::{Bye, ExecStart};
 use serde_json::json;
 
 use crate::console;
-use crate::session::{self, Boot, ExecResult, Flag, Outcome, Session};
-use crate::spec::{EgressSpec, Spec};
+use crate::ctl;
+use crate::jobs::{
+    self, Ask, Config, End, Facts, Jobs, Ladder, Ran, Why, finalise_lost, next_exec_number,
+    run_command,
+};
+use crate::mux::{Mux, Out};
+use crate::session::{self, Boot, ExecResult, Flag, Outcome, Session, Sink, Target};
+use crate::spec::{EgressSpec, ServeSpec, Spec};
+use crate::state;
+use crate::timers::{self, Timer};
 use crate::vm::{LIFELINE_ENV, NET_ENV};
 use crate::{
     AGENT_SOCKET, CONSOLE_LOG, CONSOLE_PIPE, ENTER_MARK, EXIT_GUEST_STOPPED, REPORT,
@@ -75,6 +97,20 @@ pub struct Deadlines {
     /// For the guest to stop by itself once the supervisor is gone. The VM
     /// process counts this one, since by then nobody else can.
     pub orphan: Duration,
+    /// Between SIGTERM and SIGKILL for a command of `run` whose time is up
+    /// or whose run was asked to stop. A serving supervisor takes its own
+    /// from the spec.
+    pub kill_grace: Duration,
+    /// For a command that was sent SIGKILL to be reported gone, before a
+    /// serving supervisor gives up on it.
+    pub give_up: Duration,
+    /// For the VM process to end when no bye came.
+    pub stop_without_bye: Duration,
+    /// For the power-off of an agent that once failed to take a frame in
+    /// time, on top of the grace.
+    pub poweroff_unhealthy: Duration,
+    /// Between two looks of the timer of a serving supervisor.
+    pub tick: Duration,
 }
 
 impl Default for Deadlines {
@@ -84,6 +120,11 @@ impl Default for Deadlines {
             poweroff: Duration::from_secs(20),
             stop: Duration::from_secs(10),
             orphan: Duration::from_secs(30),
+            kill_grace: Duration::from_secs(5),
+            give_up: Duration::from_secs(10),
+            stop_without_bye: Duration::from_secs(2),
+            poweroff_unhealthy: Duration::from_secs(5),
+            tick: timers::TICK,
         }
     }
 }
@@ -135,11 +176,16 @@ struct Launched {
 /// Every descriptor this process opens is closed by an exec. The two are
 /// let through in the child, between the fork and the exec, so that no
 /// other child of this process could ever get them.
+///
+/// `lock` is the sandbox's lock, passed the same way: the VM process holds
+/// it too, so the lock stays held until the last of the two is gone, and a
+/// second VM can never boot on the same disk while this one still runs.
 fn launch(
     launcher: &VmLauncher,
     spec_path: &Path,
     origin: Option<&Path>,
     net: Option<OwnedFd>,
+    lock: Option<RawFd>,
 ) -> Result<Launched> {
     let (theirs, ours) = session::pipe().context("creating the lifeline")?;
     let mut command = (launcher.build)(spec_path);
@@ -156,6 +202,7 @@ fn launch(
     let passed = [
         Some(theirs.as_raw_fd()),
         net.as_ref().map(AsRawFd::as_raw_fd),
+        lock,
     ];
     // SAFETY: the closure runs in the forked child before the exec. It
     // calls fcntl, sigemptyset and sigprocmask, which are all safe there,
@@ -206,8 +253,8 @@ impl Exit {
 
 impl Vm {
     /// Starts the thread that waits for the child. When the child ends it
-    /// records the status and raises `gone`.
-    fn watch(child: Child, gone: Arc<Flag>) -> Result<Vm> {
+    /// records the status, raises `gone` and runs `ended`.
+    fn watch(child: Child, gone: Arc<Flag>, ended: impl FnOnce() + Send + 'static) -> Result<Vm> {
         let pid = child.id() as libc::pid_t;
         let exit = Arc::new(Exit {
             status: Mutex::new(None),
@@ -219,7 +266,10 @@ impl Vm {
         };
         let spawned = thread::Builder::new()
             .name("child".to_owned())
-            .spawn(move || collect(pid, &exit, &gone));
+            .spawn(move || {
+                collect(pid, &exit, &gone);
+                ended();
+            });
         if let Err(err) = spawned {
             // Nothing would ever wait for the child, so it must not stay.
             // SAFETY: kill and waitpid take no pointers that outlive them.
@@ -358,6 +408,22 @@ fn wait_for_stop_signals(
     set: libc::sigset_t,
     stop: Arc<Flag>,
 ) -> io::Result<thread::JoinHandle<()>> {
+    on_stop_signals(set, move |name| {
+        if stop.is_raised() {
+            // Already on the way down, and no faster for asking.
+            return;
+        }
+        say!("enclo-shim: got {name}, so the run ends here and the guest powers off");
+        stop.raise();
+    })
+}
+
+/// Starts the `signals` thread, which waits for one of `set` and calls
+/// `taken` with its name each time one comes.
+fn on_stop_signals(
+    set: libc::sigset_t,
+    taken: impl Fn(&'static str) + Send + 'static,
+) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("signals".to_owned())
         .spawn(move || {
@@ -368,18 +434,12 @@ fn wait_for_stop_signals(
                 if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
                     continue;
                 }
-                if stop.is_raised() {
-                    // Already on the way down, and no faster for asking.
-                    continue;
-                }
-                let name = match signal {
+                taken(match signal {
                     libc::SIGTERM => "SIGTERM",
                     libc::SIGINT => "SIGINT",
                     libc::SIGHUP => "SIGHUP",
                     _ => "a signal",
-                };
-                say!("enclo-shim: got {name}, so the run ends here and the guest powers off");
-                stop.raise();
+                });
             }
         })
 }
@@ -516,15 +576,14 @@ fn supervise(
     let (stack, net_link) = network(spec)?.unzip();
 
     let gone = Arc::new(Flag::new().context("creating the flag for the VM's end")?);
-    let launched = launch(launcher, setting.spec_path, setting.origin, net_link)?;
+    let launched = launch(launcher, setting.spec_path, setting.origin, net_link, None)?;
     let _lifeline = launched.lifeline;
-    let vm = Vm::watch(launched.child, Arc::clone(&gone))?;
+    let vm = Vm::watch(launched.child, Arc::clone(&gone), || {})?;
 
     let boot = Boot::new(
         spec.boot_timeout_secs
             .map_or(deadlines.boot, Duration::from_secs),
         Some(gone),
-        Some(Arc::clone(&setting.stop)),
     );
     let run = Run {
         spec,
@@ -662,9 +721,23 @@ impl Run<'_> {
             error,
             connected: true,
         };
-        let mut session = match Session::greet(link, spec, boot) {
+        let session = match Session::greet(link, spec, boot) {
             Ok(session) => session,
             Err(error) => return broken(error),
+        };
+
+        let mux = match Mux::start(session, || {}) {
+            Ok(mux) => mux,
+            Err(error) => return broken(error),
+        };
+        // On every way out of here, the agent's cue to stop the guest if it
+        // was not told to already.
+        let _closing = Closing(&mux);
+        let ladder = Ladder {
+            kill_grace: self.deadlines.kill_grace,
+            // The wait after SIGKILL is the grace once more, as it always
+            // was for `run`.
+            give_up: self.deadlines.kill_grace,
         };
 
         let mut results = Vec::new();
@@ -673,11 +746,44 @@ impl Run<'_> {
         while next < spec.exec.len() && !stop.is_raised() {
             let exec = &spec.exec[next];
             next += 1;
-            // Stream zero is control, so execs count from one.
-            let result = match session.exec(next as u32, exec, spec.output_limit_bytes) {
-                Ok(result) => result,
-                Err(error) => return broken(error),
+            let limit = spec.output_limit_bytes;
+            let stdout = Sink::open(exec.stdout_file.as_deref(), Target::Stdout, limit);
+            let stderr = Sink::open(exec.stderr_file.as_deref(), Target::Stderr, limit);
+            let (stream, route) = mux.open(Out::Sink(stdout), stderr, None);
+            let start = ExecStart {
+                argv: exec.argv.clone(),
+                env: exec.env.clone(),
+                cwd: exec.cwd.clone(),
+                ..ExecStart::default()
             };
+            let mut asked = false;
+            let ran = run_command(
+                &mux,
+                stream,
+                &route,
+                start,
+                Duration::from_secs(exec.timeout_secs),
+                &ladder,
+                &mut || {
+                    // A run asked to stop ends the command in progress the
+                    // way a timeout does, and its result is what the
+                    // signal made of it.
+                    if !asked && stop.is_raised() {
+                        asked = true;
+                        return Some(Ask {
+                            signal: libc::SIGTERM,
+                            grace: ladder.kill_grace,
+                        });
+                    }
+                    None
+                },
+            );
+            let ran = match ran {
+                Ok(ran) if ran.link_ended => return broken(mux.end_error()),
+                Ok(ran) => ran,
+                Err(error) => return broken(anyhow::Error::new(error).context("sending exec")),
+            };
+            let result = exec_result(&exec.argv, &ran);
             match (result.outcome, result.code) {
                 (Outcome::TimedOut, _) => say!(
                     "enclo-shim: {:?} timed out after {}s",
@@ -709,7 +815,7 @@ impl Run<'_> {
 
         let patience =
             self.deadlines.poweroff + Duration::from_millis(self.setting.grace_ms.into());
-        let bye = match session.poweroff(self.setting.grace_ms, patience) {
+        let bye = match mux.poweroff(self.setting.grace_ms, patience) {
             Ok(bye) => {
                 if !bye.detail.is_empty() {
                     say!(
@@ -735,7 +841,7 @@ impl Run<'_> {
             }
         };
         Ended::Finished {
-            report: self.report(&session, &results, net, all_ok),
+            report: self.report(&mux, &results, net, all_ok),
             all_ok,
             bye,
         }
@@ -756,7 +862,7 @@ impl Run<'_> {
 
     fn report(
         &self,
-        session: &Session,
+        session: &Mux,
         results: &[ExecResult],
         net: Option<StatsSnapshot>,
         all_ok: bool,
@@ -828,6 +934,43 @@ impl Run<'_> {
     }
 }
 
+/// Closes the agent's connection when it goes out of scope.
+struct Closing<'a>(&'a Mux);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// What the report says of one command of `run`.
+fn exec_result(argv: &[String], ran: &Ran) -> ExecResult {
+    let (outcome, code, signal) = match (&ran.exit, ran.why) {
+        (_, Some(Why::Timeout)) => (Outcome::TimedOut, None, 0),
+        (Some(exit), _) if exit.signal != 0 => (Outcome::Signaled, Some(exit.code), exit.signal),
+        (Some(exit), _) => (Outcome::Exited, Some(exit.code), 0),
+        // Asked to stop, and it outlived both signals: what the power-off
+        // makes of it next is SIGKILL.
+        (None, _) => (Outcome::Signaled, Some(128 + libc::SIGKILL), libc::SIGKILL),
+    };
+    ExecResult {
+        argv: session::shown_argv(argv),
+        outcome,
+        code,
+        signal,
+        // The guest's own figure, which a command that timed out never got.
+        guest_duration: match (outcome, &ran.exit) {
+            (Outcome::TimedOut, _) | (_, None) => Duration::ZERO,
+            (_, Some(exit)) => Duration::from_nanos(exit.duration_ns),
+        },
+        host_duration: ran.host,
+        stdout_bytes: ran.stdout_seen,
+        stderr_bytes: ran.stderr_seen,
+        stdout_truncated: ran.stdout_truncated,
+        stderr_truncated: ran.stderr_truncated,
+    }
+}
+
 /// The word the report has for how the guest's disk was left.
 fn shutdown_name(bye: &Bye) -> &'static str {
     if bye.clean { "clean" } else { "unclean" }
@@ -862,6 +1005,520 @@ fn summarize(report: &serde_json::Value) {
     );
 }
 
+/// How long the connections waiting for the shutdown's reply get to write
+/// it before the process ends.
+const REPLY_PATIENCE: Duration = Duration::from_secs(1);
+
+/// What a test learns of a serving supervisor once it is up.
+#[cfg(test)]
+pub struct Observer {
+    pub jobs: Arc<Jobs>,
+    /// The `signals` thread, as the number `std` gives it: a pthread_t is a
+    /// pointer on some hosts, and a pointer cannot cross to another thread.
+    pub signals: Option<u64>,
+}
+
+/// Where a serving supervisor runs, apart from what its spec says.
+struct ServeSetting<'a> {
+    start: Instant,
+    spec_path: &'a Path,
+    /// As in [`Setting`]: empty once the process has moved into it.
+    dir: &'a Path,
+    origin: Option<&'a Path>,
+    /// The sandbox's lock, held for as long as this process lives.
+    lock: RawFd,
+    /// The stop signals, blocked, for the `signals` thread to wait for.
+    signals: Option<libc::sigset_t>,
+    /// `shim.log`, when this process's stderr is that file.
+    log: Option<PathBuf>,
+    #[cfg(test)]
+    observer: Option<Sender<Observer>>,
+}
+
+/// Takes the sandbox's lock: the descriptor the starter passed, once it is
+/// shown to be that file and locked, or the file itself.
+///
+/// The lock is what says a VM runs on this disk. A supervisor that could
+/// not show it holds it must not boot.
+fn adopt_lock(fd: Option<RawFd>, path: &Path) -> Result<OwnedFd> {
+    let lock = match fd {
+        Some(fd) => {
+            // SAFETY: `stat` is a plain C struct that fstat fills in, and
+            // all-zero bytes are a valid value of it.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: fstat writes to the struct and keeps no pointer.
+            if fd < 3 || unsafe { libc::fstat(fd, &mut stat) } != 0 {
+                bail!("--lock-fd {fd} is not an open descriptor this process was given");
+            }
+            let named = fs::metadata(path)
+                .with_context(|| format!("looking at the lock file {}", path.display()))?;
+            if (stat.st_dev as u64, stat.st_ino as u64) != (named.dev(), named.ino()) {
+                bail!("--lock-fd {fd} is not the lock file {}", path.display());
+            }
+            // SAFETY: the descriptor is open and is the lock file, and the
+            // starter handed it to this process to keep.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        }
+        None => OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening the lock file {}", path.display()))?
+            .into(),
+    };
+    // Taking a lock this open file holds already succeeds, so this also
+    // checks what the starter passed.
+    // SAFETY: flock takes no pointers.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            bail!("the sandbox is in use: another process holds its lock");
+        }
+        return Err(err).context("locking the sandbox");
+    }
+    // Close-on-exec from here on, and passed to the VM process on purpose.
+    // SAFETY: fcntl on a descriptor this function owns, with no pointers.
+    if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error()).context("setting up the lock");
+    }
+    Ok(lock)
+}
+
+/// The free space on the volume that holds `path`, for a process that is
+/// not root.
+fn free_space(path: &Path) -> io::Result<u64> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: `statvfs` is a plain C struct that the call fills in, and
+    // all-zero bytes are a valid value of it.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a valid C string and the struct is ours.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+/// The `serve` subcommand: boots the VM and keeps it up, taking commands
+/// over the control socket, until something ends it. See section 7 of the
+/// design for what does.
+///
+/// It exits with 0 once the shutdown is done, whatever its reason, and
+/// with 1 when the VM did not boot.
+pub fn serve(
+    start: Instant,
+    spec_path: &Path,
+    lock_fd: Option<RawFd>,
+    launcher: &VmLauncher,
+    deadlines: &Deadlines,
+) -> Result<ExitCode> {
+    let signals = block_stop_signals().context("blocking the stop signals")?;
+    abort_on_panic();
+    // Everything this process creates is its owner's alone: the sockets,
+    // the records, the output of commands.
+    // SAFETY: umask takes a mode and cannot fail.
+    unsafe { libc::umask(0o077) };
+
+    let spec = Spec::load(spec_path)?;
+    let Some(serve_spec) = &spec.serve else {
+        bail!(
+            "{} has no serve table, so it is a spec for `enclo-shim run`",
+            spec_path.display()
+        );
+    };
+    let lock = adopt_lock(lock_fd, &serve_spec.lock_file)?;
+    let origin = env::current_dir().ok();
+    fs::create_dir_all(&spec.run_dir)
+        .with_context(|| format!("creating {}", spec.run_dir.display()))?;
+    // As in `one_shot`: the sockets are bound by their names alone.
+    env::set_current_dir(&spec.run_dir)
+        .with_context(|| format!("entering {}", spec.run_dir.display()))?;
+    let setting = ServeSetting {
+        start,
+        spec_path,
+        dir: Path::new(""),
+        origin: origin.as_deref(),
+        lock: lock.as_raw_fd(),
+        signals: Some(signals),
+        log: Some(spec.run_dir.join(files::SHIM_LOG)),
+        #[cfg(test)]
+        observer: None,
+    };
+    serve_in(&spec, serve_spec, &setting, launcher, deadlines)
+}
+
+/// The state file as it stands.
+fn vm_state(jobs: &Jobs, phase: VmPhase, spec_path: &Path, ready_unix_ms: Option<u64>) -> VmState {
+    let facts = jobs.facts();
+    VmState {
+        v: 1,
+        state: phase,
+        pid: facts.pid,
+        vm_pid: facts.vm_pid,
+        // SAFETY: getpgrp takes nothing and cannot fail.
+        pgid: unsafe { libc::getpgrp() } as u32,
+        started_unix_ms: facts.started_unix_ms,
+        ready_unix_ms,
+        boot_ms: facts.boot_ms,
+        shim_version: env!("CARGO_PKG_VERSION").to_owned(),
+        agent_version: facts.agent_version,
+        ctl_protocol: enclo_ctl::CTL_PROTOCOL,
+        idle_timeout_secs: jobs.config.idle_timeout.as_secs(),
+        spec: spec_path.display().to_string(),
+    }
+}
+
+fn net_counters(stats: StatsSnapshot) -> NetCounters {
+    NetCounters {
+        frames_from_guest: stats.frames_from_guest,
+        frames_to_guest: stats.frames_to_guest,
+        bytes_from_guest: stats.bytes_from_guest,
+        bytes_to_guest: stats.bytes_to_guest,
+        tcp_accepted: stats.tcp_accepted,
+        tcp_denied: stats.tcp_denied,
+        tcp_dial_failed: stats.tcp_dial_failed,
+        tcp_bytes_up: stats.tcp_bytes_up,
+        tcp_bytes_down: stats.tcp_bytes_down,
+        dns_queries: stats.dns_queries,
+        dns_answers: stats.dns_answers,
+        dns_dropped: stats.dns_dropped,
+    }
+}
+
+/// What the shutdown found out.
+struct Down {
+    reason: Reason,
+    reply: ShutdownReply,
+}
+
+/// The serving supervisor from its sockets to its exit. `serve` is this
+/// plus what only the real process does: the signal mask, the panic hook,
+/// the umask, the lock and the move into the run directory.
+fn serve_in(
+    spec: &Spec,
+    serve_spec: &ServeSpec,
+    setting: &ServeSetting,
+    launcher: &VmLauncher,
+    deadlines: &Deadlines,
+) -> Result<ExitCode> {
+    let file = |name: &str| setting.dir.join(name);
+    let started_unix_ms = jobs::now_unix_ms();
+
+    // Both sockets before the boot: the agent dials as soon as it starts,
+    // and a client may ask for the status while the VM boots.
+    remove_stale(&file(AGENT_SOCKET), "a stale agent socket")?;
+    let agent_listener =
+        UnixListener::bind(file(AGENT_SOCKET)).context("binding the agent socket")?;
+    fs::set_permissions(file(AGENT_SOCKET), fs::Permissions::from_mode(0o600))
+        .context("making the agent socket private")?;
+    let ctl_listener = ctl::bind(setting.dir)?;
+
+    let execs_dir = serve_spec.execs_dir.clone();
+    let config = Config {
+        sandbox: serve_spec.sandbox.clone(),
+        execs_dir: execs_dir.clone(),
+        used_file: serve_spec.used_file.clone(),
+        max_execs: serve_spec.max_execs,
+        keep_execs: serve_spec.keep_execs,
+        kill_grace: Duration::from_millis(serve_spec.kill_grace_ms),
+        give_up: deadlines.give_up,
+        min_free_bytes: serve_spec.min_free_bytes,
+        idle_timeout: Duration::from_secs(serve_spec.idle_timeout_secs),
+        prune_age: Duration::from_secs(600),
+    };
+    let facts = Facts {
+        pid: std::process::id(),
+        started_unix_ms,
+        ..Facts::default()
+    };
+    let space_of = execs_dir.clone();
+    let space_fallback = spec.run_dir.clone();
+    let jobs = Jobs::new(
+        config,
+        next_exec_number(&execs_dir),
+        facts,
+        Arc::new(Instant::now),
+        Box::new(move || free_space(&space_of).or_else(|_| free_space(&space_fallback))),
+    );
+    ctl::start(ctl_listener, Arc::clone(&jobs)).context("starting the control socket")?;
+
+    let signals = match setting.signals {
+        Some(set) => {
+            let jobs = Arc::clone(&jobs);
+            let thread = on_stop_signals(set, move |name| {
+                if jobs.end().is_none() {
+                    say!("enclo-shim: got {name}, so the VM is shut down");
+                }
+                jobs.request_shutdown(Reason::Signal, POWEROFF_GRACE_MS);
+            })
+            .context("starting the signals thread")?;
+            Some(thread)
+        }
+        None => None,
+    };
+    #[cfg(test)]
+    if let Some(observer) = &setting.observer {
+        use std::os::unix::thread::JoinHandleExt;
+        // A number on this host and a pointer on others.
+        #[allow(clippy::unnecessary_cast)]
+        let _ = observer.send(Observer {
+            jobs: Arc::clone(&jobs),
+            signals: signals.as_ref().map(|t| t.as_pthread_t() as u64),
+        });
+    }
+    drop(signals);
+
+    let write_state = |phase, ready| {
+        if let Err(e) = state::write_vm_state(
+            setting.dir,
+            &vm_state(&jobs, phase, setting.spec_path, ready),
+        ) {
+            say!("enclo-shim: writing {}: {e}", files::VM_STATE);
+        }
+    };
+    write_state(VmPhase::Booting, None);
+
+    remove_stale(&file(ENTER_MARK), "the previous run's mark")?;
+    let capture = console::capture(&file(CONSOLE_PIPE), &file(CONSOLE_LOG))
+        .context("setting up the guest console")?;
+    let (stack, net_link) = network(spec)?.unzip();
+    let gone = Arc::new(Flag::new().context("creating the flag for the VM's end")?);
+    let launched = launch(
+        launcher,
+        setting.spec_path,
+        setting.origin,
+        net_link,
+        Some(setting.lock),
+    )?;
+    let _lifeline = launched.lifeline;
+    let vm = {
+        let jobs = Arc::clone(&jobs);
+        Vm::watch(launched.child, Arc::clone(&gone), move || {
+            jobs.request_shutdown(Reason::VmDied, 0);
+        })?
+    };
+    jobs.set_vm_pid(vm.pid as u32);
+    write_state(VmPhase::Booting, None);
+    timers::start(
+        Timer::new(Arc::clone(&jobs), Some(setting.lock), setting.log.clone()),
+        deadlines.tick,
+    )
+    .context("starting the timer")?;
+
+    let boot = Boot::new(
+        spec.boot_timeout_secs
+            .map_or(deadlines.boot, Duration::from_secs),
+        Some(gone),
+    );
+    let greeted = Session::accept(&agent_listener, &boot)
+        .map_err(|error| (error, false))
+        .and_then(|link| Session::greet(link, spec, &boot).map_err(|error| (error, true)));
+    let session = match greeted {
+        Ok(session) => session,
+        Err((error, connected)) => {
+            return boot_failed(&jobs, &vm, setting, deadlines, &capture, error, connected);
+        }
+    };
+    let mux = {
+        let jobs = Arc::clone(&jobs);
+        // The link ending while the VM serves is the guest going down. What
+        // it was is decided once the VM process has ended.
+        Mux::start(session, move || jobs.request_shutdown(Reason::Guest, 0))?
+    };
+
+    // What the last VM left behind: its commands that never got a result,
+    // and the files of 0.1.0 that nothing reads any more.
+    let lost = finalise_lost(&execs_dir, &serve_spec.sandbox);
+    if lost > 0 {
+        say!("enclo-shim: {lost} commands of an earlier boot were recorded as lost");
+    }
+    if let Some(sandbox_dir) = spec.run_dir.parent() {
+        let _ = state::remove(&sandbox_dir.join("runner.pid"));
+    }
+    let _ = state::remove(&file(REPORT));
+    let boot_ms = millis(mux.marks.ready - setting.start);
+    jobs.serving(Arc::clone(&mux), boot_ms);
+    write_state(VmPhase::Running, Some(jobs::now_unix_ms()));
+    jobs.touch_used();
+    say!("enclo-shim: the sandbox is up after {boot_ms} ms");
+
+    let end = jobs.wait_end();
+    let down = shut_down(&jobs, &mux, &vm, end, deadlines, &write_state);
+    let last = LastShutdown {
+        v: 1,
+        reason: down.reason,
+        clean: down.reply.clean,
+        forced: down.reply.forced,
+        detail: down.reply.detail.clone(),
+        started_unix_ms,
+        ended_unix_ms: jobs::now_unix_ms(),
+        uptime_ms: setting.start.elapsed().as_millis() as u64,
+        boot_ms: Some(boot_ms),
+        execs_total: jobs.execs_total(),
+        net: stack.as_ref().map(|s| net_counters(s.stats())),
+    };
+    finish(&jobs, setting, &last, down.reply);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The shutdown routine, from the request to the VM process's end. It runs
+/// once, on the main thread, whoever asked for it.
+fn shut_down(
+    jobs: &Jobs,
+    mux: &Mux,
+    vm: &Vm,
+    end: End,
+    deadlines: &Deadlines,
+    write_state: &dyn Fn(VmPhase, Option<u64>),
+) -> Down {
+    write_state(VmPhase::Stopping, None);
+    let mut problems = Vec::new();
+    let mut bye = None;
+    let link_up = !mux.ended();
+    if link_up {
+        // A frozen disk cannot be unmounted. The agent thaws first too,
+        // and this one is for the holder's sake: it learns the freeze is
+        // over.
+        if jobs.thaw_for_shutdown()
+            && let Err(e) = mux.thaw()
+        {
+            problems.push(format!("thawing the disk: {e:#}"));
+        }
+        let extra = if mux.unhealthy() {
+            deadlines.poweroff_unhealthy
+        } else {
+            deadlines.poweroff
+        };
+        let patience = Duration::from_millis(end.grace_ms.into()) + extra;
+        match mux.poweroff(end.grace_ms, patience) {
+            Ok(said) => bye = Some(said),
+            Err(e) => problems.push(format!("{e:#}")),
+        }
+    }
+    mux.close();
+    let patience = if bye.is_some() || !link_up {
+        deadlines.stop
+    } else {
+        deadlines.stop.min(deadlines.stop_without_bye)
+    };
+    let status = vm.wait(patience);
+    let forced = status.is_none();
+    if forced {
+        say!(
+            "enclo-shim: the VM process did not end within {}s, so it is killed",
+            patience.as_secs_f64()
+        );
+        vm.kill();
+    }
+    // Each running job has its exit, or sees the link closed, and writes
+    // its record now.
+    if !jobs.wait_idle(Duration::from_secs(5)) {
+        say!("enclo-shim: some commands did not write their records in time");
+    }
+    let reason = match end.reason {
+        // Nobody asked: the guest went down by itself, or its process died.
+        Reason::Guest | Reason::VmDied => match status {
+            Some(status) if status.success() => Reason::Guest,
+            _ => Reason::VmDied,
+        },
+        reason => reason,
+    };
+    if let Some(bye) = &bye
+        && !bye.detail.is_empty()
+    {
+        problems.insert(0, session::printable(&bye.detail));
+    }
+    Down {
+        reason,
+        reply: ShutdownReply {
+            clean: bye.as_ref().is_some_and(|b| b.clean),
+            forced,
+            detail: problems.join("; "),
+        },
+    }
+}
+
+/// The last steps of every way a serving supervisor ends: the record of
+/// the end, the files that only mean something while the VM is up, and
+/// the reply to whoever asked for the shutdown.
+fn finish(jobs: &Jobs, setting: &ServeSetting, last: &LastShutdown, reply: ShutdownReply) {
+    let file = |name: &str| setting.dir.join(name);
+    jobs.touch_used();
+    // A sandbox that was removed has nowhere to write to. That is not
+    // worth a word.
+    if let Err(e) = state::write_last(setting.dir, last)
+        && last.reason != Reason::Removed
+    {
+        say!("enclo-shim: writing {}: {e}", files::LAST_SHUTDOWN);
+    }
+    for name in [
+        files::CTL_SOCKET,
+        AGENT_SOCKET,
+        files::VM_STATE,
+        CONSOLE_PIPE,
+    ] {
+        let _ = state::remove(&file(name));
+    }
+    say!(
+        "enclo-shim: the sandbox is down, reason {}, {}",
+        last.reason.as_str(),
+        if reply.clean { "clean" } else { "not clean" }
+    );
+    jobs.gone(reply);
+    let deadline = Instant::now() + REPLY_PATIENCE;
+    while jobs.repliers.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A boot that failed: the waiters are told why in this process's own
+/// words, never the guest console's, and the VM is ended.
+fn boot_failed(
+    jobs: &Jobs,
+    vm: &Vm,
+    setting: &ServeSetting,
+    deadlines: &Deadlines,
+    capture: &console::Capture,
+    error: anyhow::Error,
+    connected: bool,
+) -> Result<ExitCode> {
+    say!("enclo-shim: {error:#}");
+    jobs.boot_failed(format!("the sandbox did not boot: {error:#}"));
+    // A guest that got as far as its agent may have the disk mounted, and
+    // unmounts it now that the connection is gone. See `supervise`.
+    let patience = if connected || session::went_away(&error) {
+        deadlines.stop
+    } else {
+        Duration::ZERO
+    };
+    let status = vm.wait(patience);
+    if status.is_none() {
+        vm.kill();
+    }
+    capture.settle();
+    print_console_tail(&setting.dir.join(CONSOLE_LOG));
+    let facts = jobs.facts();
+    let reply = ShutdownReply {
+        clean: false,
+        forced: status.is_none(),
+        detail: format!("{error:#}"),
+    };
+    let last = LastShutdown {
+        v: 1,
+        reason: Reason::BootFailed,
+        clean: false,
+        forced: reply.forced,
+        detail: reply.detail.clone(),
+        started_unix_ms: facts.started_unix_ms,
+        ended_unix_ms: jobs::now_unix_ms(),
+        uptime_ms: setting.start.elapsed().as_millis() as u64,
+        boot_ms: None,
+        execs_total: 0,
+        net: None,
+    };
+    finish(jobs, setting, &last, reply);
+    Ok(ExitCode::from(1))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -885,6 +1542,11 @@ mod tests {
             poweroff: Duration::from_millis(300),
             stop: Duration::from_millis(300),
             orphan: Duration::from_millis(300),
+            kill_grace: Duration::from_millis(150),
+            give_up: Duration::from_millis(300),
+            stop_without_bye: Duration::from_millis(300),
+            poweroff_unhealthy: Duration::from_millis(300),
+            tick: Duration::from_millis(20),
         }
     }
 
@@ -1442,6 +2104,595 @@ mod tests {
         while !stop.is_raised() {
             assert!(Instant::now() < deadline, "the stop flag was never raised");
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    mod serving {
+        use std::sync::mpsc::channel;
+
+        use enclo_ctl::{ExecRecord, Status};
+        use serde_json::Value;
+
+        use super::*;
+        use crate::jobs::tests::{AgentLog, AgentOptions, play_agent};
+
+        /// A sandbox directory for a serving supervisor, with its run
+        /// directory, lock and execs inside it. Under /tmp, so the sockets'
+        /// paths fit.
+        fn serve_dir(name: &str, serve_extra: &str) -> PathBuf {
+            let dir = PathBuf::from(format!("/tmp/enclo-sv-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("execs")).unwrap();
+            for image in ["system", "root", "disk", "lock"] {
+                fs::write(dir.join(image), b"").unwrap();
+            }
+            let text = format!(
+                r#"{{ "system_image": "system", "root_image": "root", "writable_disk": "disk",
+                      "run_dir": "{dir}/run",
+                      "serve": {{ "sandbox": "sb_k3m9x2pq", "execs_dir": "{dir}/execs",
+                                  "lock_file": "{dir}/lock", "used_file": "{dir}/used",
+                                  "kill_grace_ms": 150 {serve_extra} }} }}"#,
+                dir = dir.display()
+            );
+            fs::write(dir.join("spec.json"), text).unwrap();
+            dir
+        }
+
+        struct Served {
+            dir: PathBuf,
+            jobs: Arc<Jobs>,
+            signals: Option<u64>,
+            run: Option<thread::JoinHandle<Result<ExitCode>>>,
+            log: Option<Arc<AgentLog>>,
+            _lock: OwnedFd,
+        }
+
+        impl Served {
+            fn ended(&mut self) -> ExitCode {
+                self.run
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap()
+                    .expect("the supervisor failed")
+            }
+
+            fn last(&self) -> LastShutdown {
+                state::read_json(&run(&self.dir).join(files::LAST_SHUTDOWN)).expect("no last.json")
+            }
+
+            fn record(&self, exec: u64) -> ExecRecord {
+                let path = self
+                    .dir
+                    .join("execs")
+                    .join(exec.to_string())
+                    .join(files::RESULT);
+                state::read_json(&path).expect("no result.json")
+            }
+
+            fn serving(&self) {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self.jobs.phase() != jobs::Phase::Serving {
+                    assert!(Instant::now() < deadline, "never served");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        impl Drop for Served {
+            fn drop(&mut self) {
+                if let Some(run) = self.run.take() {
+                    self.jobs.request_shutdown(Reason::Stop, 0);
+                    let _ = run.join();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// The run directory of the sandbox directory `dir`.
+        fn run(dir: &Path) -> PathBuf {
+            dir.join("run")
+        }
+
+        /// Starts a serving supervisor on `dir` with `script` for the VM
+        /// process, and a stand-in agent with `agent` when it is given.
+        fn start(dir: &Path, script: &'static str, agent: Option<AgentOptions>) -> Served {
+            let spec_path = dir.join("spec.json");
+            let lock = adopt_lock(None, &dir.join("lock")).unwrap();
+            let lock_fd = lock.as_raw_fd();
+            let (tx, rx) = channel();
+            fs::create_dir_all(run(dir)).unwrap();
+            let serving = {
+                let dir = dir.to_owned();
+                thread::spawn(move || {
+                    let blocked = block_stop_signals().unwrap();
+                    let spec = Spec::load(&spec_path).unwrap();
+                    let shown = dir.clone();
+                    let launcher = VmLauncher::new(move |_| {
+                        let mut command = Command::new("/bin/sh");
+                        command.arg("-c").arg(script).arg("sh").arg(&shown);
+                        command
+                    });
+                    let run_dir = run(&dir);
+                    let setting = ServeSetting {
+                        start: Instant::now(),
+                        spec_path: &spec_path,
+                        dir: &run_dir,
+                        origin: None,
+                        lock: lock_fd,
+                        signals: Some(blocked),
+                        log: None,
+                        observer: Some(tx),
+                    };
+                    let served = serve_in(
+                        &spec,
+                        spec.serve.as_ref().unwrap(),
+                        &setting,
+                        &launcher,
+                        &deadlines(),
+                    );
+                    // SAFETY: the set came from `block_stop_signals`, and the
+                    // call keeps no pointer to it.
+                    unsafe {
+                        libc::pthread_sigmask(libc::SIG_UNBLOCK, &blocked, std::ptr::null_mut())
+                    };
+                    served
+                })
+            };
+            let observer = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let log = agent.map(|options| {
+                let stream = dial(&run(dir).join(AGENT_SOCKET));
+                play_agent(stream, true, options).0
+            });
+            Served {
+                dir: dir.to_owned(),
+                jobs: observer.jobs,
+                signals: observer.signals,
+                run: Some(serving),
+                log,
+                _lock: lock,
+            }
+        }
+
+        fn dial(socket: &Path) -> UnixStream {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match UnixStream::connect(socket) {
+                    Ok(stream) => return stream,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    Err(e) => panic!("{} never listened: {e}", socket.display()),
+                }
+            }
+        }
+
+        /// The stand-in agent's own way of stopping the VM process.
+        fn stops_vm(dir: &Path) -> AgentOptions {
+            let stop = dir.join("stop");
+            AgentOptions {
+                after_bye: Some(Arc::new(move || {
+                    let _ = fs::write(&stop, b"");
+                })),
+                ..AgentOptions::default()
+            }
+        }
+
+        /// Sends one request on a new connection and reads its reply.
+        fn ask(dir: &Path, request: Value) -> (UnixStream, Value) {
+            let mut conn = dial(&run(dir).join(files::CTL_SOCKET));
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            enclo_ctl::write_json(&mut conn, &request).unwrap();
+            let reply = next(&mut conn);
+            (conn, reply)
+        }
+
+        fn next(conn: &mut UnixStream) -> Value {
+            loop {
+                match enclo_ctl::read_frame(conn).unwrap() {
+                    enclo_ctl::Frame::Json(value) => return value,
+                    enclo_ctl::Frame::Data { .. } => {}
+                    enclo_ctl::Frame::Eof => panic!("the connection closed"),
+                }
+            }
+        }
+
+        fn exec(argv: &[&str]) -> Value {
+            json!({"v": 1, "op": "exec", "commands": [{"argv": argv, "timeout_secs": 10}]})
+        }
+
+        /// Whether the run directory of `dir` has nothing called `name`.
+        fn gone(dir: &Path, name: &str) -> bool {
+            !run(dir).join(name).exists()
+        }
+
+        #[test]
+        fn execs_run_side_by_side_and_a_shutdown_is_clean_and_tidy() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("serve", "");
+            let mut served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+
+            let (_, status) = ask(&dir, json!({"v": 1, "op": "status"}));
+            assert_eq!(status["ok"], true);
+            assert_eq!(status["state"], "running");
+            assert_eq!(status["sandbox"], "sb_k3m9x2pq");
+            let state: VmState = state::read_json(&run(&dir).join(files::VM_STATE)).unwrap();
+            assert_eq!(state.state, VmPhase::Running);
+            assert_eq!(state.vm_pid, Some(pid_in(&dir) as u32));
+
+            let (mut slow, first) = ask(&dir, exec(&["sleep", "400"]));
+            assert_eq!(first["ok"], true);
+            assert_eq!(first["exec"], 1);
+            assert!(first["boot_ms"].is_f64(), "{first}");
+            let started = Instant::now();
+            let (mut quick, second) = ask(&dir, exec(&["echo", "beside"]));
+            assert_eq!(second["exec"], 2);
+            assert!(second["boot_ms"].is_null());
+            let event = next(&mut quick);
+            assert!(started.elapsed() < Duration::from_millis(300));
+            assert_eq!(event["event"], "exit");
+            assert_eq!(event["result"]["exit_code"], 0);
+            assert_eq!(
+                fs::read_to_string(dir.join("execs/2/stdout")).unwrap(),
+                "beside\n"
+            );
+            assert_eq!(next(&mut slow)["result"]["status"], "exited");
+
+            let (_, down) = ask(&dir, json!({"v": 1, "op": "shutdown", "grace_ms": 0}));
+            assert_eq!(down["ok"], true);
+            assert_eq!(
+                (down["clean"].clone(), down["forced"].clone()),
+                (json!(true), json!(false))
+            );
+            assert_eq!(served.ended(), ExitCode::SUCCESS);
+            let last = served.last();
+            assert_eq!(last.reason, Reason::Stop);
+            assert!(last.clean && !last.forced);
+            assert_eq!(last.execs_total, 2);
+            for name in [
+                files::CTL_SOCKET,
+                AGENT_SOCKET,
+                files::VM_STATE,
+                CONSOLE_PIPE,
+            ] {
+                assert!(gone(&dir, name), "{name} is left");
+            }
+            assert!(!exists(pid_in(&dir)), "the VM process is still there");
+            assert!(dir.join("used").exists());
+            let log = served.log.as_ref().unwrap();
+            let poweroff = crate::mux::lock(&log.frames)
+                .iter()
+                .find_map(|f| match &f.body {
+                    Some(enclo_proto::Body::Poweroff(p)) => Some(p.grace_ms),
+                    _ => None,
+                });
+            assert_eq!(poweroff, Some(0));
+        }
+
+        #[test]
+        fn sigterm_runs_the_clean_sequence() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("sigterm", "");
+            let mut served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (mut running, _) = ask(&dir, exec(&["sleep", "5000"]));
+            // SAFETY: the thread never returns, so the handle names it.
+            let sent = unsafe { libc::pthread_kill(served.signals.unwrap() as _, libc::SIGTERM) };
+            assert_eq!(sent, 0);
+            let event = next(&mut running);
+            assert_eq!(event["result"]["status"], "sandbox_stopped");
+            assert_eq!(event["result"]["ended_by"], "shutdown");
+            assert_eq!(event["result"]["exit_code"], 125);
+            assert_eq!(
+                event["result"]["error"],
+                enclo_ctl::SHUT_DOWN_TEXT,
+                "{event}"
+            );
+            assert_eq!(served.ended(), ExitCode::SUCCESS);
+            let last = served.last();
+            assert_eq!(last.reason, Reason::Signal);
+            assert!(last.clean && !last.forced);
+            let kinds = served.log.as_ref().unwrap().kinds();
+            assert_eq!(kinds.last(), Some(&"poweroff"), "{kinds:?}");
+        }
+
+        #[test]
+        fn a_missing_bye_ends_in_sigkill_of_the_child_with_forced_true() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("nobye", "");
+            let options = AgentOptions {
+                no_bye: true,
+                ..AgentOptions::default()
+            };
+            let mut served = start(
+                &dir,
+                r#"echo $$ > "$1/vm.pid"; exec sleep 1000"#,
+                Some(options),
+            );
+            served.serving();
+            let (_, down) = ask(&dir, json!({"v": 1, "op": "shutdown", "grace_ms": 0}));
+            assert_eq!(down["forced"], true);
+            assert_eq!(down["clean"], false);
+            assert!(
+                down["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("did not finish powering off"),
+                "{down}"
+            );
+            served.ended();
+            assert!(served.last().forced);
+            assert!(!exists(pid_in(&dir)));
+        }
+
+        #[test]
+        fn a_vm_process_that_dies_marks_its_running_jobs_sandbox_stopped() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("vmdied", "");
+            let mut served = start(&dir, UNTIL_STOPPED, Some(AgentOptions::default()));
+            served.serving();
+            let (mut running, reply) = ask(&dir, exec(&["sleep", "5000"]));
+            assert_eq!(reply["ok"], true);
+            // SAFETY: kill takes no pointers, and the stand-in is alive.
+            unsafe { libc::kill(pid_in(&dir), libc::SIGKILL) };
+            let event = next(&mut running);
+            assert_eq!(event["result"]["status"], "sandbox_stopped");
+            assert_eq!(event["result"]["exit_code"], 125);
+            assert_eq!(event["result"]["error_code"], "unavailable");
+            assert_eq!(event["result"]["ended_by"], Value::Null);
+            served.ended();
+            let last = served.last();
+            assert_eq!(last.reason, Reason::VmDied);
+            assert!(!last.clean);
+            assert_eq!(served.record(1).status, Status::SandboxStopped);
+        }
+
+        #[test]
+        fn a_guest_that_stops_by_itself_is_the_guests_doing() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("guest", "");
+            let mut served = start(&dir, UNTIL_STOPPED, Some(AgentOptions::default()));
+            served.serving();
+            fs::write(dir.join("stop"), b"").unwrap();
+            served.ended();
+            assert_eq!(served.last().reason, Reason::Guest);
+        }
+
+        #[test]
+        fn lost_exec_directories_are_finalised_at_boot_and_numbers_continue() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("lost", "");
+            fs::create_dir_all(dir.join("execs/3")).unwrap();
+            fs::create_dir_all(dir.join("execs/5")).unwrap();
+            fs::write(dir.join("execs/5/result.json"), b"{}").unwrap();
+            fs::write(dir.join("runner.pid"), b"1 1").unwrap();
+            fs::create_dir_all(run(&dir)).unwrap();
+            fs::write(run(&dir).join(REPORT), b"{}").unwrap();
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let lost = served.record(3);
+            assert_eq!(lost.error.as_deref(), Some(enclo_ctl::LOST_TEXT));
+            assert!(!dir.join("runner.pid").exists());
+            assert!(gone(&dir, REPORT));
+            let (_, reply) = ask(&dir, exec(&["echo"]));
+            assert_eq!(reply["exec"], 6);
+        }
+
+        #[test]
+        fn an_unlinked_lock_file_ends_the_supervisor() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("unlinked", "");
+            let mut served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            fs::remove_file(dir.join("lock")).unwrap();
+            assert_eq!(served.ended(), ExitCode::SUCCESS);
+            assert_eq!(served.last().reason, Reason::Removed);
+            let log = served.log.as_ref().unwrap();
+            let grace = crate::mux::lock(&log.frames)
+                .iter()
+                .find_map(|f| match &f.body {
+                    Some(enclo_proto::Body::Poweroff(p)) => Some(p.grace_ms),
+                    _ => None,
+                });
+            assert_eq!(grace, Some(0));
+        }
+
+        #[test]
+        fn the_idle_timeout_stops_it_and_zero_keeps_it() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("idle", r#", "idle_timeout_secs": 1"#);
+            let mut served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let started = Instant::now();
+            served.ended();
+            assert!(started.elapsed() >= Duration::from_millis(900));
+            assert_eq!(served.last().reason, Reason::Idle);
+            drop(served);
+
+            let dir = serve_dir("idle0", r#", "idle_timeout_secs": 0"#);
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            thread::sleep(Duration::from_millis(1200));
+            assert_eq!(served.jobs.phase(), jobs::Phase::Serving);
+        }
+
+        #[test]
+        fn a_boot_failure_answers_a_waiting_exec_with_unavailable() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("bootfail", "");
+            let mut served = start(&dir, r#"echo $$ > "$1/vm.pid"; sleep 0.3; exit 1"#, None);
+            let (_, reply) = ask(&dir, exec(&["echo"]));
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["code"], "unavailable");
+            let message = reply["message"].as_str().unwrap();
+            assert!(message.starts_with("the sandbox did not boot"), "{message}");
+            assert_eq!(served.ended(), ExitCode::from(1));
+            assert_eq!(served.last().reason, Reason::BootFailed);
+            assert!(gone(&dir, files::CTL_SOCKET));
+        }
+
+        #[test]
+        fn a_stream_echoes_within_its_credit_and_another_exec_is_not_held_up() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("stream", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (mut conn, reply) = ask(
+                &dir,
+                json!({"v": 1, "op": "stream", "argv": ["cat"], "timeout_secs": 30}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+            let mut sender = conn.try_clone().unwrap();
+            let sent = data.clone();
+            let writer = thread::spawn(move || {
+                for chunk in sent.chunks(enclo_ctl::DATA_CHUNK) {
+                    enclo_ctl::write_data(&mut sender, enclo_ctl::CHANNEL_STDIN, chunk).unwrap();
+                }
+                enclo_ctl::write_data(&mut sender, enclo_ctl::CHANNEL_STDIN, &[]).unwrap();
+            });
+            // Another exec answers while the stream runs.
+            let started = Instant::now();
+            let (mut quick, _) = ask(&dir, exec(&["echo", "meanwhile"]));
+            assert_eq!(next(&mut quick)["result"]["exit_code"], 0);
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            let mut echoed = Vec::new();
+            let event = loop {
+                match enclo_ctl::read_frame(&mut conn).unwrap() {
+                    enclo_ctl::Frame::Data { channel, bytes } => {
+                        assert_eq!(channel, enclo_ctl::CHANNEL_STDOUT);
+                        echoed.extend(bytes);
+                    }
+                    enclo_ctl::Frame::Json(event) => break event,
+                    enclo_ctl::Frame::Eof => panic!("closed before the exit"),
+                }
+            };
+            writer.join().unwrap();
+            assert_eq!(event["result"]["exit_code"], 0, "{event}");
+            assert!(echoed == data, "{} bytes came back", echoed.len());
+            let log = served.log.as_ref().unwrap();
+            assert!(!log.stdin_overrun.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        #[test]
+        fn a_stream_client_that_stops_reading_holds_up_no_other_exec() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("stuckclient", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            // Sixty-four megabytes the client never reads.
+            let (_unread, reply) = ask(
+                &dir,
+                json!({"v": 1, "op": "stream", "argv": ["flood", "1024"], "timeout_secs": 30}),
+            );
+            assert_eq!(reply["ok"], true);
+            thread::sleep(Duration::from_millis(200));
+            for _ in 0..3 {
+                let started = Instant::now();
+                let (mut quick, _) = ask(&dir, exec(&["echo", "through"]));
+                assert_eq!(next(&mut quick)["result"]["exit_code"], 0);
+                assert!(started.elapsed() < Duration::from_secs(1));
+            }
+            drop(served);
+        }
+
+        #[test]
+        fn a_stream_client_that_disconnects_gets_its_exec_signalled() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("abandoned", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (conn, reply) = ask(
+                &dir,
+                json!({"v": 1, "op": "stream", "argv": ["sleep", "10000"]}),
+            );
+            let exec = reply["exec"].as_u64().unwrap();
+            drop(conn);
+            let job = served.jobs.job(exec).unwrap();
+            let record = job
+                .wait_done(Instant::now() + Duration::from_secs(5))
+                .expect("the stream was not ended");
+            assert_eq!(record.ended_by, Some(enclo_ctl::EndedBy::Kill));
+            assert_eq!(record.exit_code, 143);
+            let log = served.log.as_ref().unwrap();
+            assert_eq!(log.signals_on(1), [libc::SIGTERM]);
+        }
+
+        #[test]
+        fn a_freeze_is_thawed_when_its_connection_drops() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("freezedrop", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (conn, reply) = ask(&dir, json!({"v": 1, "op": "freeze", "timeout_ms": 10000}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(ask(&dir, json!({"v": 1, "op": "status"})).1["frozen"], true);
+            let (_, second) = ask(&dir, json!({"v": 1, "op": "freeze", "timeout_ms": 100}));
+            assert_eq!(
+                (second["code"].clone(), second["retry"].clone()),
+                (json!("conflict"), json!(true))
+            );
+            drop(conn);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ask(&dir, json!({"v": 1, "op": "status"})).1["frozen"] == true {
+                assert!(Instant::now() < deadline, "still frozen");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let kinds = served.log.as_ref().unwrap().kinds();
+            assert!(kinds.contains(&"fs thaw"), "{kinds:?}");
+        }
+
+        #[test]
+        fn a_thaw_says_whether_the_freeze_held() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("freezeheld", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let thaw = json!({"v": 1, "op": "thaw"});
+            let (mut conn, _) = ask(&dir, json!({"v": 1, "op": "freeze", "timeout_ms": 5000}));
+            enclo_ctl::write_json(&mut conn, &thaw).unwrap();
+            assert_eq!(next(&mut conn)["held"], true);
+
+            let (mut conn, _) = ask(&dir, json!({"v": 1, "op": "freeze", "timeout_ms": 100}));
+            thread::sleep(Duration::from_millis(300));
+            enclo_ctl::write_json(&mut conn, &thaw).unwrap();
+            assert_eq!(next(&mut conn)["held"], false);
+            let (_, refused) = ask(&dir, json!({"v": 1, "op": "freeze", "timeout_ms": 120001}));
+            assert_eq!(refused["code"], "invalid_argument");
+            drop(served);
+        }
+
+        #[test]
+        fn kill_ends_one_exec_and_reports_it() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("killop", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (mut first, _) = ask(&dir, exec(&["sleep", "5000"]));
+            let (mut second, _) = ask(&dir, exec(&["sleep", "500"]));
+            let (_, killed) = ask(&dir, json!({"v": 1, "op": "kill", "exec": 1}));
+            assert_eq!(killed["ended"], json!([1]), "{killed}");
+            assert_eq!(killed["pending"], json!([]));
+            assert_eq!(next(&mut first)["result"]["ended_by"], "kill");
+            assert_eq!(next(&mut second)["result"]["exit_code"], 0);
+            let (_, none) = ask(&dir, json!({"v": 1, "op": "kill", "exec": 9}));
+            assert_eq!(none["code"], "not_found");
+            let (_, wait) = ask(&dir, json!({"v": 1, "op": "wait", "exec": 1}));
+            assert_eq!(wait["running"], false);
+            drop(served);
+        }
+
+        #[test]
+        fn a_request_of_an_unknown_version_is_not_supported() {
+            let _turn = one_at_a_time();
+            let dir = serve_dir("version", "");
+            let served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
+            served.serving();
+            let (_, reply) = ask(&dir, json!({"v": 2, "op": "status"}));
+            assert_eq!(reply["code"], "not_supported");
+            assert_eq!(reply["supported"], json!([1, 1]));
+            drop(served);
         }
     }
 }

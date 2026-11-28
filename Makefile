@@ -17,7 +17,7 @@ override ENCLO_HOME := $(or $(ENCLO_HOME),$(HOME)/.enclo)
 # makes of the default.
 check_home = $(if $(filter / // /.enclo,$(ENCLO_HOME)),$(error ENCLO_HOME is "$(ENCLO_HOME)", which cannot be enclo's own directory. Set ENCLO_HOME to the directory to install in, such as ~/.enclo))
 
-.PHONY: all guest shim cli test m0 bench install uninstall e2e clean
+.PHONY: all guest shim cli test m0 bench install uninstall smoke e2e clean
 
 all: guest shim cli
 
@@ -66,6 +66,12 @@ uninstall:
 	@echo "Sandboxes in $(ENCLO_HOME)/sandboxes were left alone. Remove them with"
 	@echo "\`enclo rm --all\` before uninstalling, or delete that directory by hand."
 
+# A smoke test of the serving supervisor on a real VM, driven through its
+# control socket. It runs first in `make e2e`, and takes about fifteen
+# seconds.
+smoke: guest shim
+	./scripts/serve-smoke.sh
+
 # End to end tests of the `enclo` command and of its MCP server. They install
 # into a temporary ENCLO_HOME and boot real VMs, so they need a machine that
 # can, and a network. The second one needs python3 and takes a minute and a
@@ -74,6 +80,7 @@ uninstall:
 # boots slowly, which `enclo doctor` says of it, they take half an hour, and
 # `ENCLO_MEMORY_MIB=1024 make e2e` takes five minutes.
 e2e: guest shim cli
+	./scripts/serve-smoke.sh
 	./scripts/e2e-cli.sh
 	./scripts/e2e-mcp.py
 

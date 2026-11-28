@@ -10,6 +10,7 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+enclo-ctl = { path = "crates/enclo-ctl" }
 enclo-net = { path = "crates/enclo-net" }
 enclo-proto = { path = "crates/enclo-proto" }
 enclo-vmm = { path = "crates/enclo-vmm" }

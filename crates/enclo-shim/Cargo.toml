@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+enclo-ctl.workspace = true
 enclo-net.workspace = true
 enclo-proto.workspace = true
 enclo-vmm.workspace = true
