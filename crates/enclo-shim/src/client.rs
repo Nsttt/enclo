@@ -126,6 +126,7 @@ fn run(args: &[String]) -> Result<ExitCode, Failed> {
             Request::Shutdown(ShutdownRequest {
                 grace_ms: option(options, "--grace")?.unwrap_or(5000),
                 reason,
+                if_idle: false,
             })
         }
         "stream" => {

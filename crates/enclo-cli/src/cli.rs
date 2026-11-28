@@ -21,7 +21,7 @@
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -37,7 +37,7 @@ use crate::mcp;
 use crate::setup;
 use crate::store::{self, CreateOptions, State};
 use crate::units;
-use crate::vm;
+use crate::vm::{self, INTERRUPTED};
 
 const USAGE: &str = "\
 enclo: sandboxes for agent harnesses. A sandbox is a microVM on its own disk.
@@ -581,16 +581,23 @@ fn exec_in(
     json: bool,
 ) -> Result<u8> {
     let command = command_spec(line, timeout_secs, cwd, env);
+    let mut target_id = None;
     let started = (|| -> Result<_> {
         let home = Home::from_env()?;
         let dist = Dist::find(&home)?;
         let id = store::resolve(&home, target)?;
+        target_id = Some(id.clone());
         catch_signals();
         let number = exec::start(&home, &dist, &id, &Request::one(command.clone()))?;
         Ok((home, id, number))
     })();
     let (home, id, number) = match started {
         Ok(started) => started,
+        // Ctrl-C while the sandbox was booting or shutting down: nothing
+        // was started, and there is nothing to end.
+        Err(err) if err.is::<vm::Interrupted>() && target_id.is_some() => {
+            return Ok(interrupted_status(target_id.as_ref().unwrap(), None));
+        }
         Err(err) => {
             if json {
                 // A caller that asked for JSON gets JSON, whatever happened.
@@ -643,8 +650,10 @@ fn run(
     let outcome = if INTERRUPTED.load(Ordering::Relaxed) {
         Ok(interrupted_status(&id, None))
     } else {
-        exec::start(&home, &dist, &id, &request)
-            .and_then(|number| stream(&home, &id, number, command.timeout_secs))
+        match exec::start(&home, &dist, &id, &request) {
+            Err(err) if err.is::<vm::Interrupted>() => Ok(interrupted_status(&id, None)),
+            started => started.and_then(|number| stream(&home, &id, number, command.timeout_secs)),
+        }
     };
     // The VM goes at once, with its disk unmounted, and then the sandbox.
     if let Err(err) =
@@ -655,8 +664,6 @@ fn run(
     outcome
 }
 
-/// Set by the signal handler. The loops that wait on a command check it.
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// Which signal it was, for the exit status.
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 

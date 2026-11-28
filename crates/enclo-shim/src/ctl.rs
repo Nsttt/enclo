@@ -280,8 +280,22 @@ fn handle(stream: UnixStream, jobs: &Arc<Jobs>) {
             ),
         ),
         Request::Shutdown(shutdown) => {
+            let reason = shutdown.reason.unwrap_or(Reason::Stop);
+            if shutdown.if_idle {
+                if let Err(running) = jobs.request_shutdown_if_idle(reason, shutdown.grace_ms) {
+                    let failure = Failure::new(
+                        Code::Conflict,
+                        format!(
+                            "{running} command{} running in this sandbox",
+                            if running == 1 { " is" } else { "s are" }
+                        ),
+                    );
+                    refuse(&stream, &failure);
+                    return;
+                }
+            }
             jobs.repliers.fetch_add(1, Ordering::SeqCst);
-            jobs.request_shutdown(shutdown.reason.unwrap_or(Reason::Stop), shutdown.grace_ms);
+            jobs.request_shutdown(reason, shutdown.grace_ms);
             let answer = jobs.wait_reply();
             let _ = reply(&stream, &ok_reply(&answer));
             jobs.repliers.fetch_sub(1, Ordering::SeqCst);

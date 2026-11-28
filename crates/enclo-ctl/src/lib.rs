@@ -394,6 +394,16 @@ pub struct ShutdownRequest {
     /// One of the reasons a client may give: stop, remove, run, upgrade.
     #[serde(default)]
     pub reason: Option<Reason>,
+    /// Shut down only when no command runs. Otherwise the request is
+    /// refused with `conflict`, and nothing changes. The supervisor decides
+    /// under the same lock that admits commands, so none can slip in
+    /// between the look and the shutdown.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub if_idle: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_grace_ms_u32() -> u32 {
@@ -1080,6 +1090,7 @@ mod tests {
         round_trip(Request::Shutdown(ShutdownRequest {
             grace_ms: 0,
             reason: Some(Reason::Remove),
+            if_idle: true,
         }));
     }
 

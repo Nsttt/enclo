@@ -92,6 +92,9 @@ const INTERRUPT_WAIT: Duration = Duration::from_secs(10);
 /// How long a reply to `wait` or `kill` may take. They are answered at once
 /// while the VM serves, and after the boot while it boots.
 const REPLY_WAIT: Duration = Duration::from_secs(60);
+/// How long [`follow`] waits for the supervisor's answer when it looks at
+/// its exec now and then.
+const POLL_REPLY_WAIT: Duration = Duration::from_secs(1);
 /// How long a connect may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -259,6 +262,19 @@ pub fn parse_number(text: &str) -> Option<u64> {
 /// number, booting the sandbox first when it is stopped. It does not wait
 /// for the commands. Other commands may run in the sandbox at the same time.
 pub fn start(home: &Home, dist: &Dist, id: &SandboxId, request: &Request) -> Result<u64> {
+    start_by(home, dist, id, request, Instant::now() + vm::START_WAIT)
+}
+
+/// [`start`], with `deadline` bounding the wait for a sandbox that is
+/// booting, shutting down or being copied. The MCP server passes what is
+/// left of its call.
+pub fn start_by(
+    home: &Home,
+    dist: &Dist,
+    id: &SandboxId,
+    request: &Request,
+    deadline: Instant,
+) -> Result<u64> {
     request.check()?;
     home.check_private()
         .map_err(|e| coded(Code::InvalidArgument, format!("{e:#}")))?;
@@ -289,7 +305,6 @@ pub fn start(home: &Home, dist: &Dist, id: &SandboxId, request: &Request) -> Res
             ),
         ));
     }
-    let deadline = Instant::now() + vm::START_WAIT;
     let called = vm::call(home, id, &ctl, Start::IfStopped(dist), deadline)?
         .expect("a call that may boot always reaches a supervisor");
     let reply: ExecReply = serde_json::from_value(called.reply)
@@ -400,6 +415,18 @@ fn missing(sandbox: &SandboxPaths, id: &SandboxId, number: u64) -> anyhow::Error
 
 /// Looks at an exec once. `Ok(None)` means it is still running.
 pub fn poll(home: &Home, id: &SandboxId, number: u64) -> Result<Option<ExecResult>> {
+    poll_by(home, id, number, Instant::now() + REPLY_WAIT)
+}
+
+/// [`poll`], waiting for the supervisor's answer until `reply_by` only. A
+/// supervisor that accepts and does not answer, one stopped with SIGSTOP
+/// for instance, then costs a caller with a deadline no more than that.
+fn poll_by(
+    home: &Home,
+    id: &SandboxId,
+    number: u64,
+    reply_by: Instant,
+) -> Result<Option<ExecResult>> {
     let sandbox = home.sandbox(id);
     let exec = sandbox.exec(number);
     if let Some(result) = read_result(&exec)? {
@@ -415,7 +442,7 @@ pub fn poll(home: &Home, id: &SandboxId, number: u64) -> Result<Option<ExecResul
                 exec: number,
                 block: false,
             },
-            Instant::now() + REPLY_WAIT,
+            reply_by,
         );
         if let Ok(reply) = asked {
             match enclo_ctl::parse_reply::<WaitReply>(reply) {
@@ -496,7 +523,12 @@ pub fn wait(
                 }
             }
         }
-        if !blocked && let Some(result) = poll(home, id, number)? {
+        let reply_by = deadline.map_or(Instant::now() + REPLY_WAIT, |deadline| {
+            deadline
+                .max(Instant::now())
+                .min(Instant::now() + REPLY_WAIT)
+        });
+        if !blocked && let Some(result) = poll_by(home, id, number, reply_by)? {
             return Ok(Some(result));
         }
         let now = Instant::now();
@@ -600,7 +632,9 @@ pub fn follow(
         let mut result = read_result(&exec)?;
         if result.is_none() && looked.elapsed() >= LIVENESS_EVERY {
             looked = Instant::now();
-            result = match poll(home, id, number) {
+            // Bounded, so a raised `interrupted` is seen within a second
+            // even when the supervisor does not answer.
+            result = match poll_by(home, id, number, Instant::now() + POLL_REPLY_WAIT) {
                 Ok(result) => result,
                 // `rm --force` shuts the sandbox down and deletes it, the
                 // result of this exec with it, before this loop has seen it.

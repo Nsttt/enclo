@@ -96,7 +96,9 @@ pub trait Backend: Send + Sync {
     /// Starts the commands and returns the exec's number without waiting.
     /// Other commands may run in the sandbox at the same time. An error
     /// that `error::is_retry` says yes to may go away when sent again.
-    fn start(&self, id: &SandboxId, request: &Request) -> Result<u64>;
+    /// Waiting for a sandbox that is booting, shutting down or being copied
+    /// ends at `deadline`.
+    fn start(&self, id: &SandboxId, request: &Request, deadline: Instant) -> Result<u64>;
     /// Waits for an exec until `deadline` and returns what it wrote past
     /// `from`, each stream cut to `max_bytes`.
     fn wait(
@@ -161,10 +163,10 @@ impl Backend for Local {
         store::remove(&Local::home()?, id, force)
     }
 
-    fn start(&self, id: &SandboxId, request: &Request) -> Result<u64> {
+    fn start(&self, id: &SandboxId, request: &Request, deadline: Instant) -> Result<u64> {
         let home = Local::home()?;
         let dist = Dist::find(&home)?;
-        exec::start(&home, &dist, id, request)
+        exec::start_by(&home, &dist, id, request, deadline)
     }
 
     fn wait(
@@ -534,7 +536,7 @@ impl<B: Backend> Tools<B> {
     /// a retry. Then the call tries again until `patience` runs out.
     fn start(&self, id: &SandboxId, request: &Request, patience: Instant) -> Result<u64> {
         loop {
-            match self.backend.start(id, request) {
+            match self.backend.start(id, request, patience) {
                 Ok(exec) => return Ok(exec),
                 Err(err)
                     if code_of(&err) == Code::Conflict

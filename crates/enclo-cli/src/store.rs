@@ -34,7 +34,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::clock;
-use crate::error::{Code, coded};
+use crate::error::{Code, code_of, coded, is_retry};
 use crate::exec;
 use crate::files;
 use crate::home::{Dist, Home, SandboxPaths};
@@ -684,7 +684,26 @@ pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
                     }
                     _ => {}
                 }
-                vm::shutdown(home, id, 0, enclo_ctl::Reason::Remove)?;
+                // The look above is from files, and a command can start
+                // after it. Without --force the supervisor checks again
+                // under its own lock.
+                if force {
+                    vm::shutdown(home, id, 0, enclo_ctl::Reason::Remove)?;
+                } else {
+                    vm::shutdown_if_idle(home, id, 0, enclo_ctl::Reason::Remove).map_err(|err| {
+                        if code_of(&err) == Code::Conflict && !is_retry(&err) {
+                            coded(
+                                Code::Conflict,
+                                format!(
+                                    "sandbox {id} is running commands. Wait for them to finish, \
+                                     or pass --force to end them and remove the sandbox"
+                                ),
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                }
                 take(STOP_WAIT)?.ok_or_else(|| {
                     coded(
                         Code::Unavailable,

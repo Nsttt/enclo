@@ -1017,6 +1017,20 @@ impl Jobs {
         self.changed.notify_all();
     }
 
+    /// [`Jobs::request_shutdown`] when no command runs. Otherwise it
+    /// returns how many do, and changes nothing. A shutdown already under
+    /// way is joined whatever runs, since it ends those commands anyway.
+    pub fn request_shutdown_if_idle(&self, reason: Reason, grace_ms: u32) -> Result<(), usize> {
+        let mut inner = self.lock();
+        let running = inner.jobs.len();
+        if inner.end.is_none() && running > 0 {
+            return Err(running);
+        }
+        Self::request_shutdown_locked(&mut inner, reason, grace_ms);
+        self.changed.notify_all();
+        Ok(())
+    }
+
     fn request_shutdown_locked(inner: &mut Inner, reason: Reason, grace_ms: u32) {
         if inner.end.is_none() {
             inner.end = Some(End { reason, grace_ms });
@@ -2603,6 +2617,44 @@ pub(crate) mod tests {
         bench.go_serving();
         assert_eq!(bench.jobs.phase(), Phase::Stopping);
         assert_eq!(refused(bench.exec(&["echo"], 5)).code, Code::Conflict);
+    }
+
+    #[test]
+    fn a_shutdown_if_idle_is_refused_while_a_command_runs() {
+        let bench = bench("ifidle", AgentOptions::default(), true);
+        let job = bench.exec(&["sleep", "5000"], 10).unwrap();
+        assert_eq!(
+            bench.jobs.request_shutdown_if_idle(Reason::Remove, 0),
+            Err(1)
+        );
+        // Nothing changed: the sandbox still takes commands.
+        assert_eq!(bench.jobs.end(), None);
+        assert_eq!(bench.jobs.phase(), Phase::Serving);
+        bench
+            .jobs
+            .kill(
+                Some(job.exec),
+                Ask {
+                    signal: libc::SIGKILL,
+                    grace: Duration::ZERO,
+                },
+            )
+            .unwrap();
+        done(&job);
+        assert_eq!(
+            bench.jobs.request_shutdown_if_idle(Reason::Remove, 0),
+            Ok(())
+        );
+        assert_eq!(bench.jobs.phase(), Phase::Stopping);
+
+        // A shutdown already under way is joined, whatever runs.
+        let bench = bench_with("ifidlejoin", AgentOptions::default(), true, Duration::ZERO);
+        let _job = bench.exec(&["sleep", "5000"], 10).unwrap();
+        bench.jobs.request_shutdown(Reason::Stop, 5000);
+        assert_eq!(
+            bench.jobs.request_shutdown_if_idle(Reason::Remove, 0),
+            Ok(())
+        );
     }
 
     #[test]

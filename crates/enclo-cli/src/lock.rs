@@ -44,8 +44,9 @@ use std::time::{Duration, Instant};
 /// be letting go, so a single failed attempt does not mean a VM is up.
 pub const PATIENCE: Duration = Duration::from_millis(150);
 
-/// The same for a caller that only wants to know whether a VM is up. It has to outlast another test of the lock, which takes
-/// microseconds, and it is paid once for every busy sandbox in a listing.
+/// The same for a caller that only wants to know whether a VM is up. It
+/// has to outlast another test of the lock, which takes microseconds, and
+/// it is paid once for every busy sandbox in a listing.
 const PROBE_PATIENCE: Duration = Duration::from_millis(10);
 
 /// A held lock. Dropping it closes the descriptor, which releases the lock

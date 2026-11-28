@@ -27,6 +27,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,26 @@ pub const START_WAIT: Duration = Duration::from_secs(60);
 /// How long one connect may take. A supervisor accepts at once, or not at
 /// all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Raised by the signal handler of `enclo exec` and `enclo run`. A call
+/// that may boot, which is how a command is started, gives up once it is
+/// set if it has not sent its request yet, so a command cancelled while its
+/// sandbox boots or shuts down is never started. Other calls ignore it:
+/// they are how an interrupted command is ended and its sandbox stopped.
+pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// What [`call`] returns when [`INTERRUPTED`] was raised before its request
+/// went out. Nothing was sent.
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted before the request was sent")
+    }
+}
+
+impl std::error::Error for Interrupted {}
 
 /// How long after the lock was found held, with no supervisor to talk to,
 /// a caller looks for a runner of enclo 0.1.0 holding it.
@@ -127,6 +148,20 @@ pub(crate) fn call_with(
     boot: Option<Boot>,
     deadline: Instant,
 ) -> Result<Option<Called>> {
+    let cancel = boot.is_some().then_some(&INTERRUPTED);
+    call_cancellable(home, id, request, boot, cancel, deadline)
+}
+
+/// [`call_with`] with the flag that cancels it passed in, so a test can
+/// raise one of its own.
+fn call_cancellable(
+    home: &Home,
+    id: &SandboxId,
+    request: &Request,
+    boot: Option<Boot>,
+    cancel: Option<&AtomicBool>,
+    deadline: Instant,
+) -> Result<Option<Called>> {
     let paths = home.sandbox(id);
     let run = paths.run_dir();
     // When this call started a boot, so a boot that failed is told by this
@@ -136,12 +171,37 @@ pub(crate) fn call_with(
     let mut upgraded = false;
     let mut broken = 0;
     let mut pause = Duration::from_millis(2);
+    let mut first = true;
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
     loop {
+        if cancelled() {
+            return Err(Interrupted.into());
+        }
+        // Every wait below sleeps up to the deadline. A turn that starts
+        // after it sends nothing, so a request is never sent with no time
+        // left to read its reply.
+        if !first && Instant::now() >= deadline {
+            return Err(coded_retry(
+                Code::Conflict,
+                format!(
+                    "sandbox {id} was not ready in time: it is being started, stopped, copied \
+                     or removed. Try again in a moment"
+                ),
+            ));
+        }
+        first = false;
         if let Some(mut conn) =
             Conn::open(&run, CONNECT_TIMEOUT).with_context(|| format!("reaching sandbox {id}"))?
         {
             held_since = None;
-            let reply = match conn.request(request, deadline.max(Instant::now())) {
+            if cancelled() {
+                return Err(Interrupted.into());
+            }
+            // A reply on its way is still read when the deadline is close:
+            // the supervisor acts on a request whether or not its client
+            // stays, and a caller told it failed may send it again.
+            let reply_by = deadline.max(Instant::now() + CONNECT_TIMEOUT);
+            let reply = match conn.request(request, reply_by) {
                 Ok(reply) => reply,
                 // A supervisor at the very end of a shutdown can close a
                 // connection it accepted without reading it. The next look
@@ -325,6 +385,7 @@ fn restart_for_upgrade(paths: &SandboxPaths, id: &SandboxId, deadline: Instant) 
         &Request::Shutdown(ShutdownRequest {
             grace_ms: 5000,
             reason: Some(Reason::Upgrade),
+            if_idle: false,
         }),
         deadline.max(Instant::now() + Duration::from_secs(5) + SHUTDOWN_ALLOWANCE),
     )
@@ -594,6 +655,29 @@ impl Stopped {
 /// is ended by signals, but only once a process in it is recognisably this
 /// sandbox's.
 pub fn shutdown(home: &Home, id: &SandboxId, grace_ms: u32, reason: Reason) -> Result<Stopped> {
+    shutdown_with(home, id, grace_ms, reason, false)
+}
+
+/// [`shutdown`] only when the sandbox runs no command. The supervisor
+/// decides, under the lock that admits commands, and refuses with
+/// `conflict` when one runs. A supervisor that does not answer is ended
+/// as [`shutdown`] ends it.
+pub fn shutdown_if_idle(
+    home: &Home,
+    id: &SandboxId,
+    grace_ms: u32,
+    reason: Reason,
+) -> Result<Stopped> {
+    shutdown_with(home, id, grace_ms, reason, true)
+}
+
+fn shutdown_with(
+    home: &Home,
+    id: &SandboxId,
+    grace_ms: u32,
+    reason: Reason,
+    if_idle: bool,
+) -> Result<Stopped> {
     let paths = home.sandbox(id);
     if !paths.dir().is_dir() {
         return Err(gone(id));
@@ -629,6 +713,7 @@ pub fn shutdown(home: &Home, id: &SandboxId, grace_ms: u32, reason: Reason) -> R
         let request = Request::Shutdown(ShutdownRequest {
             grace_ms,
             reason: Some(reason),
+            if_idle,
         });
         let patience = Duration::from_millis(u64::from(grace_ms)) + SHUTDOWN_ALLOWANCE;
         if let Ok(reply) = ask(&paths, &request, Instant::now() + patience) {
@@ -1060,6 +1145,77 @@ mod tests {
             .err()
             .unwrap();
         assert!(!format!("{err:#}").contains("old story"), "{err:#}");
+    }
+
+    #[test]
+    fn an_interrupt_before_the_request_boots_nothing_and_sends_nothing() {
+        // Raised before the call: a free lock is not taken and nothing boots.
+        let (_tmp, home, paths) = sandbox("vm-cancel");
+        let booter = Booter::new(&paths, agreeable());
+        let boot = |held: &Lock| booter.boot(held);
+        let raised = AtomicBool::new(true);
+        let err = call_cancellable(
+            &home,
+            &id(),
+            &exec_request(),
+            Some(&boot),
+            Some(&raised),
+            soon(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.is::<Interrupted>(), "{err:#}");
+        assert_eq!(booter.boots.load(Ordering::SeqCst), 0);
+
+        // Raised while the sandbox is busy: the wait ends at once, long
+        // before its deadline.
+        let held = Lock::try_acquire(&paths.lock()).unwrap().unwrap();
+        let raised = AtomicBool::new(false);
+        let began = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                raised.store(true, Ordering::Relaxed);
+            });
+            let err = call_cancellable(
+                &home,
+                &id(),
+                &exec_request(),
+                Some(&boot),
+                Some(&raised),
+                soon(),
+            )
+            .err()
+            .unwrap();
+            assert!(err.is::<Interrupted>(), "{err:#}");
+        });
+        assert!(began.elapsed() < Duration::from_secs(2));
+        drop(held);
+        assert_eq!(booter.boots.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_call_whose_time_ran_out_while_waiting_sends_nothing() {
+        let (_tmp, home, paths) = sandbox("vm-late");
+        let held = Lock::try_acquire(&paths.lock()).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        // The supervisor comes up after the deadline. The call has given up
+        // by then and must not send its exec to it.
+        let late = thread::spawn({
+            let run = paths.run_dir();
+            move || {
+                thread::sleep(Duration::from_millis(300));
+                StandIn::start(&run, Some(held), agreeable())
+            }
+        });
+        let err = call_with(&home, &id(), &exec_request(), None, deadline)
+            .err()
+            .unwrap();
+        assert_eq!(crate::error::code_of(&err), Code::Conflict);
+        assert!(crate::error::is_retry(&err));
+        let standin = late.join().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(standin.seen.lock().unwrap().is_empty());
     }
 
     #[test]

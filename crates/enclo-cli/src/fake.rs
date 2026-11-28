@@ -255,7 +255,7 @@ impl Backend for Fake {
         Ok(())
     }
 
-    fn start(&self, id: &SandboxId, request: &Request) -> Result<u64> {
+    fn start(&self, id: &SandboxId, request: &Request, _deadline: Instant) -> Result<u64> {
         request.check()?;
         let mut inner = self.lock();
         if !inner.has(id.as_str()) {
