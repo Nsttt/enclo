@@ -1,9 +1,9 @@
 //! Moving a file into a sandbox and out of it, with nothing but commands.
 //!
-//! The agent protocol has no stdin for a command and no file transfer. So a
-//! file is written by one boot that runs several commands, each of which
-//! appends base64 chunks it was given as arguments, and it is read by a
-//! command that prints the file's size and its first bytes as base64.
+//! The tools have no stdin for a command and no file transfer. So a file is
+//! written by several commands run in order, each of which appends base64
+//! chunks it was given as arguments, and it is read by a command that
+//! prints the file's size and its first bytes as base64.
 //!
 //! The shell text of those commands is fixed. The path and the content only
 //! ever travel as separate arguments, `$1` and onwards, so nothing a model
@@ -70,9 +70,9 @@ const SIZE_SCRIPT: &str = r#"wc -c < "$1""#;
 ///
 /// The size comes from `stat`, which reads no data. Counting the bytes would
 /// read the whole file to return a few of them: for a large file, a sparse
-/// one or `/proc/kcore`, that takes until the command's timeout, which ends
-/// the VM with the disk mounted. `-L` measures the file a link points at,
-/// which is the one `head` reads.
+/// one or `/proc/kcore`, that takes until the command's timeout, and the
+/// call that waits for it gives up long before. `-L` measures the file a
+/// link points at, which is the one `head` reads.
 const READ_SCRIPT: &str = r#"[ -e "$1" ] || exit 66; [ -f "$1" ] || exit 67; stat -L -c %s "$1" || exit 1; head -c "$2" "$1" | base64 -w 0"#;
 
 /// Checks a path for a file in a sandbox. It must be absolute, because a
@@ -132,7 +132,7 @@ fn script(text: &str, arguments: Vec<String>) -> CommandSpec {
 }
 
 /// The request that writes `content` to `path`: empty the file, append the
-/// chunks, print the size. The commands run in one boot, and one that fails
+/// chunks, print the size. The commands run in order, and one that fails
 /// keeps the rest from running.
 pub fn write_request(path: &str, content: &[u8]) -> Result<Request> {
     check_path(path)?;

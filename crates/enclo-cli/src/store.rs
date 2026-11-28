@@ -15,9 +15,10 @@
 //! they are read here and nowhere else, so the command line and the MCP
 //! server cannot disagree about what a new sandbox is.
 //!
-//! What this file leaves out: running anything. Commands are in `exec.rs`.
-//! The store only asks the lock whether a command is running, and asks
-//! `exec::stop` to end one when a removal is forced.
+//! What this file leaves out: running anything. Commands are in `exec.rs`
+//! and the VM in `vm.rs`. The store asks `vm::state` what a sandbox's VM is
+//! doing, for a listing and before a removal, and `vm::shutdown` to power
+//! one off before its directory goes.
 
 use std::env;
 use std::ffi::OsStr;
@@ -33,11 +34,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::clock;
+use crate::error::{Code, coded};
 use crate::exec;
 use crate::files;
 use crate::home::{Dist, Home, SandboxPaths};
 use crate::id::SandboxId;
 use crate::lock::{self, Lock};
+use crate::vm::{self, View};
 
 pub const DEFAULT_CPUS: u8 = 2;
 pub const DEFAULT_MEMORY_MIB: u32 = 2048;
@@ -57,7 +60,7 @@ pub const CURRENT: &str = "current";
 /// How many times `create` draws a new id when the one it drew is taken.
 const ID_ATTEMPTS: usize = 8;
 
-/// How long a forced removal waits for a stopped command to let go.
+/// How long a removal waits for a VM it shut down to let go of the lock.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
 /// The prefixes of the two kinds of directory under `sandboxes` that are not
@@ -83,6 +86,11 @@ pub struct Meta {
     /// The sandbox whose disk this one started as a copy of.
     pub forked_from: Option<String>,
     pub label: Option<String>,
+    /// How long its VM stays up with no command, in seconds. Zero means
+    /// for ever, and `None` the default of the machine. A meta.json written
+    /// by 0.1.0 has no such field and reads as `None`.
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
 }
 
 /// What `create` is asked for. A field left as `None` takes its value from
@@ -95,8 +103,46 @@ pub struct CreateOptions {
     /// Start from a copy of this sandbox's disk instead of an empty one.
     pub from: Option<SandboxId>,
     pub label: Option<String>,
+    /// The idle timeout, in seconds. See [`Meta::idle_timeout_secs`].
+    pub idle_timeout_secs: Option<u64>,
     /// Whether `current` should mean the new sandbox from now on.
     pub make_current: bool,
+}
+
+/// What a sandbox's VM is doing, as `ls` shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    /// Held by something that is not a VM: a copy, a removal, or a command
+    /// of an older enclo.
+    Busy,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Stopped => "stopped",
+            State::Starting => "starting",
+            State::Running => "running",
+            State::Stopping => "stopping",
+            State::Busy => "busy",
+        }
+    }
+
+    /// The state and the number of running commands of a view.
+    pub fn of(view: View) -> (State, usize) {
+        match view {
+            View::Stopped => (State::Stopped, 0),
+            View::Starting => (State::Starting, 0),
+            View::Running { commands } => (State::Running, commands),
+            View::Stopping => (State::Stopping, 0),
+            View::Busy => (State::Busy, 0),
+        }
+    }
 }
 
 /// One row of `enclo ls`.
@@ -104,14 +150,20 @@ pub struct CreateOptions {
 pub struct Info {
     #[serde(flatten)]
     pub meta: Meta,
-    /// When a command was last started in it. `None` if none ever was.
+    /// When it was last used: a command started, or its VM shut down.
+    /// `None` if it never was.
     pub last_used: Option<String>,
     /// Space the sandbox really takes on the host: its disk, which for a
     /// sparse or cloned file is far less than its size, and the output and
     /// logs of its commands.
     pub disk_bytes: u64,
-    /// Whether a command is running in it now.
+    /// The size of its disk as the guest sees it.
+    pub disk_size_bytes: u64,
+    /// Whether its VM is up, whether or not a command runs.
     pub running: bool,
+    pub state: State,
+    /// How many commands are running in it now.
+    pub commands: usize,
     /// Whether `current` means this sandbox.
     pub current: bool,
 }
@@ -304,9 +356,12 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         let held = Lock::acquire_within(&paths.lock(), lock::PATIENCE)
             .with_context(|| format!("locking sandbox {from}"))?
             .ok_or_else(|| {
-                anyhow!(
-                    "sandbox {from} is running another command, so its disk cannot be \
-                     copied. Wait for the command to finish and try again"
+                coded(
+                    Code::Conflict,
+                    format!(
+                        "sandbox {from} is running, so its disk cannot be copied now. Stop it \
+                         first with `enclo stop {from}`, and try again"
+                    ),
                 )
             })?;
         source = Some((meta, paths, held));
@@ -339,6 +394,7 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         network,
         forked_from: options.from.as_ref().map(SandboxId::to_string),
         label: options.label.clone(),
+        idle_timeout_secs: options.idle_timeout_secs,
     };
 
     // Assemble under a name that is not an id, then rename into place, so a
@@ -440,7 +496,12 @@ fn read_meta(home: &Home, id: &SandboxId) -> Result<Meta> {
     let path = home.sandbox(id).meta();
     let bytes = files::read_capped(&path, 64 * 1024)
         .with_context(|| format!("reading {}", path.display()))?
-        .ok_or_else(|| anyhow!("sandbox {id} does not exist. `enclo ls` lists the ones that do"))?;
+        .ok_or_else(|| {
+            coded(
+                Code::NotFound,
+                format!("sandbox {id} does not exist. `enclo ls` lists the ones that do"),
+            )
+        })?;
     let meta: Meta =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     // The directory name is the id. A meta.json that disagrees was copied
@@ -489,9 +550,15 @@ pub fn resolve(home: &Home, text: &str) -> Result<SandboxId> {
     };
     if !home.sandbox(&id).meta().is_file() {
         if text == CURRENT {
-            bail!("the current sandbox {id} no longer exists. Create one with `enclo new`");
+            return Err(coded(
+                Code::NotFound,
+                format!("the current sandbox {id} no longer exists. Create one with `enclo new`"),
+            ));
         }
-        bail!("sandbox {id} does not exist. `enclo ls` lists the ones that do");
+        return Err(coded(
+            Code::NotFound,
+            format!("sandbox {id} does not exist. `enclo ls` lists the ones that do"),
+        ));
     }
     Ok(id)
 }
@@ -530,16 +597,19 @@ pub fn list(home: &Home) -> Result<Vec<Info>> {
         let paths = home.sandbox(&id);
         // The disk, and what the commands left on the host next to it:
         // their output, their logs and the end of the guest console.
-        let disk_bytes = fs::metadata(paths.disk())
-            .map(|m| m.blocks() * 512)
-            .unwrap_or(0)
+        let disk = fs::metadata(paths.disk()).ok();
+        let disk_bytes = disk.as_ref().map_or(0, |m| m.blocks() * 512)
             + files::allocated_bytes(&paths.run_dir())
             + files::allocated_bytes(&paths.execs());
-        let running = Lock::is_held(&paths.lock()).unwrap_or(false);
+        let view = vm::state(home, &id).unwrap_or(View::Stopped);
+        let (state, commands) = State::of(view);
         all.push(Info {
             last_used: last_used(&paths),
             disk_bytes,
-            running,
+            disk_size_bytes: disk.map_or(0, |m| m.len()),
+            running: matches!(state, State::Starting | State::Running | State::Stopping),
+            state,
+            commands,
             current: current.as_ref() == Some(&id),
             meta,
         });
@@ -548,25 +618,32 @@ pub fn list(home: &Home) -> Result<Vec<Info>> {
     Ok(all)
 }
 
-/// When the newest command was started, from the age of its directory.
+/// When the sandbox was last used: the later of what its supervisor last
+/// marked on `used` and when its newest exec was asked for. The exec's
+/// `request.json`, or the `spec.json` of one 0.1.0 ran.
 fn last_used(paths: &SandboxPaths) -> Option<String> {
-    let newest = exec::numbers(paths).ok()?.into_iter().max()?;
-    let modified = fs::metadata(paths.exec(newest).spec())
-        .ok()?
-        .modified()
-        .ok()?;
-    let secs = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let mtime = |path: &Path| fs::metadata(path).ok()?.modified().ok();
+    let newest = exec::numbers(paths).ok().and_then(|n| n.into_iter().max());
+    let exec = newest.and_then(|n| {
+        let exec = paths.exec(n);
+        mtime(&exec.request()).or_else(|| mtime(&exec.old_spec()))
+    });
+    let at = [mtime(&paths.used()), exec].into_iter().flatten().max()?;
+    let secs = at.duration_since(UNIX_EPOCH).ok()?.as_secs();
     Some(clock::rfc3339(secs))
 }
 
-/// Removes a sandbox and everything in it. A sandbox that is running a
-/// command is refused, unless `force` is set, in which case the command is
-/// stopped first.
+/// Removes a sandbox and everything in it. A sandbox whose VM is up is
+/// shut down first, at once. One that is running commands is refused,
+/// unless `force` is set, and then they go with the VM.
 pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
     let paths = home.sandbox(id);
     sweep(home);
     if !paths.dir().is_dir() {
-        bail!("sandbox {id} does not exist. `enclo ls` lists the ones that do");
+        return Err(coded(
+            Code::NotFound,
+            format!("sandbox {id} does not exist. `enclo ls` lists the ones that do"),
+        ));
     }
 
     let lock_path = paths.lock();
@@ -575,22 +652,46 @@ pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
     };
     // A directory with no lock file is the wreck of a sandbox, left by a
     // removal that was interrupted or by hand. Nothing can be running on
-    // it, since every command starts by taking that lock.
+    // it, since every VM starts by taking that lock.
     let held = if !lock_path.exists() {
         None
     } else {
         Some(match take(lock::PATIENCE)? {
             Some(held) => held,
-            None if !force => bail!(
-                "sandbox {id} is running a command. Wait for it to finish, or pass --force \
-                 to stop it and remove the sandbox"
-            ),
             None => {
-                exec::stop(home, id)?;
+                match vm::state(home, id)? {
+                    View::Running { commands } if commands > 0 && !force => {
+                        return Err(coded(
+                            Code::Conflict,
+                            format!(
+                                "sandbox {id} is running {commands} command{}. Wait for {} to \
+                                 finish, or pass --force to end {} and remove the sandbox",
+                                if commands == 1 { "" } else { "s" },
+                                if commands == 1 { "it" } else { "them" },
+                                if commands == 1 { "it" } else { "them" },
+                            ),
+                        ));
+                    }
+                    View::Busy if !force => {
+                        return Err(coded(
+                            Code::Conflict,
+                            format!(
+                                "sandbox {id} is in use: it is being copied or removed, or runs \
+                                 a command of an older enclo. Try again in a moment, or pass \
+                                 --force to end what runs there"
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+                vm::shutdown(home, id, 0, enclo_ctl::Reason::Remove)?;
                 take(STOP_WAIT)?.ok_or_else(|| {
-                    anyhow!(
-                        "sandbox {id} is still running {}s after its command was stopped",
-                        STOP_WAIT.as_secs()
+                    coded(
+                        Code::Unavailable,
+                        format!(
+                            "sandbox {id} is still running {}s after it was shut down",
+                            STOP_WAIT.as_secs()
+                        ),
                     )
                 })?
             }
@@ -621,7 +722,8 @@ pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::TempDir;
+    use crate::testing::{Answer, Script, StandIn, TempDir};
+    use std::sync::Arc;
 
     /// A home with a dist whose template is a small file. Nothing here boots
     /// a VM, so the other dist files are never opened.
@@ -754,32 +856,167 @@ mod tests {
         );
     }
 
+    /// Writes the `vm.json` a supervisor writes, in this phase.
+    fn vm_json(paths: &SandboxPaths, phase: &str) {
+        let state = serde_json::json!({
+            "v": 1, "state": phase, "pid": 1, "vm_pid": null, "pgid": 1,
+            "started_unix_ms": 1, "ready_unix_ms": null, "boot_ms": null,
+            "shim_version": "0.2.0", "agent_version": null, "ctl_protocol": 1,
+            "idle_timeout_secs": 900, "spec": "x",
+        });
+        fs::write(paths.vm_state(), state.to_string()).unwrap();
+    }
+
+    /// A stand-in supervisor of a running VM that holds the lock, and goes
+    /// away when it is told to shut down.
+    fn running_vm(paths: &SandboxPaths) -> StandIn {
+        let held = Lock::try_acquire(&paths.lock()).unwrap().unwrap();
+        vm_json(paths, "running");
+        let script: Script = Arc::new(|request: &serde_json::Value| match request["op"].as_str() {
+            Some("shutdown") => Answer::reply(serde_json::json!({
+                "ok": true, "clean": true, "forced": false, "detail": "",
+            }))
+            .then_exit(),
+            _ => Answer::reply(serde_json::json!({"ok": true, "execs": []})),
+        });
+        StandIn::start(&paths.run_dir(), Some(held), script)
+    }
+
     #[test]
-    fn a_running_sandbox_cannot_be_forked_or_removed() {
+    fn a_running_sandbox_cannot_be_forked_and_its_listing_says_so() {
         let (_tmp, home, dist) = fixture("store-busy");
         let id = new_sandbox(&home, &dist);
-        // Holding the lock is what running a command looks like.
-        let held = Lock::try_acquire(&home.sandbox(&id).lock())
-            .unwrap()
-            .unwrap();
+        let paths = home.sandbox(&id);
+        let standin = running_vm(&paths);
 
         let fork = CreateOptions {
             from: Some(id.clone()),
             ..CreateOptions::default()
         };
-        let err = format!("{:#}", create(&home, &dist, &fork).unwrap_err());
-        assert!(err.contains("running another command"), "{err}");
+        let err = create(&home, &dist, &fork).unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::Conflict);
+        assert!(format!("{err:#}").contains("enclo stop"), "{err:#}");
 
-        let err = format!("{:#}", remove(&home, &id, false).unwrap_err());
-        assert!(err.contains("--force"), "{err}");
-        assert!(list(&home).unwrap()[0].running);
+        let info = &list(&home).unwrap()[0];
+        assert!(info.running);
+        assert_eq!((info.state, info.commands), (State::Running, 0));
+        fs::create_dir_all(paths.exec(1).dir()).unwrap();
+        assert_eq!(list(&home).unwrap()[0].commands, 1);
+        drop(standin);
+        let info = &list(&home).unwrap()[0];
+        assert!(!info.running);
+        assert_eq!(info.state, State::Stopped);
+    }
 
+    #[test]
+    fn remove_takes_a_stopped_sandbox_and_shuts_an_idle_one_down_first() {
+        let (_tmp, home, dist) = fixture("store-remove");
+        let stopped = new_sandbox(&home, &dist);
+        remove(&home, &stopped, false).unwrap();
+        assert!(!home.sandbox(&stopped).dir().exists());
+        let err = remove(&home, &stopped, false).unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::NotFound);
+
+        let idle = new_sandbox(&home, &dist);
+        let mut standin = running_vm(&home.sandbox(&idle));
+        remove(&home, &idle, false).unwrap();
+        assert_eq!(standin.ops(), ["status", "shutdown"]);
+        // At once: a removal gives the processes no grace.
+        let shutdown = standin.seen.lock().unwrap()[1].clone();
+        assert_eq!(shutdown["grace_ms"], 0);
+        assert_eq!(shutdown["reason"], "remove");
+        standin.wait_gone();
+        assert!(!home.sandbox(&idle).dir().exists());
+    }
+
+    #[test]
+    fn remove_refuses_a_sandbox_with_commands_unless_forced() {
+        let (_tmp, home, dist) = fixture("store-remove-busy");
+        let id = new_sandbox(&home, &dist);
+        let paths = home.sandbox(&id);
+        let mut standin = running_vm(&paths);
+        fs::create_dir_all(paths.exec(4).dir()).unwrap();
+
+        let err = remove(&home, &id, false).unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::Conflict);
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("running 1 command") && text.contains("--force"),
+            "{text}"
+        );
+        assert!(standin.ops().is_empty(), "nothing was asked of the VM");
+        assert!(paths.dir().is_dir());
+
+        remove(&home, &id, true).unwrap();
+        assert_eq!(standin.ops(), ["status", "shutdown"]);
+        standin.wait_gone();
+        assert!(!paths.dir().exists());
+
+        // The lock held by something that is not a VM, a copy or a
+        // removal, is refused without force.
+        let other = new_sandbox(&home, &dist);
+        let held = Lock::try_acquire(&home.sandbox(&other).lock())
+            .unwrap()
+            .unwrap();
+        let err = remove(&home, &other, false).unwrap_err();
+        assert!(format!("{err:#}").contains("--force"), "{err:#}");
         drop(held);
-        assert!(!list(&home).unwrap()[0].running);
+        remove(&home, &other, false).unwrap();
+    }
+
+    #[test]
+    fn last_used_is_the_later_of_the_used_file_and_the_newest_command() {
+        let (_tmp, home, dist) = fixture("store-last-used");
+        let id = new_sandbox(&home, &dist);
+        let paths = home.sandbox(&id);
+        assert_eq!(last_used(&paths), None);
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let touch = |path: &Path, secs: u64| {
+            fs::write(path, b"{}").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(at(secs))
+                .unwrap();
+        };
+        // An exec of 0.1.0, which has a spec.json and no request.json.
+        fs::create_dir_all(paths.exec(1).dir()).unwrap();
+        touch(&paths.exec(1).old_spec(), 1_700_000_000);
+        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_000)));
+        // One of now, with its request.
+        fs::create_dir_all(paths.exec(2).dir()).unwrap();
+        touch(&paths.exec(2).request(), 1_700_000_100);
+        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_100)));
+        // The supervisor marked a later use, its shutdown.
+        touch(&paths.used(), 1_700_000_500);
+        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_500)));
+        touch(&paths.used(), 1_600_000_000);
+        assert_eq!(last_used(&paths), Some(clock::rfc3339(1_700_000_100)));
+    }
+
+    #[test]
+    fn a_sandbox_made_by_0_1_0_is_read_listed_and_removed() {
+        let (_tmp, home, dist) = fixture("store-old");
+        let id = new_sandbox(&home, &dist);
+        let paths = home.sandbox(&id);
+        // Its meta.json, as 0.1.0 wrote it: no idle timeout.
+        let old = format!(
+            "{{\n  \"id\": \"{id}\",\n  \"created\": \"2026-11-27T16:40:02Z\",\n  \
+             \"cpus\": 1,\n  \"memory_mib\": 256,\n  \"network\": true,\n  \
+             \"forked_from\": null,\n  \"label\": \"mcp\"\n}}\n"
+        );
+        fs::write(paths.meta(), &old).unwrap();
+        fs::write(paths.runner_pid(), b"999999 3\n").unwrap();
+        let meta = load(&home, &id).unwrap();
+        assert_eq!((meta.cpus, meta.memory_mib), (1, 256));
+        assert_eq!(meta.idle_timeout_secs, None);
+        assert_eq!(meta.label.as_deref(), Some("mcp"));
+        let info = &list(&home).unwrap()[0];
+        assert_eq!(info.state, State::Stopped);
+        // Never rewritten by reading it.
+        assert_eq!(fs::read_to_string(paths.meta()).unwrap(), old);
         remove(&home, &id, false).unwrap();
-        assert!(list(&home).unwrap().is_empty());
-        let err = format!("{:#}", remove(&home, &id, false).unwrap_err());
-        assert!(err.contains("does not exist"), "{err}");
     }
 
     #[test]
@@ -1067,12 +1304,16 @@ mod tests {
             assert_eq!(info.current, info.meta.id == second.as_str());
             assert_eq!(info.last_used, None);
             assert!(!info.running);
+            assert_eq!(info.state, State::Stopped);
+            assert_eq!(info.disk_size_bytes, b"template".len() as u64);
         }
         let json = serde_json::to_value(&all[0]).unwrap();
         assert!(
             json["id"].is_string() && json["disk_bytes"].is_u64(),
             "{json}"
         );
+        assert_eq!(json["state"], "stopped");
+        assert_eq!(json["commands"], 0);
     }
 
     #[test]

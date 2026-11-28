@@ -2,15 +2,17 @@
 # End to end test of the `enclo` command.
 #
 # Installs into a temporary ENCLO_HOME, then drives the installed binary the
-# way a person or a harness would: new, exec, run, ls, rm and doctor, plus
-# the parts that are easy to get wrong, which are streaming, timeouts, the
-# one-command-at-a-time lock, a command that outlives the process that
-# started it, and a command that prints far more than is kept.
+# way a person or a harness would: new, exec, run, kill, stop, ls, rm and
+# doctor, plus the parts that are easy to get wrong, which are streaming,
+# timeouts, several commands at once in a sandbox that stays up, background
+# processes that outlive their command, a command that outlives the process
+# that started it, and a command that prints far more than is kept.
 #
-# It also does what a careful user never would: kills the shim under a
-# running VM, kills the runner, kills `new` halfway, floods the guest
-# console, restarts the guest from inside, fills the volume, and points
-# enclo at directories it should not use.
+# It also does what a careful user never would: kills the supervisor or the
+# VM process under a running command, stops the supervisor with SIGSTOP,
+# deletes a home under a live VM, installs again under one, kills `new`
+# halfway, floods the guest console, restarts the guest from inside, fills
+# the volume, and points enclo at directories it should not use.
 #
 # It boots real VMs, so it needs a machine that can, and a network for the
 # `apk add` check. Run `make guest shim cli` first, or just `make e2e`.
@@ -22,7 +24,12 @@
 # itself a virtual machine. So nothing here sleeps for a fixed time and then
 # expects a command to be running. A command that has to be running prints a
 # line first and the test waits for that line, and every bound on how long
-# something may take is worked out from one command timed at the start.
+# something may take is worked out from two commands timed at the start: a
+# cold one, which boots the sandbox, and a warm one, which finds it up.
+#
+# Every VM this suite starts has the temporary directory in its command
+# line, so the cleanup can find them all, and the last check is that none
+# is left.
 # ENCLO_MEMORY_MIB is passed on to enclo, so a slow host can run the whole
 # suite with sandboxes that boot faster.
 #
@@ -42,17 +49,31 @@ unset ENCLO_DIST
 export CLAUDE_CONFIG_DIR=$tmp/claude CODEX_HOME=$tmp/codex
 # One check states how many vCPUs a sandbox has by default, so the caller's
 # own default must not reach it.
-unset ENCLO_CPUS
+unset ENCLO_CPUS ENCLO_IDLE_TIMEOUT_SECS
+# A backstop: a VM this suite leaves behind by mistake powers off by itself.
+export ENCLO_IDLE_TIMEOUT_SECS=180
 enclo=$ENCLO_HOME/bin/enclo
 sandboxes=$ENCLO_HOME/sandboxes
+# The build, which stays when the install is removed at the end.
+built=$repo/target/release/enclo
 
 # The mount point of the small volume made for the full-volume checks.
 mounted=
 
+# stop_everything: every VM of every home this suite made is stopped, and
+# whatever is left of them is killed. Before a volume is detached or a
+# directory removed, so that no VM keeps files open in it.
+stop_everything() {
+    local home
+    for home in "$ENCLO_HOME" "$tmp/open" "$tmp/long-"* "$tmp/vol/home" "$tmp/shared" \
+        "$tmp/doomed"; do
+        [ -d "$home/sandboxes" ] || continue
+        ENCLO_HOME=$home "$built" stop --all --grace 0 >/dev/null 2>&1
+    done
+    pkill -KILL -f "$tmp/" 2>/dev/null
+}
 cleanup() {
-    if [ -x "$enclo" ]; then
-        "$enclo" rm --all --force >/dev/null 2>&1
-    fi
+    stop_everything
     if [ -n "$mounted" ]; then
         hdiutil detach -quiet -force "$mounted" >/dev/null 2>&1
     fi
@@ -141,11 +162,11 @@ mode_of() {
         stat -c %a "$1"
     fi
 }
-# How long one command takes on this host from start to end, boot and
-# shutdown included, in whole seconds rounded up, and how long to wait for a
-# command that was just started to print its first line. Both are set from a
-# measurement once there is a sandbox to measure in. Until then they are
-# what a slow host would give.
+# How long one command takes on this host when it has to boot the sandbox,
+# in whole seconds rounded up, and how long to wait for a command that was
+# just started to print its first line. Both are set from a measurement
+# once there is a sandbox to measure in. Until then they are what a slow
+# host would give.
 one_s=15
 patience=60
 # started <file> <line>: waits until the file holds that line, which is the
@@ -199,9 +220,46 @@ unmounted() {
         *needs_recovery*) return 1 ;;
     esac
 }
-# The word the shim's last report has for how the guest's disk was left.
-shutdown_of() {
-    sed -n 's/.*"shutdown": *"\([a-z]*\)".*/\1/p' "$sandboxes/$1/run/report.json" 2>/dev/null
+# What last.json says of how the last VM of a sandbox ended: its reason,
+# and clean or unclean, as in `stop clean`.
+ending_of() {
+    python3 -I -c '
+import json, sys
+try:
+    last = json.load(open(sys.argv[1]))
+    print(last["reason"], "clean" if last["clean"] else "unclean")
+except (OSError, ValueError, KeyError):
+    print("none")
+' "${2:-$sandboxes}/$1/run/last.json"
+}
+# The process id of a sandbox's supervisor, from vm.json, or nothing.
+supervisor_of() {
+    sed -n 's/^ *"pid": *\([0-9][0-9]*\).*/\1/p' "${2:-$sandboxes}/$1/run/vm.json" 2>/dev/null
+}
+# The processes of a sandbox's VM: its supervisor and its VM process, which
+# both name its spec.
+vm_processes() {
+    pgrep -f "enclo-shim (serve|vm) .*${2:-$sandboxes}/$1/run/spec.json"
+}
+# Whether a sandbox's lock is free, which is whether no process of its VM
+# is left.
+lock_free() {
+    python3 -I -c '
+import fcntl, sys
+with open(sys.argv[1], "r+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+' "${2:-$sandboxes}/$1/lock" 2>/dev/null
+}
+# stopped_within <seconds> <id> [sandboxes]: waits until the sandbox's lock
+# is free and leaves in `took` how long that was.
+stopped_within() {
+    local tenths=0
+    while ! lock_free "$2" "${3:-}" && [ "$tenths" -lt $(($1 * 10)) ]; do
+        sleep 0.1
+        tenths=$((tenths + 1))
+    done
+    took=$((tenths / 10)).$((tenths % 10))
+    lock_free "$2" "${3:-}"
 }
 
 echo "==> install into $ENCLO_HOME"
@@ -222,13 +280,14 @@ run "$enclo" version
 holds "enclo version prints a version" "$out" '^enclo [0-9]+\.[0-9]+\.[0-9]+$'
 run "$enclo" help
 same "enclo help succeeds" "$status" 0
-check "the usage fits on one screen" test "$(printf '%s\n' "$out" | wc -l)" -le 24
+check "the usage fits on one screen" test "$(printf '%s\n' "$out" | wc -l)" -le 40
 
 echo "==> doctor"
 run "$enclo" doctor
 same "doctor passes" "$status" 0
-same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 3
+same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 4
 holds "doctor booted a sandbox" "$out" '^ok +boot: a sandbox booted'
+holds "and shut it down cleanly" "$out" '^ok +shutdown: clean$'
 booted=$(printf '%s\n' "$out" | sed -n 's/^ok  *boot: a sandbox booted in \([0-9]*\) ms.*/\1/p')
 if [ "${booted:-0}" -gt 2000 ]; then
     holds "that took $booted ms, so doctor says the host boots slowly and why" "$out" \
@@ -268,15 +327,27 @@ same "none of them left a sandbox, and current is unchanged" \
     "$("$enclo" ls --json | grep -c '"id":')$(cat "$ENCLO_HOME/current")" "1$id"
 
 echo "==> how fast this host boots"
+# The first command boots the sandbox. The second finds it up.
 run "$enclo" exec "$id" true
 one_ms=$(sed -n 's/.*"total_ms": *\([0-9][0-9]*\).*/\1/p' "$sandboxes/$id/execs/1/result.json" 2>/dev/null)
 if [ "$status" = 0 ] && [ -n "$one_ms" ]; then
-    ok "one command takes $one_ms ms here, boot and shutdown included"
+    ok "a cold command takes $one_ms ms here, the boot included"
     one_s=$(((one_ms + 999) / 1000))
     patience=$((10 + 3 * one_s))
 else
     bad "one command could be timed" "exit status $status, total_ms \"$one_ms\""
 fi
+run "$enclo" exec "$id" true
+warm_ms=$(sed -n 's/.*"total_ms": *\([0-9][0-9]*\).*/\1/p' "$sandboxes/$id/execs/2/result.json" 2>/dev/null)
+check "a warm one takes ${warm_ms:-?} ms, less than the cold one" \
+    test "$status" = 0 -a "${warm_ms:-999999}" -lt "${one_ms:-0}"
+holds "only the cold one records a boot" \
+    "$(tr -d '\n ' <"$sandboxes/$id/execs/1/result.json")$(tr -d '\n ' <"$sandboxes/$id/execs/2/result.json")" \
+    '"boot_ms":[0-9.]+,.*"boot_ms":null'
+started=$(date +%s)
+for n in 1 2 3 4 5; do "$enclo" exec "$id" true; done
+warm_took=$(($(date +%s) - started))
+check "five warm commands take ${warm_took}s together, not five boots" test "$warm_took" -le 3
 
 echo "==> exec"
 run "$enclo" exec "$id" "echo hello; echo problem >&2"
@@ -307,16 +378,20 @@ holds "--json has stdout" "$out" '"stdout":"out\\n"'
 holds "--json has stderr" "$out" '"stderr":"err\\n"'
 holds "--json has signal, timed_out and duration_ms" "$out" \
     '"duration_ms":[0-9]+.*"signal":null.*"timed_out":false'
+holds "--json has error_code and ended_by" "$out" '"ended_by":null.*"error_code":null'
 same "--json prints one line and streams nothing else" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')$err" 1
 run "$enclo" exec sb_abcdefgh "true"
 same "an unknown sandbox is enclo's failure: 125" "$status" 125
 holds "and says so" "$err" 'sb_abcdefgh does not exist'
 run "$enclo" exec "../$id" "true"
 same "a malformed id is refused: 125" "$status" 125
-check "exec directories hold spec, output, log and result" \
-    test -f "$sandboxes/$id/execs/1/spec.json" -a -f "$sandboxes/$id/execs/1/stdout" \
-    -a -f "$sandboxes/$id/execs/1/stderr" -a -f "$sandboxes/$id/execs/1/shim.log" \
-    -a -f "$sandboxes/$id/execs/1/result.json"
+check "exec directories hold the request, the output and the result" \
+    test -f "$sandboxes/$id/execs/1/request.json" -a -f "$sandboxes/$id/execs/1/stdout" \
+    -a -f "$sandboxes/$id/execs/1/stderr" -a -f "$sandboxes/$id/execs/1/result.json"
+same "and one VM ran them all, a supervisor and a VM process" "$(vm_processes "$id" | wc -l | tr -d ' ')" 2
+check "its run directory has the boot's spec, its log and vm.json" \
+    test -f "$sandboxes/$id/run/spec.json" -a -f "$sandboxes/$id/run/shim.log" \
+    -a -f "$sandboxes/$id/run/vm.json" -a -S "$sandboxes/$id/run/ctl.sock"
 
 echo "==> persistence"
 run "$enclo" exec current "echo kept > /root/note && mkdir -p /srv/data && echo more > /srv/data/file"
@@ -333,12 +408,17 @@ run "$enclo" exec current "sleep 300 & echo started"
 same "a command that leaves a process behind returns" "$out$status" started0
 number=$(newest_exec "$id")
 job_ms=$(sed -n 's/.*"total_ms": *\([0-9][0-9]*\).*/\1/p' "$sandboxes/$id/execs/$number/result.json" 2>/dev/null)
-check "and at once: ${job_ms:-?} ms, where a command alone takes $one_ms ms and 2000 more are allowed" \
-    test "${job_ms:-999999}" -lt "$((${one_ms:-15000} + 2000))"
-run "$enclo" exec current "sleep 300 >/dev/null 2>&1 & echo started"
+check "and at once: ${job_ms:-?} ms, where a warm command takes $warm_ms ms and 2000 more are allowed" \
+    test "${job_ms:-999999}" -lt "$((${warm_ms:-15000} + 2000))"
+run "$enclo" exec current "nohup sleep 301 >/dev/null 2>&1 & echo started"
 same "so does one whose process gave the pipes up" "$out$status" started0
-run "$enclo" exec current "pgrep sleep || echo none"
-same "and the process does not survive into the next exec" "$out" none
+run "$enclo" exec current "pgrep -x sleep | wc -l"
+same "both processes are still there in the next exec" "$out" 2
+run "$enclo" stop "$id"
+same "enclo stop shuts the sandbox down" "$out$status" "$id stopped0"
+same "and its last.json says how" "$(ending_of "$id")" "stop clean"
+run "$enclo" exec current "pgrep -x sleep || echo none; cat /root/note"
+same "after it the processes are gone and the files are not" "$(echo $out)" "none kept"
 
 echo "==> streaming"
 "$enclo" exec current "echo first; sleep 4; echo second" >"$tmp/stream.out" 2>&1 &
@@ -352,72 +432,55 @@ wait "$pid"
 same "the rest arrives by the end" "$(echo $(cat "$tmp/stream.out"))" "first second"
 
 echo "==> timeout"
+run "$enclo" exec current "nohup sleep 302 >/dev/null 2>&1 & echo started"
+before=$(supervisor_of "$id")
 started=$(date +%s)
 run "$enclo" exec current --timeout 2 "echo before; sleep 120"
 took=$(($(date +%s) - started))
 same "a command over its timeout gives 124" "$status" 124
 same "its output up to then was delivered" "$out" before
-holds "enclo says it timed out" "$err" 'timed out after 2s'
-# The timeout counts from when the command starts in the guest. The whole
-# exec is a boot, those two seconds, and a shutdown, with room for a boot
-# that is slower this time. The command itself would run for 120.
-allowed=$((2 + 6 + 2 * one_s))
+holds "enclo says it timed out, and that the sandbox is still running" "$err" \
+    'timed out after 2s and was stopped. The sandbox is still running'
+# The timeout counts from when the command starts in the guest, and the
+# sandbox is up. The command itself would run for 120.
+allowed=$((2 + 6 + one_s))
 check "it stopped at the timeout, not later (took ${took}s, ${allowed}s allowed)" \
     test "$took" -le "$allowed"
 holds "the result records a timeout" "$(cat "$sandboxes/$id/execs/$(newest_exec "$id")/result.json")" \
     '"timed_out": true'
-# The command was ended inside the guest, which then unmounted its disk like
-# after any other command. Nothing is left for a journal to replay.
-holds "the shim's report says the guest was shut down cleanly" \
-    "$(tr -d '\n ' <"$sandboxes/$id/run/report.json" 2>/dev/null)" '"shutdown":"clean"'
+holds "ended by the timeout" "$(tr -d '\n ' <"$sandboxes/$id/execs/$(newest_exec "$id")/result.json")" \
+    '"ended_by":"timeout"'
+same "the same supervisor runs the sandbox before and after" "$(supervisor_of "$id")" "$before"
+run "$enclo" exec current "pgrep -x sleep >/dev/null && echo survived"
+same "and a process an earlier command left survived it" "$out" survived
+# A command that is printing when its time is up. The supervisor's deadline
+# then falls in the middle of a frame of output, about every other time, and
+# it has to go on reading from there to end the command. Three rounds, so
+# that a supervisor which loses its place is caught.
+flood=
+for round in 1 2 3; do
+    "$enclo" exec current --timeout 1 "yes" >/dev/null 2>"$tmp/flood.err"
+    flood="$flood $?"
+done
+same "a command that is printing at its timeout gives 124, three times" "$flood" " 124 124 124"
+same "and the sandbox kept its supervisor through all of it" "$(supervisor_of "$id")" "$before"
+run "$enclo" stop "$id"
+same "stop after the timeouts is clean" "$(ending_of "$id")" "stop clean"
 if [ -n "$e2fsck" ]; then
-    check "and the disk is clean at once, before any other boot" \
-        "$e2fsck" -fn "$sandboxes/$id/disk.ext4"
+    check "and the disk is clean" "$e2fsck" -fn "$sandboxes/$id/disk.ext4"
 else
-    echo "  skip  the disk is clean at once: e2fsck not found"
+    echo "  skip  the disk is clean: e2fsck not found"
 fi
-# The report is the guest's own word. The disk's superblock is the proof.
+# last.json is the guest's own word. The disk's superblock is the proof.
 if [ -n "$dumpe2fs" ]; then
     check "and it was unmounted: its journal needs no recovery" \
         unmounted "$sandboxes/$id/disk.ext4"
 else
     echo "  skip  the disk was unmounted: dumpe2fs not found"
 fi
-# A command that is printing when its time is up. The shim's deadline then
-# falls in the middle of a frame of output, about every other time, and the
-# shim has to go on reading from there to end the command and power off.
-# Three rounds, so that a shim which loses its place is caught.
-flood=
-unclean=
-for round in 1 2 3; do
-    "$enclo" exec current --timeout 1 "yes" >/dev/null 2>"$tmp/flood.err"
-    flood="$flood $?:$(shutdown_of "$id")"
-    [ -z "$dumpe2fs" ] || unmounted "$sandboxes/$id/disk.ext4" || unclean="$unclean $round"
-done
-if [ "$flood" = " 124:clean 124:clean 124:clean" ]; then
-    ok "a command that is printing at its timeout gives 124 and a clean shutdown, three times"
-else
-    bad "a command that is printing at its timeout gives 124 and a clean shutdown, three times" \
-        "got$flood, and enclo said: $(tail -3 "$tmp/flood.err")"
-fi
-if [ -n "$dumpe2fs" ]; then
-    same "and the disk was unmounted each time" "$unclean" ""
-else
-    echo "  skip  the disk was unmounted each time: dumpe2fs not found"
-fi
 run "$enclo" exec current "cat /root/note; jq --version >/dev/null && echo jq-ok"
 same "the sandbox boots again, with its files and packages" "$(echo $out)" "kept jq-ok"
 same "and that exec succeeds" "$status" 0
-if [ -n "$e2fsck" ]; then
-    check "the disk is clean after the next shutdown" "$e2fsck" -fn "$sandboxes/$id/disk.ext4"
-else
-    echo "  skip  the disk is clean after the next shutdown: e2fsck not found"
-fi
-if [ -n "$dumpe2fs" ]; then
-    check "and was unmounted then too" unmounted "$sandboxes/$id/disk.ext4"
-else
-    echo "  skip  the disk was unmounted then too: dumpe2fs not found"
-fi
 
 echo "==> a mount left inside the sandbox"
 # A mount outlives the processes of the command that made it. Left inside
@@ -425,9 +488,10 @@ echo "==> a mount left inside the sandbox"
 # it, unless the guest takes it away before it unmounts.
 run "$enclo" exec current "mount -t tmpfs none /mnt && echo left > /root/mounted && cat /root/mounted"
 same "a command may mount a filesystem and leave it mounted" "$out$status" left0
-same "the guest still shuts down cleanly" "$(shutdown_of "$id")" clean
-lacks "and has nothing to report about its unmounts" \
-    "$(cat "$sandboxes/$id/execs/$(newest_exec "$id")/shim.log")" 'the guest reported while shutting down'
+run "$enclo" stop "$id"
+same "the guest still shuts down cleanly" "$(ending_of "$id")" "stop clean"
+holds "and has nothing to report about its unmounts" \
+    "$(tr -d '\n ' <"$sandboxes/$id/run/last.json")" '"detail":""'
 if [ -n "$dumpe2fs" ]; then
     check "the disk was unmounted, with the mount gone first" unmounted "$sandboxes/$id/disk.ext4"
 else
@@ -437,25 +501,38 @@ run "$enclo" exec current "cat /root/mounted; grep -c ' /mnt ' /proc/mounts"
 same "what the command wrote is kept, and the mount is not there at the next boot" \
     "$(echo $out)" "left 0"
 
-echo "==> one command at a time"
-"$enclo" exec current "echo begun; sleep 5; echo slow-done" >"$tmp/slow.out" 2>&1 &
-pid=$!
-started "$tmp/slow.out" begun
-holds "ls shows the sandbox as running" "$("$enclo" ls)" "$id .* running\$"
-run "$enclo" exec current "echo must-not-run"
-same "a second exec on a busy sandbox is refused with 125" "$status" 125
-same "it ran nothing" "$out" ""
-holds "it says why" "$err" "sandbox $id is running another command"
+echo "==> several commands at once"
+"$enclo" exec current "echo begun-a; sleep 30; echo a-done" >"$tmp/a.out" 2>&1 &
+pid_a=$!
+started "$tmp/a.out" begun-a
+number_a=$(newest_exec "$id")
+"$enclo" exec current "echo begun-b; sleep 4; echo b-done" >"$tmp/b.out" 2>&1 &
+pid_b=$!
+started "$tmp/b.out" begun-b
+holds "ls shows the sandbox running two commands" "$("$enclo" ls)" "$id +running \(2\) "
+run "$enclo" exec current "echo beside"
+same "a third one runs beside them at once" "$out$status" beside0
+run "$enclo" kill "$id"
+same "kill with no exec named refuses to guess between two" "$status" 1
+holds "and lists them" "$err" "running 2 commands, execs [0-9]+, [0-9]+"
+run "$enclo" kill "$id" "$number_a"
+same "kill ends the one it names" "$out$status" "ended exec $number_a in ${id}0"
+wait "$pid_a"
+same "that command's exec exits with 143" "$?" 143
+holds "and says it was killed" "$(cat "$tmp/a.out")" 'ended by `enclo kill`'
+lacks "before it printed its end" "$(cat "$tmp/a.out")" 'a-done'
+holds "the other is still running" "$("$enclo" ls)" "$id +running \(1\) "
 run "$enclo" rm "$id"
-same "rm refuses a running sandbox" "$status" 1
+same "rm refuses a sandbox that runs a command" "$status" 1
 holds "and offers --force" "$err" '--force'
 run "$enclo" new --from "$id"
-same "a running sandbox cannot be forked" "$status" 1
-wait "$pid"
-same "the first command was not disturbed" "$(echo $(cat "$tmp/slow.out"))" "begun slow-done"
-holds "ls shows the sandbox as idle again" "$("$enclo" ls)" "$id .* idle\$"
-run "$enclo" exec current "echo free"
-same "and the next exec runs" "$out" free
+same "a running sandbox cannot be copied yet" "$status" 1
+holds "and the refusal says to stop it first" "$err" 'enclo stop'
+wait "$pid_b"
+same "the other command was not disturbed" "$?$(echo $(cat "$tmp/b.out"))" "0begun-b b-done"
+holds "ls shows the sandbox up with nothing running" "$("$enclo" ls)" "$id +running +20"
+run "$enclo" kill "$id"
+same "kill with nothing running says so" "$out$status" "sandbox $id is not running a command0"
 
 echo "==> a command that outlives the process that started it"
 "$enclo" exec current "echo begun; sleep 4; echo detached-done; echo finished > /root/detached" \
@@ -467,8 +544,8 @@ kill -9 "$pid"
 wait "$pid" 2>/dev/null
 check "the starting process is gone" test ! -e "/proc/$pid" -a -z "$(ps -p "$pid" -o pid=)"
 check "no result yet: the command is still running" test ! -e "$sandboxes/$id/execs/$number/result.json"
-holds "the sandbox is still busy" "$("$enclo" ls)" "$id .* running\$"
-wait_for_file "$sandboxes/$id/execs/$number/result.json" $((20 + 2 * one_s))
+holds "the sandbox is still running it" "$("$enclo" ls)" "$id +running \(1\) "
+wait_for_file "$sandboxes/$id/execs/$number/result.json" $((20 + one_s))
 holds "the result appears anyway, with exit code 0" \
     "$(cat "$sandboxes/$id/execs/$number/result.json" 2>/dev/null)" '"exit_code": 0'
 same "the output was kept" "$(echo $(cat "$sandboxes/$id/execs/$number/stdout"))" \
@@ -480,15 +557,18 @@ echo "==> interrupt"
 "$enclo" exec current "echo begun; sleep 120" >"$tmp/int.out" 2>"$tmp/int.err" &
 pid=$!
 started "$tmp/int.out" begun
+before=$(supervisor_of "$id")
 # SIGTERM, because a shell script starts its background jobs with SIGINT
 # ignored, and enclo leaves an ignored signal ignored.
 kill -TERM "$pid"
 wait "$pid"
 same "an interrupted exec exits with 128 plus the signal" "$?" 143
-holds "it says the command was stopped" "$(cat "$tmp/int.err")" 'interrupted, the command in .* was stopped'
-holds "the sandbox is free at once" "$("$enclo" ls)" "$id .* idle\$"
+holds "it says its command was stopped and the sandbox runs on" "$(cat "$tmp/int.err")" \
+    'interrupted, so exec [0-9]+ in .* was stopped. The sandbox is still running'
+holds "ls still says running, with nothing running in it" "$("$enclo" ls)" "$id +running +20"
+same "on the same supervisor" "$(supervisor_of "$id")" "$before"
 run "$enclo" exec current "cat /root/note"
-same "and still boots with its files" "$out" kept
+same "and the next command finds its files" "$out" kept
 
 echo "==> a guest that floods its console"
 run "$enclo" exec current --timeout 4 "cat /dev/zero > /dev/hvc0"
@@ -498,7 +578,12 @@ check "console.log stayed small on the host: $size bytes" test "$size" -le 10485
 check "and so did the whole run directory" \
     test "$(du -sk "$sandboxes/$id/run" | cut -f1)" -lt 2048
 run "$enclo" exec current "echo marker-on-the-console > /dev/console; echo done"
-same "the console works on the next boot" "$out$status" done0
+same "the console still works" "$out$status" done0
+tries=20
+while ! grep -q marker-on-the-console "$sandboxes/$id/run/console.log" && [ "$tries" -gt 0 ]; do
+    sleep 0.1
+    tries=$((tries - 1))
+done
 check "and its log holds the end of what the guest wrote" \
     grep -q marker-on-the-console "$sandboxes/$id/run/console.log"
 
@@ -511,63 +596,72 @@ lacks "and does not send the reader to check the install" "$err" 'doctor'
 number=$(newest_exec "$id")
 holds "the result records it as the sandbox's doing" \
     "$(cat "$sandboxes/$id/execs/$number/result.json")" '"status": "sandbox_stopped"'
-check "the console's end is kept in the shim's log for a person to read" \
-    grep -q 'evil.example' "$sandboxes/$id/execs/$number/shim.log"
+check "the console's end is kept in console.log for a person to read" \
+    grep -q 'evil.example' "$sandboxes/$id/run/console.log"
+stopped_within 15 "$id"
+same "last.json says the guest stopped by itself" "$(ending_of "$id" | cut -d' ' -f1)" guest
 run "$enclo" exec current "cat /root/note"
-same "the sandbox boots again with its files" "$out$status" kept0
+same "the next command boots it again, with its files" "$out$status" kept0
 
-echo "==> the shim is killed and leaves its VM behind"
+echo "==> the supervisor is killed under a running command"
 "$enclo" exec current "echo begun; sleep 60" >"$tmp/orphan.out" 2>"$tmp/orphan.err" &
 pid=$!
 started "$tmp/orphan.out" begun
 number=$(newest_exec "$id")
-supervisor=$(pgrep -f "enclo-shim run $sandboxes/$id/execs/$number/spec.json" | head -1)
-vm=$(pgrep -f "enclo-shim vm $sandboxes/$id/execs/$number/spec.json" | head -1)
-check "the shim is running" alive "$supervisor"
+supervisor=$(pgrep -f "enclo-shim serve .*$sandboxes/$id/run/spec.json" | head -1)
+vm=$(pgrep -f "enclo-shim vm $sandboxes/$id/run/spec.json" | head -1)
+check "the supervisor is running" alive "$supervisor"
 check "and so is its VM process" alive "$vm"
 kill -9 "$supervisor"
+stopped_within 35 "$id"
+same "the VM is gone and the lock free within 35 s: it took ${took}s" "$?" 0
 wait "$pid"
-same "the exec ends with 125" "$?" 125
-holds "and says the shim was killed" "$(cat "$tmp/orphan.err")" 'enclo-shim was ended by signal 9'
-# The lock is the VM's to hold until it is gone. The runner used to unlock
-# for it, and the next command then booted a second VM on the same disk.
-check "the VM does not outlive the result" wait_gone "$vm"
-# The runner leaves the VM to stop by itself. Its guest saw the connection
-# close and unmounted. A runner that killed the group would leave a mounted
-# disk with its journal to replay.
+same "the exec that was running ends with 125" "$?" 125
+holds "and says the sandbox went down under it" "$(cat "$tmp/orphan.err")" \
+    'went down while this command ran'
+holds "its result says so for any later reader" \
+    "$(tr -d '\n ' <"$sandboxes/$id/execs/$number/result.json")" '"error_code":"unavailable"'
 if [ -n "$dumpe2fs" ]; then
     check "and its guest unmounted the disk on the way down" unmounted "$sandboxes/$id/disk.ext4"
 fi
 run "$enclo" exec current "echo b1 > /root/b1; echo b2 > /root/b2; sync; ls /root | grep -c '^b'"
-same "the next command has the disk to itself" "$out$status" 20
-run "$enclo" exec current "cat /root/b1 /root/b2 /root/note"
-same "and what it wrote is still there afterwards" "$(echo $out)" "b1 b2 kept"
-check "no pid file is left behind" test ! -e "$sandboxes/$id/runner.pid"
+same "the next command boots a VM that has the disk to itself" "$out$status" 20
+run "$enclo" stop "$id"
+same "it stops cleanly" "$(ending_of "$id")" "stop clean"
 if [ -n "$e2fsck" ]; then
-    check "the disk is sound" "$e2fsck" -fn "$sandboxes/$id/disk.ext4"
+    check "and the disk is sound" "$e2fsck" -fn "$sandboxes/$id/disk.ext4"
 fi
 
-echo "==> the runner is killed and the command finishes without it"
-"$enclo" exec current "echo started; sleep 4; echo payload > /root/kept-by-orphan; echo finished; exit 3" \
-    >"$tmp/norunner.out" 2>"$tmp/norunner.err" &
+echo "==> the VM process is killed under a running command"
+"$enclo" exec current "echo begun; sleep 60" >"$tmp/vmkill.out" 2>"$tmp/vmkill.err" &
 pid=$!
-started "$tmp/norunner.out" started
-runner=$(pgrep -f "enclo _exec $id " | head -1)
-check "the runner is running" alive "$runner"
-kill -9 "$runner"
-sleep 0.3
-holds "the sandbox is still busy: the VM holds the lock" "$("$enclo" ls)" "$id .* running\$"
-run "$enclo" exec current "echo must-not-run"
-same "a second exec is refused meanwhile" "$status$out" 125
+started "$tmp/vmkill.out" begun
+vm=$(pgrep -f "enclo-shim vm $sandboxes/$id/run/spec.json" | head -1)
+check "the VM process is running" alive "$vm"
+kill -9 "$vm"
 wait "$pid"
-same "the first exec exits with the command's own status, read from the shim's report" "$?" 3
-same "with all of its output" "$(echo $(cat "$tmp/norunner.out"))" "started finished"
-holds "the result is the command's and not a guess" \
-    "$(tr -d '\n ' <"$sandboxes/$id/execs/$(newest_exec "$id")/result.json")" \
-    '"status":"exited","exit_code":3'
-run "$enclo" exec current "cat /root/kept-by-orphan"
-same "and its work is on the disk" "$out" payload
-check "the dead runner's pid file is gone" test ! -e "$sandboxes/$id/runner.pid"
+same "the exec that was running ends with 125" "$?" 125
+holds "and says the sandbox went down" "$(cat "$tmp/vmkill.err")" 'shut itself down or restarted'
+stopped_within 15 "$id"
+same "the supervisor sees it and goes too" "$?" 0
+same "last.json says the VM died" "$(ending_of "$id" | cut -d' ' -f1)" vm_died
+run "$enclo" exec current "cat /root/b1 /root/b2 /root/note"
+same "the next command boots again, and what was written before is there" "$(echo $out)" "b1 b2 kept"
+
+echo "==> a supervisor that is stopped with SIGSTOP"
+supervisor=$(supervisor_of "$id")
+check "the sandbox is up" alive "$supervisor"
+kill -STOP "$supervisor"
+started=$(date +%s)
+run "$enclo" stop "$id"
+took=$(($(date +%s) - started))
+same "enclo stop still stops it" "$status" 0
+holds "by ending its processes" "$out" "^$id stopped by force"
+check "and returns in ${took}s, not at the end of a long wait" test "$took" -le 30
+check "nothing of that VM is left" test -z "$(vm_processes "$id")"
+check "and the lock is free" lock_free "$id"
+run "$enclo" exec current "cat /root/note"
+same "the next command boots it again" "$out$status" kept0
 
 echo "==> a 40 MiB burst of output"
 limit=16777216
@@ -596,6 +690,9 @@ check "the enclo process stayed small while it streamed (peak ${peak} KiB)" \
     test "$peak" -gt 0 -a "$peak" -lt 20480
 
 echo "==> new --from"
+# A copy of a running sandbox comes in a later version. For now the parent
+# is stopped first.
+"$enclo" stop "$id" >/dev/null
 run "$enclo" new --from "$id" --json
 same "new --from succeeds" "$status" 0
 fork=$(printf '%s\n' "$out" | sed -n 's/.*"id": "\(sb_[a-z0-9]*\)".*/\1/p')
@@ -610,13 +707,13 @@ same "current now means the fork" "$(cat "$ENCLO_HOME/current")" "$fork"
 echo "==> ls"
 run "$enclo" ls
 same "ls lists both sandboxes under a header" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" 3
-holds "ls has the columns" "$out" 'ID +CREATED +LAST USED +DISK +STATE'
-holds "ls marks the current sandbox" "$out" "^\\* $fork "
-holds "ls shows when a sandbox was made and last used" "$out" \
-    "^  $id +20[0-9-]+T[0-9:]+Z +20[0-9-]+T[0-9:]+Z +[0-9.]+[KMG] +idle\$"
+holds "ls has the columns" "$out" 'ID +STATE +CREATED +LAST USED +DISK$'
+holds "ls marks the current sandbox, which is up" "$out" "^\\* $fork +running +20"
+holds "ls shows its state, when a sandbox was made and last used, and its disk" "$out" \
+    "^  $id +(running|stopped) +20[0-9-]+T[0-9:]+Z +20[0-9-]+T[0-9:]+Z +[0-9.]+[KMG]\$"
 run "$enclo" ls --json
-holds "ls --json has disk_bytes, running and current" "$(printf '%s' "$out" | tr -d '\n ')" \
-    '"disk_bytes":[0-9]+,"running":false,"current":(true|false)'
+holds "ls --json has disk_bytes, state, commands and current" "$(printf '%s' "$out" | tr -d '\n ')" \
+    '"disk_bytes":[0-9]+,"disk_size_bytes":[0-9]+,"running":(true|false),"state":"(running|stopped)","commands":0,"current":(true|false)'
 same "ls --json lists both" "$(printf '%s\n' "$out" | grep -c '"id":')" 2
 
 echo "==> run"
@@ -671,34 +768,31 @@ mkdir -p "$long"
 chmod 0700 "$long"
 run env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$long" "$enclo" run "echo deep"
 same "a home ${#long} bytes deep, past the socket path limit, works" "$out$status" deep0
+deep=$(env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$long" "$enclo" new)
+run env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$long" "$enclo" exec "$deep" "echo up"
+same "a sandbox there boots and stays up" "$out$status" up0
+run env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$long" "$enclo" exec "$deep" "echo warm"
+same "and its supervisor is reached through the long path for the next command" "$out$status" warm0
+holds "ls there says it is running" "$(ENCLO_HOME="$long" "$enclo" ls)" "$deep +running "
+run env ENCLO_HOME="$long" "$enclo" stop "$deep"
+same "and stop stops it" "$out$status" "$deep stopped0"
 
 echo "==> rm"
 run "$enclo" rm sb_abcdefgh
 same "rm of an unknown sandbox fails" "$status" 1
-"$enclo" exec "$fork" "echo begun; sleep 120" >"$tmp/forced.out" 2>&1 &
+"$enclo" exec "$fork" "echo begun; sleep 120" >"$tmp/forced.out" 2>"$tmp/forced.err" &
 pid=$!
 started "$tmp/forced.out" begun
 run "$enclo" rm --force "$fork"
-same "rm --force removes a running sandbox" "$status$out" "0$fork"
+same "rm --force removes a sandbox that runs a command" "$status$out" "0$fork"
 wait "$pid"
 same "the exec that was running there ends with 125" "$?" 125
+holds "and says the sandbox was shut down, or removed, under it" "$(cat "$tmp/forced.err")" \
+    '(shut down|was removed) while the command ran'
 check "nothing of it is left" test ! -e "$sandboxes/$fork"
-check "its VM is gone" test -z "$(pgrep -f "enclo-shim vm $sandboxes/$fork" || true)"
+check "its VM is gone" test -z "$(pgrep -f "$sandboxes/$fork/" || true)"
 run "$enclo" exec current "true"
 same "current no longer resolves once its sandbox is removed" "$status" 125
-
-# A runner that was killed leaves a shim and a VM that nothing waits for.
-orphan=$("$enclo" new)
-"$enclo" exec "$orphan" "echo begun; sleep 120" >"$tmp/norunner2.out" 2>&1 &
-pid=$!
-started "$tmp/norunner2.out" begun
-kill -9 "$(pgrep -f "enclo _exec $orphan " | head -1)"
-vm=$(pgrep -f "enclo-shim vm $sandboxes/$orphan/" | head -1)
-check "a VM runs on with its runner dead" alive "$vm"
-run "$enclo" rm --force "$orphan"
-same "rm --force still finds it, by the spec its shim was started with" "$status$out" "0$orphan"
-wait "$pid"
-check "and the VM is gone" wait_gone "$vm"
 
 # A stale pid file that names a process which has nothing to do with enclo,
 # while something other than a command holds the lock.
@@ -727,8 +821,11 @@ time.sleep(5)' "$sandboxes/$target/lock" &
 else
     echo "  skip  a stale pid file and a foreign lock holder: python3 not found"
 fi
+"$enclo" exec "$id" true >/dev/null
+holds "a sandbox that is up" "$("$enclo" ls)" "$id +running "
 run "$enclo" rm "$id"
-same "rm removes an idle sandbox and prints its id" "$status$out" "0$id"
+same "is removed by rm when nothing runs in it, which prints its id" "$status$out" "0$id"
+check "and its VM went with it" test -z "$(pgrep -f "$sandboxes/$id/" || true)"
 echo "==> what a killed new or rm leaves behind"
 # Killed at a random moment in the few milliseconds a `new` takes.
 for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
@@ -773,6 +870,8 @@ if [ "$(uname -s)" = Darwin ] && command -v hdiutil >/dev/null 2>&1; then
         sid=$($small new)
         run $small exec "$sid" "echo before > /root/before; echo written"
         same "a sandbox on the small volume runs while there is room" "$out$status" written0
+        # Stopped, so the refusal below is the one before a boot.
+        $small stop "$sid" >/dev/null
 
         free=$(df -k "$vol" | tail -1 | awk '{print $4}')
         dd if=/dev/zero of="$vol/filler" bs=1k count=$((free - 12288)) 2>/dev/null
@@ -818,6 +917,8 @@ SPEC
         rm -f "$vol/filler" "$vol/stdout-on-the-full-volume"
         run $small exec "$sid" "cat /root/before"
         same "with space freed the sandbox runs again, its files intact" "$out$status" before0
+        run $small stop --all --grace 0
+        same "every VM on the volume is stopped before it goes" "$status$(pgrep -f "$vol/" || true)" 0
         hdiutil detach -quiet -force "$vol" >/dev/null 2>&1 && mounted=
     else
         echo "  skip  a volume that is nearly full: hdiutil could not make one"
@@ -918,6 +1019,117 @@ fi
 # Whatever failed above, no VM of these two runs may outlive the suite.
 pkill -KILL -f "enclo-shim (run|vm) $tmp/(killed|termed)-spec.json" 2>/dev/null
 
+echo "==> eight commands on a stopped sandbox"
+eight=$("$enclo" new)
+for n in 1 2 3 4 5 6 7 8; do
+    "$enclo" exec "$eight" "echo eight-$n" >"$tmp/eight-$n.out" 2>&1 &
+done
+wait
+outs=
+for n in 1 2 3 4 5 6 7 8; do outs="$outs $(cat "$tmp/eight-$n.out")"; done
+same "eight commands sent at once to a stopped sandbox all run" "$outs" \
+    " eight-1 eight-2 eight-3 eight-4 eight-5 eight-6 eight-7 eight-8"
+check "with one boot: there is no log of an earlier one" test ! -e "$sandboxes/$eight/run/shim.log.1"
+same "and one supervisor" "$(pgrep -f "enclo-shim serve .*$sandboxes/$eight/run/spec.json" | wc -l | tr -d ' ')" 1
+same "eight exec directories" "$(ls "$sandboxes/$eight/execs" | wc -l | tr -d ' ')" 8
+run "$enclo" rm "$eight"
+same "rm takes a sandbox that is up with nothing running" "$status$out" "0$eight"
+check "and its VM with it" test -z "$(pgrep -f "$sandboxes/$eight/")"
+
+echo "==> a sandbox that is idle stops by itself"
+idle=$("$enclo" new --idle-timeout 3)
+holds "new --idle-timeout keeps the timeout in meta.json" \
+    "$(tr -d '\n ' <"$sandboxes/$idle/meta.json")" '"idle_timeout_secs":3'
+run "$enclo" exec "$idle" "echo once"
+same "it runs a command" "$out$status" once0
+holds "and is up after it" "$("$enclo" ls)" "$idle +running "
+stopped_within $((10 + one_s)) "$idle"
+same "three seconds with nothing to do and it has stopped: it took ${took}s" "$?" 0
+same "by its idle timeout, cleanly" "$(ending_of "$idle")" "idle clean"
+if [ -n "$dumpe2fs" ]; then
+    check "with its disk unmounted" unmounted "$sandboxes/$idle/disk.ext4"
+fi
+"$enclo" rm "$idle" >/dev/null
+
+echo "==> a home that is deleted under a running VM"
+doomed=$tmp/doomed
+mkdir -p "$doomed"
+chmod 0700 "$doomed"
+gone_id=$(env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$doomed" "$enclo" new)
+run env ENCLO_DIST="$ENCLO_HOME/dist/current" ENCLO_HOME="$doomed" "$enclo" exec "$gone_id" "echo up"
+same "a sandbox in a throwaway home is up" "$out$status" up0
+check "and its processes name that home" test -n "$(pgrep -f "$doomed/")"
+rm -rf "$doomed"
+tenths=0
+while pgrep -f "$doomed/" >/dev/null && [ "$tenths" -lt 100 ]; do
+    sleep 0.1
+    tenths=$((tenths + 1))
+done
+same "within 10 s of the home being deleted no process of it is left: it took $((tenths / 10)).$((tenths % 10))s" \
+    "$(pgrep -fl "$doomed/")" ""
+check "and nothing brought the home back" test ! -e "$doomed"
+
+echo "==> an install while a VM is up"
+up=$("$enclo" new)
+"$enclo" exec "$up" "nohup sleep 303 >/dev/null 2>&1 & echo started" >/dev/null
+before=$(supervisor_of "$up")
+if "$repo/scripts/install.sh" >"$tmp/reinstall.log" 2>&1; then
+    ok "scripts/install.sh runs again while a sandbox is up"
+else
+    bad "scripts/install.sh runs again while a sandbox is up" "$(tail -3 "$tmp/reinstall.log")"
+fi
+run "$enclo" exec "$up" "pgrep -x sleep >/dev/null && echo still-there"
+same "a command afterwards runs in the same VM, its processes kept" "$out$status" still-there0
+same "on the supervisor that was there before" "$(supervisor_of "$up")" "$before"
+run "$enclo" stop "$up"
+same "and it stops cleanly" "$(ending_of "$up")" "stop clean"
+"$enclo" rm "$up" >/dev/null
+
+echo "==> a sandbox left by enclo 0.1.0"
+# What an upgrade finds: the meta.json of 0.1.0, without the new fields,
+# exec directories in its layout, one of them never finished, the pid file
+# of a runner that is gone, and the one report of its run directory.
+old=$("$enclo" new)
+cat >"$sandboxes/$old/meta.json" <<META
+{
+  "id": "$old",
+  "created": "2026-11-20T10:00:00Z",
+  "cpus": 1,
+  "memory_mib": 512,
+  "network": true,
+  "forked_from": null,
+  "label": null
+}
+META
+for n in 1 2 3; do
+    mkdir -p "$sandboxes/$old/execs/$n"
+    echo '{}' >"$sandboxes/$old/execs/$n/spec.json"
+    echo '{}' >"$sandboxes/$old/execs/$n/job.json"
+    : >"$sandboxes/$old/execs/$n/stdout"
+    : >"$sandboxes/$old/execs/$n/stderr"
+    : >"$sandboxes/$old/execs/$n/shim.log"
+done
+for n in 1 2; do
+    cat >"$sandboxes/$old/execs/$n/result.json" <<RESULT
+{"sandbox":"$old","exec":$n,"status":"exited","exit_code":0,"signal":null,"timed_out":false,
+ "error":null,"duration_ms":4,"boot_ms":140.0,"total_ms":300,"stdout_bytes":0,
+ "stderr_bytes":0,"stdout_truncated":false,"stderr_truncated":false,"commands":[]}
+RESULT
+done
+printf '99999999 3\n' >"$sandboxes/$old/runner.pid"
+echo '{}' >"$sandboxes/$old/run/report.json"
+holds "ls lists it as stopped" "$("$enclo" ls)" "$old +stopped "
+run "$enclo" exec "$old" "echo old-ok"
+same "it runs a command" "$out$status" old-ok0
+same "whose number follows the old ones" "$(newest_exec "$old")" 4
+holds "the command 0.1.0 never finished is recorded as lost" \
+    "$(tr -d '\n ' <"$sandboxes/$old/execs/3/result.json")" '"error_code":"unavailable"'
+check "and the files of 0.1.0 that nothing reads are gone" \
+    test ! -e "$sandboxes/$old/runner.pid" -a ! -e "$sandboxes/$old/run/report.json"
+check "its meta.json is left as it was" grep -q '"label": null' "$sandboxes/$old/meta.json"
+run "$enclo" rm "$old"
+same "and it is removed like any other" "$status$out" "0$old"
+
 echo "==> install and uninstall keep to their own"
 shared=$tmp/shared
 mkdir -p "$shared/bin" "$shared/share"
@@ -952,6 +1164,14 @@ run make -C "$repo" --no-print-directory -n uninstall ENCLO_HOME=/
 same "uninstall refuses the root as a home" "$status" 2
 run make -C "$repo" --no-print-directory -n install ENCLO_HOME=/
 same "and so does install" "$status" 2
+
+echo "==> nothing is left"
+for home in "$ENCLO_HOME" "$open" "$long" "$tmp/vol/home" "$shared"; do
+    [ -d "$home/sandboxes" ] || continue
+    ENCLO_HOME=$home "$built" stop --all --grace 0 >/dev/null 2>&1
+done
+sleep 0.5
+same "no process names the temporary directory" "$(pgrep -fl "$tmp/")" ""
 
 echo
 if [ "$failures" -eq 0 ]; then

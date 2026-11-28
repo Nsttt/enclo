@@ -1,15 +1,24 @@
-//! One command at a time per sandbox.
+//! The one lock of a sandbox: whether a VM, or something about to touch
+//! its disk, is there.
 //!
 //! Two VMs on one ext4 image corrupt it. The guard is `flock` on the
 //! sandbox's `lock` file, taken without blocking.
 //!
 //! A flock belongs to the open file, not to the process that opened it, and
 //! a child process that inherits the descriptor shares it. That is the whole
-//! design: whoever starts a command locks the file and hands the descriptor
-//! to the detached runner, which hands it to the shim, which hands it to the
-//! VM process. The lock is held until the last of them is gone, whatever
-//! happens to the process that asked. So "is a command running" is the same
-//! question as "can the lock be taken", and `ls` and `rm` ask it that way.
+//! design: whoever starts a VM locks the file and hands the descriptor to
+//! the supervisor it starts, which hands it to the VM process. The lock is
+//! held until the last of them is gone, whatever happens to the process
+//! that asked. So "is a VM up" is the same question as "can the lock be
+//! taken", and `ls`, `stop` and `rm` ask it that way. The files beside it,
+//! `vm.json` and the control socket, only say more about a VM the lock
+//! says is there.
+//!
+//! The lock is also held for a moment, or for the length of a copy, by
+//! things that are not a VM: a listing that looks, a removal, a copy of the
+//! disk for `new --from`, the start of a boot. A caller that finds it held
+//! and cannot reach a supervisor waits a little before it concludes
+//! anything.
 //!
 //! Nothing here unlocks. A holder lets go by closing its descriptor, which
 //! frees the lock only when it was the last one. An explicit unlock would
@@ -31,13 +40,11 @@ use std::time::{Duration, Instant};
 
 /// How long a caller that wants the lock keeps trying before it reports the
 /// sandbox as busy. `ls`, `rm` and a waiting `exec` all test the lock by
-/// taking it for a moment, and a command that ended a millisecond ago may
-/// still be letting go, so a single failed attempt does not mean a command
-/// is running.
+/// taking it for a moment, and a VM that ended a millisecond ago may still
+/// be letting go, so a single failed attempt does not mean a VM is up.
 pub const PATIENCE: Duration = Duration::from_millis(150);
 
-/// The same for a caller that only wants to know whether a command is
-/// running. It has to outlast another test of the lock, which takes
+/// The same for a caller that only wants to know whether a VM is up. It has to outlast another test of the lock, which takes
 /// microseconds, and it is paid once for every busy sandbox in a listing.
 const PROBE_PATIENCE: Duration = Duration::from_millis(10);
 
@@ -81,7 +88,8 @@ impl Lock {
         }
     }
 
-    /// Whether a command is running on the sandbox this lock file belongs to.
+    /// Whether something, a VM as a rule, holds the sandbox this lock file
+    /// belongs to.
     pub fn is_held(path: &Path) -> io::Result<bool> {
         Ok(Lock::acquire_within(path, PROBE_PATIENCE)?.is_none())
     }
@@ -105,6 +113,16 @@ impl Lock {
             });
         }
         fd
+    }
+
+    /// A second descriptor for the same open file, which holds the same
+    /// lock. The tests hand one to a stand-in for a supervisor, the way a
+    /// real one inherits it.
+    #[cfg(test)]
+    pub fn share(&self) -> io::Result<Lock> {
+        Ok(Lock {
+            file: self.file.try_clone()?,
+        })
     }
 
     /// Takes over a descriptor inherited from the process that locked it.

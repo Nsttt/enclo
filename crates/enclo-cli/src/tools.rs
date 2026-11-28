@@ -12,8 +12,10 @@
 //!   model calls again with the `exec_id` and gets the output that came
 //!   after what it has already seen,
 //! - results as text of a bounded size, each naming the sandbox it is about,
-//! - a way out of a command that should not go on, which is `stop`. Without
-//!   it one mistake would hold a sandbox until the command's timeout.
+//! - a way out of a command that should not go on, which is `stop`. It ends
+//!   the commands this server started there, and the sandbox stays up with
+//!   everything else in it. Commands run side by side, so one that runs
+//!   long holds up nothing but itself.
 //!
 //! A sandbox is named by its id and by nothing else. The command line's word
 //! `current` is refused: it means the last sandbox a person made at their
@@ -26,7 +28,8 @@
 //!
 //! What this file leaves out: the JSON-RPC around a tool call, which is
 //! `mcp.rs`, and any cleaning up. Sandboxes outlive the server on purpose,
-//! and so does a command that is still running when the server exits.
+//! and so does a command that is still running when the server exits. The
+//! session's sandbox is left running too, and powers off by its idle timeout.
 //!
 //! Everything that comes out of a guest is untrusted here. Output is cut to
 //! a size and turned into text with invalid bytes replaced. A file's reply
@@ -39,19 +42,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::cli::human_bytes;
-use crate::exec::{self, Busy, CommandSpec, ExecResult, Offsets, Progress, Request, Status};
+use crate::cli::{human_bytes, state_word};
+use crate::error::{Code, code_of, is_retry};
+use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Offsets, Progress, Request, Status};
 use crate::home::{Dist, Home};
 use crate::id::SandboxId;
 use crate::output::{Window, cap_middle};
 use crate::store::{self, CreateOptions, Info, Meta};
 use crate::transfer;
+use crate::vm::{self, Stopped};
 
 /// How long one call waits for a command. Codex ends a tool call after 60
 /// seconds, so this leaves room for the boot and the answer.
 pub const RUN_WAIT: Duration = Duration::from_secs(45);
 /// The most a command started by `run` may take, however often it is waited
-/// for. Longer than this is a service, and processes do not outlive a call.
+/// for. Longer than this is a service, which is started in the background
+/// and outlives its call.
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
 /// How much of each output stream one result carries. In bytes, so in
 /// characters it is this or a little less.
@@ -60,7 +66,8 @@ const OUTPUT_CAP: usize = 30_000;
 const ERROR_CAP: usize = 2_000;
 /// The label of a sandbox this server made, kept in its `meta.json`.
 const LABEL: &str = "mcp";
-/// How long a call that found its sandbox busy waits before it looks again.
+/// How long a call whose sandbox asked it to come back waits before it
+/// does: a sandbox that is shutting down, or that is being copied.
 const BUSY_PAUSE: Duration = Duration::from_millis(50);
 /// How many commands the server remembers its place in. A sandbox keeps the
 /// files of its last 20, so this covers a dozen busy sandboxes.
@@ -87,7 +94,8 @@ pub trait Backend: Send + Sync {
     fn list(&self) -> Result<Vec<Info>>;
     fn remove(&self, id: &SandboxId, force: bool) -> Result<()>;
     /// Starts the commands and returns the exec's number without waiting.
-    /// The error is an [`exec::Busy`] when the sandbox is running another.
+    /// Other commands may run in the sandbox at the same time. An error
+    /// that `error::is_retry` says yes to may go away when sent again.
     fn start(&self, id: &SandboxId, request: &Request) -> Result<u64>;
     /// Waits for an exec until `deadline` and returns what it wrote past
     /// `from`, each stream cut to `max_bytes`.
@@ -99,8 +107,11 @@ pub trait Backend: Send + Sync {
         deadline: Instant,
         max_bytes: usize,
     ) -> Result<Progress>;
-    /// Ends the command running in a sandbox.
-    fn stop(&self, id: &SandboxId) -> Result<bool>;
+    /// Ends exec `exec`, or with `None` every running one, and returns the
+    /// numbers that ended. The sandbox stays up.
+    fn kill(&self, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>>;
+    /// Powers the sandbox's VM off, its files kept.
+    fn shutdown(&self, id: &SandboxId) -> Result<Stopped>;
 }
 
 /// The sandboxes of this machine, under `ENCLO_HOME`.
@@ -167,8 +178,12 @@ impl Backend for Local {
         exec::wait_with_output(&Local::home()?, id, exec, from, deadline, max_bytes)
     }
 
-    fn stop(&self, id: &SandboxId) -> Result<bool> {
-        exec::stop(&Local::home()?, id)
+    fn kill(&self, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>> {
+        exec::kill(&Local::home()?, id, exec)
+    }
+
+    fn shutdown(&self, id: &SandboxId) -> Result<Stopped> {
+        vm::shutdown(&Local::home()?, id, 5000, enclo_ctl::Reason::Stop)
     }
 }
 
@@ -207,9 +222,6 @@ struct Tracked {
     /// Set while a call is waiting on it. Two calls reading from the same
     /// place would each be given the same output.
     waiting: bool,
-    /// Set when the model was last told it is still running, and so has not
-    /// seen how it ended.
-    unread: bool,
     /// When its timeout stops it, for a command this server started.
     ends: Option<Instant>,
 }
@@ -516,120 +528,24 @@ impl<B: Backend> Tools<B> {
         Ok((id, Some(note)))
     }
 
-    /// Starts a request. When the sandbox is busy it waits for it until
-    /// `patience` runs out, and then explains the busy sandbox in terms of
-    /// what the model can do about it.
-    ///
-    /// The waiting is for calls a harness sends side by side: three files
-    /// read at once, or a file written while a short command still runs.
-    /// A sandbox takes them one at a time, and each should work, not two of
-    /// three fail. It is not for a command the model has already been told
-    /// is still running. That one may run for an hour, so the answer comes
-    /// at once and names the exec to wait for, or to stop.
-    ///
-    /// Returns the exec's number, and a line for the model when a command
-    /// it was told is still running turns out to have ended unseen.
-    fn start(
-        &self,
-        id: &SandboxId,
-        request: &Request,
-        patience: Instant,
-    ) -> Result<(u64, Option<String>)> {
+    /// Starts a request. Commands run side by side, so a sandbox takes a new
+    /// one whatever else it runs. What can make it wait is a sandbox that
+    /// is shutting down or being copied, which says so with an error worth
+    /// a retry. Then the call tries again until `patience` runs out.
+    fn start(&self, id: &SandboxId, request: &Request, patience: Instant) -> Result<u64> {
         loop {
             match self.backend.start(id, request) {
-                Ok(exec) => return Ok((exec, self.ended_unseen(id, exec))),
-                Err(err) if err.downcast_ref::<Busy>().is_none() => return Err(err),
-                Err(_) => {}
-            }
-            // The newest command of that sandbox this server knows to be
-            // unfinished, and whether a call is still waiting on it. With
-            // no call waiting, the model was told it is still running.
-            let known = self
-                .state()
-                .execs
-                .iter()
-                .rev()
-                .find(|t| t.sandbox == *id && !t.finished)
-                .map(|t| (t.exec, t.waiting, t.ends));
-            match known {
-                // It may have ended since the model was told, with nobody
-                // asking. Then something else holds the sandbox.
-                Some((exec, false, _)) if self.has_ended(id, exec) => {}
-                Some((exec, false, ends)) => bail!(
-                    "sandbox {id} is still running exec {exec}, and a sandbox runs one command \
-                     at a time. Call run with sandbox \"{id}\" and exec_id {exec} to wait for \
-                     it, call stop with sandbox \"{id}\" to end it now, or use another \
-                     sandbox.{}",
-                    match ends {
-                        Some(ends) => format!(" Its timeout ends it in {}.", left(ends)),
-                        None => String::new(),
-                    }
-                ),
-                _ if Instant::now() + BUSY_PAUSE < patience => thread::sleep(BUSY_PAUSE),
-                Some((exec, true, _)) => bail!(
-                    "sandbox {id} is still running exec {exec}, and a sandbox runs one command \
-                     at a time. Try again when the call that waits for it has returned, call \
-                     stop with sandbox \"{id}\" to end it now, or use another sandbox"
-                ),
-                // Started by something other than this server.
-                None => bail!(
-                    "sandbox {id} is running another command, and a sandbox runs one command \
-                     at a time. Try again when it has finished, call stop with sandbox \
-                     \"{id}\" to end it now, or use another sandbox"
-                ),
-            }
-        }
-    }
-
-    /// Called when exec `started` has just been started in a sandbox. Any
-    /// earlier command there has ended, or the sandbox would have been busy.
-    /// If the model was last told one of them is still running, it has not
-    /// seen how that one ended, and a sandbox only keeps its last few
-    /// results. So the model is told now, once, where to find it.
-    fn ended_unseen(&self, id: &SandboxId, started: u64) -> Option<String> {
-        let mut state = self.state();
-        let mut unseen = Vec::new();
-        for tracked in &mut state.execs {
-            if tracked.sandbox == *id && tracked.exec != started && !tracked.waiting {
-                tracked.finished = true;
-                if std::mem::take(&mut tracked.unread) {
-                    unseen.push(tracked.exec);
+                Ok(exec) => return Ok(exec),
+                Err(err)
+                    if code_of(&err) == Code::Conflict
+                        && is_retry(&err)
+                        && Instant::now() + BUSY_PAUSE < patience =>
+                {
+                    thread::sleep(BUSY_PAUSE);
                 }
+                Err(err) => return Err(err),
             }
         }
-        if unseen.is_empty() {
-            return None;
-        }
-        let lines: Vec<String> = unseen
-            .iter()
-            .map(|exec| {
-                format!(
-                    "Exec {exec} of sandbox {id}, last reported as still running, has finished. \
-                     Call run with sandbox \"{id}\" and exec_id {exec} for its exit code and \
-                     the rest of its output. A sandbox keeps the results of its last {} commands.",
-                    exec::KEEP_EXECS
-                )
-            })
-            .collect();
-        Some(lines.join("\n"))
-    }
-
-    /// Looks once, without waiting and without reading any output, whether
-    /// a command the server believes to be running has ended, and remembers
-    /// it if so. Its place in the output is left alone, so a later call
-    /// with its exec_id still gets what nobody has seen yet.
-    fn has_ended(&self, id: &SandboxId, exec: u64) -> bool {
-        let looked = self
-            .backend
-            .wait(id, exec, Offsets::default(), Instant::now(), 0);
-        // An exec that cannot be looked at any more is over as well.
-        let ended = looked.map_or(true, |progress| progress.result.is_some());
-        if ended {
-            if let Some(tracked) = self.state().tracked(id, exec) {
-                tracked.finished = true;
-            }
-        }
-        ended
     }
 
     fn run(&self, args: &Args) -> Result<Reply> {
@@ -678,13 +594,10 @@ impl<B: Backend> Tools<B> {
         request.check()?;
 
         let (id, note) = self.target(args.text("sandbox")?)?;
-        let (exec, unseen) = self.start(&id, &request, deadline)?;
-        let note = match (note, unseen) {
-            (Some(note), Some(unseen)) => Some(format!("{note}\n{unseen}")),
-            (note, unseen) => note.or(unseen),
-        };
+        let exec = self.start(&id, &request, deadline)?;
         // The timeout counts from when the command starts in the guest,
-        // which is a boot after now. Close enough for "about".
+        // which is a boot after now when the sandbox is stopped. Close
+        // enough for "about".
         self.report(&id, exec, deadline, Some(Instant::now() + timeout), note)
     }
 
@@ -725,7 +638,6 @@ impl<B: Backend> Tools<B> {
                         next: Offsets::default(),
                         finished: false,
                         waiting: true,
-                        unread: false,
                         ends: started,
                     });
                     (Offsets::default(), false)
@@ -760,7 +672,6 @@ impl<B: Backend> Tools<B> {
         if let Some(tracked) = state.tracked(id, exec) {
             tracked.waiting = false;
             tracked.finished = !running;
-            tracked.unread = running;
             tracked.next = Offsets {
                 stdout: progress.stdout.end,
                 stderr: progress.stderr.end,
@@ -806,7 +717,7 @@ impl<B: Backend> Tools<B> {
                     "still running after this call waited {wait}s. Call run again with \
                      sandbox \"{id}\" and exec_id {exec} to wait up to {wait}s more and get \
                      the output that follows, or call stop with sandbox \"{id}\" to end it \
-                     now. Until it ends, the sandbox takes no other command."
+                     now. Other commands can run in the sandbox meanwhile."
                 ));
                 if let Some(ends) = ends {
                     text.push_str(&format!(" Its timeout ends it in {}.", left(ends)));
@@ -819,19 +730,30 @@ impl<B: Backend> Tools<B> {
                     Status::Exited => {
                         text.push_str(&format!("exit code {}, ran for {took}\n", result.exit_code))
                     }
+                    Status::Signaled if result.ended_by == Some(EndedBy::Kill) => {
+                        text.push_str(&format!(
+                            "stopped by a stop call after {took}: killed by signal {}, exit \
+                             code {}. The sandbox is still running.\n",
+                            result.signal.unwrap_or(0),
+                            result.exit_code
+                        ))
+                    }
                     Status::Signaled => text.push_str(&format!(
                         "killed by signal {}, exit code {}, ran for {took}\n",
                         result.signal.unwrap_or(0),
                         result.exit_code
                     )),
-                    // The VM is ended with the disk mounted, so the journal
-                    // keeps the filesystem sound but not the latest writes.
+                    // Its processes were ended inside the guest, and nothing
+                    // else in the sandbox was touched.
                     Status::TimedOut => text.push_str(&format!(
-                        "timed out after {took} and the sandbox was stopped, exit code {}. \
-                         Its files are kept, except what the command wrote in its last \
-                         seconds.\n",
+                        "timed out after {took}, exit code {}. The sandbox is still running.\n",
                         result.exit_code
                     )),
+                    Status::SandboxStopped if result.ended_by == Some(EndedBy::Shutdown) => text
+                        .push_str(
+                            "the sandbox was shut down while the command ran, so there is no \
+                             exit code. Its files are kept.\n",
+                        ),
                     // The guest's own doing, so a result and not a failure
                     // of the tool. The sentence is enclo's: nothing the
                     // guest wrote to its console is repeated here.
@@ -933,6 +855,7 @@ impl<B: Backend> Tools<B> {
                 .map(|text| self.named(text, "from"))
                 .transpose()?,
             label: Some(LABEL.to_owned()),
+            idle_timeout_secs: None,
             make_current: false,
         };
         let meta = self.backend.create(&options)?;
@@ -968,37 +891,61 @@ impl<B: Backend> Tools<B> {
 
     /// Runs the commands of a file transfer to the end, or stops them when
     /// they take longer than one call may.
+    ///
+    /// Each command is an exec of its own, run once the one before it has
+    /// succeeded, as the commands of one exec would be. A request to the
+    /// sandbox's supervisor travels in one frame of at most 1 MiB, and the
+    /// chunks of a large file add up to more than that. One command, at most
+    /// `exec::MAX_COMMAND_BYTES`, always fits.
     fn transfer(&self, id: &SandboxId, request: &Request, what: &str) -> Result<Transferred> {
         let deadline = Instant::now() + self.wait;
-        // The wait for a busy sandbox may take two thirds of the call's
-        // time, which leaves the transfer itself far more than it needs.
-        let (exec, unseen) = self.start(id, request, deadline - self.wait / 3)?;
+        // The wait for a sandbox that is shutting down may take two thirds
+        // of the call's time, which leaves the transfer far more than it
+        // needs.
+        let patience = deadline - self.wait / 3;
         let max = request.output_limit_bytes as usize;
-        let progress = self
-            .backend
-            .wait(id, exec, Offsets::default(), deadline, max)?;
-        let Some(result) = progress.result else {
-            let stopped = self.backend.stop(id);
-            bail!(
-                "{what} took longer than {}s in sandbox {id} and was {}",
-                self.wait.as_secs(),
-                match stopped {
-                    Ok(_) => "stopped".to_owned(),
-                    Err(err) => format!("left running, because stopping it failed: {err:#}"),
-                }
-            );
-        };
-        if result.stdout_truncated || progress.stdout.omitted > 0 {
-            bail!("sandbox {id} answered with more output than {what} can produce");
+        let (mut stdout, mut stderr, mut last) = (Vec::new(), String::new(), None);
+        for command in &request.commands {
+            let one = Request {
+                commands: vec![command.clone()],
+                ..request.clone()
+            };
+            let exec = self.start(id, &one, patience)?;
+            let progress = self
+                .backend
+                .wait(id, exec, Offsets::default(), deadline, max)?;
+            let Some(result) = progress.result else {
+                // Its own exec only: whatever else runs there goes on.
+                let stopped = self.backend.kill(id, Some(exec));
+                bail!(
+                    "{what} took longer than {}s in sandbox {id} and was {}",
+                    self.wait.as_secs(),
+                    match stopped {
+                        Ok(_) => "stopped".to_owned(),
+                        Err(err) => format!("left running, because stopping it failed: {err:#}"),
+                    }
+                );
+            };
+            if result.stdout_truncated || progress.stdout.omitted > 0 {
+                bail!("sandbox {id} answered with more output than {what} can produce");
+            }
+            stdout.extend(progress.stdout.head);
+            stderr.push_str(&progress.stderr.to_text());
+            let succeeded = result.succeeded();
+            last = Some(result);
+            if !succeeded {
+                break;
+            }
         }
+        let Some(result) = last else {
+            bail!("{what} has no command to run");
+        };
         // The window is as large as the transfer's own reply may be. An error
         // message is worth far less of a result than that.
-        let said = progress.stderr.to_text();
         Ok(Transferred {
             result,
-            stdout: progress.stdout.head,
-            stderr: cap_middle(said.as_bytes(), ERROR_CAP).to_text(),
-            unseen,
+            stdout,
+            stderr: cap_middle(stderr.as_bytes(), ERROR_CAP).to_text(),
         })
     }
 
@@ -1026,9 +973,6 @@ impl<B: Backend> Tools<B> {
         }
         let mut text = note.map(|note| note + "\n").unwrap_or_default();
         text.push_str(&format!("sandbox {id}: wrote {size} bytes to {path}"));
-        if let Some(unseen) = &done.unseen {
-            text.push_str(&format!("\n{unseen}"));
-        }
         Ok(Reply::text(text))
     }
 
@@ -1065,9 +1009,6 @@ impl<B: Backend> Tools<B> {
         }
 
         let mut head = note.map(|note| note + "\n").unwrap_or_default();
-        if let Some(unseen) = &done.unseen {
-            head.push_str(&format!("{unseen}\n"));
-        }
         head.push_str(&format!("sandbox {id}: {path} is "));
         let text = match String::from_utf8(file.bytes) {
             Ok(text) if !text.contains('\0') => text,
@@ -1139,7 +1080,7 @@ impl<B: Backend> Tools<B> {
                 "\n{} {}  {}  created {}  last used {}  disk {}  {}  {} MiB  network {}",
                 if mine { "*" } else { " " },
                 info.meta.id,
-                if info.running { "running" } else { "idle" },
+                state_word(info.state, info.commands),
                 info.meta.created,
                 info.last_used.as_deref().unwrap_or("never"),
                 human_bytes(info.disk_bytes),
@@ -1168,7 +1109,7 @@ impl<B: Backend> Tools<B> {
         let force = args.flag("force")?.unwrap_or(false);
         self.backend.remove(&id, force).map_err(|err| {
             // The store's own message names a command line flag.
-            if force || !format!("{err:#}").contains("--force") {
+            if force || code_of(&err) != Code::Conflict {
                 return err;
             }
             anyhow!(
@@ -1190,7 +1131,9 @@ impl<B: Backend> Tools<B> {
         Ok(Reply::text(text))
     }
 
-    /// Ends the command running in a sandbox.
+    /// Ends the commands this server started in a sandbox and has not seen
+    /// end. The sandbox stays up, with its files, its other commands and
+    /// its background processes.
     fn stop(&self, args: &Args) -> Result<Reply> {
         args.allow(&["sandbox"])?;
         let id = match args.text("sandbox")? {
@@ -1202,43 +1145,44 @@ impl<B: Backend> Tools<B> {
                 )
             })?,
         };
-        // The command this server knows of there, if it is one of its own.
-        // Looked up before the stop, not after it. A call that waits on
-        // the same command sees it end as soon as the stop has killed it,
-        // and marks it finished on its own thread. Looked up afterwards,
-        // the command would by then pass for one that some other program
-        // started, and the answer would not name it.
-        let exec = self
+        // Looked up before the kill, not after it. A call that waits on the
+        // same command sees it end as soon as the kill has ended it, and
+        // marks it finished on its own thread.
+        let mine: Vec<u64> = self
             .state()
             .execs
             .iter()
-            .rev()
-            .find(|t| t.sandbox == id && !t.finished)
-            .map(|tracked| tracked.exec);
-        let stopped = self.backend.stop(&id)?;
-        if let Some(exec) = exec {
-            if let Some(tracked) = self.state().tracked(&id, exec) {
-                // The model ended it, so it does not need telling that it
-                // ended.
-                tracked.unread = false;
-            }
+            .filter(|t| t.sandbox == id && !t.finished)
+            .map(|tracked| tracked.exec)
+            .collect();
+        let mut ended = Vec::new();
+        for exec in mine {
+            ended.extend(self.backend.kill(&id, Some(exec))?);
         }
-        if !stopped {
+        if ended.is_empty() {
             return Ok(Reply::text(format!(
                 "sandbox {id} is not running a command, so nothing was stopped."
             )));
         }
+        ended.sort_unstable();
         let mut text = format!("sandbox {id}: stopped ");
-        match exec {
-            Some(exec) => text.push_str(&format!(
+        match ended.as_slice() {
+            [exec] => text.push_str(&format!(
                 "exec {exec}. Call run with sandbox \"{id}\" and exec_id {exec} for the \
                  output it wrote before that."
             )),
-            None => text.push_str("the command it was running."),
+            several => {
+                let list: Vec<String> = several.iter().map(u64::to_string).collect();
+                text.push_str(&format!(
+                    "execs {}. Call run with sandbox \"{id}\" and one of them as exec_id for \
+                     the output it wrote before that.",
+                    list.join(", ")
+                ));
+            }
         }
         text.push_str(
-            " The sandbox's files are kept, except what the command wrote in its last \
-             seconds, and the sandbox takes commands again.",
+            " The sandbox is still running, with its files, its other commands and its \
+             background processes.",
         );
         Ok(Reply::text(text))
     }
@@ -1250,9 +1194,6 @@ struct Transferred {
     stdout: Vec<u8>,
     /// What the commands wrote to stderr, cut short.
     stderr: String,
-    /// A line about an earlier command that ended unseen. See
-    /// [`Tools::ended_unseen`].
-    unseen: Option<String>,
 }
 
 impl Transferred {
@@ -1269,7 +1210,7 @@ impl Transferred {
             Status::Signaled => {
                 format!("killed by signal {}{said}", self.result.signal.unwrap_or(0))
             }
-            Status::TimedOut => format!("it timed out and the sandbox was stopped{said}"),
+            Status::TimedOut => format!("it timed out{said}"),
             Status::SandboxStopped => {
                 format!("the sandbox shut itself down or restarted in the middle of it{said}")
             }
@@ -1305,10 +1246,11 @@ pub fn definitions(limits: Limits) -> Value {
             "description": format!(
                 "Run a shell command in a sandbox, an Alpine Linux microVM with internet \
                  access and no access to the user's machine. Returns the exit code, stdout \
-                 and stderr. Files and installed packages persist between calls, processes \
-                 do not. A command that takes longer than {wait} seconds comes back as \
-                 still running with an exec_id: call run again with that exec_id to wait \
-                 for more, or call stop to end it."
+                 and stderr. The sandbox stays up between calls: files, installed packages \
+                 and background processes persist, and several commands can run at once. \
+                 A command that takes longer than {wait} seconds comes back as still \
+                 running with an exec_id: call run again with that exec_id to wait for \
+                 more, or call stop to end it."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1358,7 +1300,7 @@ pub fn definitions(limits: Limits) -> Value {
                     "from": {
                         "type": "string",
                         "description": "The id of a sandbox to copy the disk of. It must \
-                                        not be running a command.",
+                                        be stopped.",
                     },
                     "cpus": {
                         "type": "integer",
@@ -1439,9 +1381,9 @@ pub fn definitions(limits: Limits) -> Value {
         {
             "name": "list",
             "title": "List sandboxes",
-            "description": "List the sandboxes on this machine: id, whether a command is \
-                            running, when it was created and last used, and disk space. \
-                            This session's own is marked.",
+            "description": "List the sandboxes on this machine: id, whether it is \
+                            running and how many commands, when it was created and last \
+                            used, and disk space. This session's own is marked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1463,8 +1405,8 @@ pub fn definitions(limits: Limits) -> Value {
                     "force": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Stop a command that is running there and remove \
-                                        the sandbox anyway.",
+                        "description": "End the commands running there and remove the \
+                                        sandbox anyway.",
                     },
                 },
                 "required": ["sandbox"],
@@ -1474,10 +1416,10 @@ pub fn definitions(limits: Limits) -> Value {
         },
         {
             "name": "stop",
-            "title": "Stop the command running in a sandbox",
-            "description": "End the command that is running in a sandbox, without waiting \
-                            for its timeout. The sandbox and its files are kept, except what \
-                            the command wrote in its last seconds.",
+            "title": "Stop the commands this session runs in a sandbox",
+            "description": "End the commands this session started in a sandbox that are \
+                            still running, without waiting for their timeout. The sandbox \
+                            stays up, with its files and its other processes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1848,218 +1790,118 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_sandbox_says_which_command_to_wait_for() {
-        let tools = tools();
-        tools.backend.plan(b"", b"", None);
-        ok(&tools, "run", json!({ "command": "long" }));
-        tools.backend.lock().busy.push(FIRST.to_owned());
-        let text = refused(&tools, "run", json!({ "command": "second" }));
-        assert!(
-            text.contains(&format!("sandbox {FIRST} is still running exec 1")),
-            "{text}"
-        );
-        assert!(text.contains("exec_id 1"), "{text}");
-        // The way out, and how long until the timeout takes it anyway.
-        assert!(
-            text.contains(&format!("call stop with sandbox \"{FIRST}\" to end it now")),
-            "{text}"
-        );
-        assert!(text.contains("Its timeout ends it in about 9m"), "{text}");
-        let text = refused(
-            &tools,
-            "write_file",
-            json!({ "path": "/a", "content": "b" }),
-        );
-        assert!(text.contains("still running exec 1"), "{text}");
-
-        // A command some other program started there is not known by number.
-        let other = ok(&tools, "create", json!({}));
-        assert!(other.contains(SECOND), "{other}");
-        tools.backend.lock().busy.push(SECOND.to_owned());
-        let text = refused(&tools, "run", json!({ "command": "x", "sandbox": SECOND }));
-        assert!(
-            text.contains(&format!("sandbox {SECOND} is running another command")),
-            "{text}"
-        );
-        assert!(text.contains("Try again when it has finished"), "{text}");
-    }
-
-    #[test]
-    fn a_call_waits_its_turn_for_a_sandbox_that_is_busy_for_a_moment() {
-        let tools = std::sync::Arc::new(Tools::new(Fake::default(), Duration::from_secs(20)));
-        ok(
-            &tools,
-            "write_file",
-            json!({ "path": "/a", "content": "first" }),
-        );
-        // Another call holds the sandbox, as a read sent side by side would.
-        tools.backend.lock().busy.push(FIRST.to_owned());
-        let freeing = {
-            let tools = std::sync::Arc::clone(&tools);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(150));
-                tools.backend.lock().busy.clear();
-            })
-        };
-        let started = Instant::now();
-        let reply = call(&tools, "read_file", json!({ "path": "/a" }));
-        assert!(!reply.is_error, "{:?}", reply.blocks);
-        assert_eq!(reply.blocks[1], "first");
-        assert!(started.elapsed() >= Duration::from_millis(150));
-        freeing.join().unwrap();
-    }
-
-    #[test]
-    fn a_call_does_not_wait_for_a_command_the_model_knows_is_running() {
+    fn a_run_while_another_runs_starts_beside_it() {
         let tools = Tools::new(Fake::default(), Duration::from_secs(20));
         tools.backend.plan(b"", b"", None);
         // The fake does not wait, so this comes back as still running.
         let text = ok(&tools, "run", json!({ "command": "long" }));
-        assert!(text.contains("still running"), "{text}");
-        tools.backend.lock().busy.push(FIRST.to_owned());
+        assert!(text.contains("exec 1: still running"), "{text}");
+        assert!(text.contains("Other commands can run"), "{text}");
+        assert!(!text.contains("takes no other command"), "{text}");
 
         let started = Instant::now();
-        let text = refused(&tools, "run", json!({ "command": "second" }));
-        assert!(text.contains("exec_id 1"), "{text}");
-        let text = refused(&tools, "read_file", json!({ "path": "/a" }));
-        assert!(text.contains("still running exec 1"), "{text}");
-        assert!(started.elapsed() < Duration::from_secs(5), "it waited");
-    }
-
-    #[test]
-    fn a_command_that_ended_unasked_does_not_stand_in_the_way() {
-        let tools = Tools::new(Fake::default(), Duration::from_millis(400));
-        tools.backend.plan(b"unseen\n", b"", None);
-        let text = ok(&tools, "run", json!({ "command": "long" }));
-        assert!(text.contains("still running"), "{text}");
-        // It ends, and the model never asks about it again. Later the
-        // sandbox is busy with something else.
-        tools.backend.append(FIRST, 1, b"more\n");
-        tools.backend.finish(FIRST, 1, Status::Exited, 0);
-        tools.backend.lock().busy.push(FIRST.to_owned());
-        let text = refused(&tools, "run", json!({ "command": "second" }));
-        assert!(text.contains("is running another command"), "{text}");
-        assert!(!text.contains("exec_id"), "{text}");
-
-        // What it printed after the first look is still there to collect.
-        let text = ok(&tools, "run", json!({ "exec_id": 1 }));
-        assert!(text.contains("exit code 0"), "{text}");
+        let text = ok(&tools, "run", json!({ "command": "echo beside" }));
         assert!(
-            text.contains("\nstdout since the last call:\nmore\n"),
+            text.starts_with(&format!("sandbox {FIRST}, exec 2: exit code 0")),
             "{text}"
         );
-        assert!(!text.contains("unseen"), "{text}");
-    }
-
-    #[test]
-    fn a_command_that_ended_unseen_is_pointed_out_by_the_next_call_once() {
-        let tools = tools();
-        tools.backend.plan(b"", b"", None);
-        let text = ok(&tools, "run", json!({ "command": "sleep 46; echo unread" }));
-        assert!(text.contains("exec 1: still running"), "{text}");
-        // It ends, nobody asks, and the model moves on to other commands.
-        tools.backend.append(FIRST, 1, b"unread\n");
-        tools.backend.finish(FIRST, 1, Status::Exited, 7);
-
-        let next = ok(&tools, "run", json!({ "command": "true" }));
-        let pointer = format!(
-            "Exec 1 of sandbox {FIRST}, last reported as still running, has finished. Call \
-             run with sandbox \"{FIRST}\" and exec_id 1"
-        );
-        assert!(next.starts_with(&pointer), "{next}");
-        assert!(next.contains("its last 20 commands"), "{next}");
-        assert!(
-            next.contains(&format!("sandbox {FIRST}, exec 2: exit code 0")),
-            "{next}"
-        );
-        // Said once, by whichever tool comes first.
-        let after = ok(&tools, "run", json!({ "command": "true" }));
-        assert!(!after.contains("has finished"), "{after}");
-        // And the result is there to collect.
-        let unread = ok(&tools, "run", json!({ "exec_id": 1 }));
-        assert!(
-            unread.contains("exit code 7") && unread.contains("unread\n"),
-            "{unread}"
-        );
-
-        // The file tools say it too.
-        tools.backend.plan(b"", b"", None);
-        ok(&tools, "run", json!({ "command": "long" }));
-        tools.backend.finish(FIRST, 4, Status::Exited, 0);
         let wrote = ok(
             &tools,
             "write_file",
             json!({ "path": "/a", "content": "x" }),
         );
+        assert!(wrote.ends_with("wrote 1 bytes to /a"), "{wrote}");
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+        // The first one is still running, and its place is kept.
+        assert_eq!(tools.backend.lock().running(FIRST), [1]);
+        tools.backend.append(FIRST, 1, b"done\n");
+        tools.backend.finish(FIRST, 1, Status::Exited, 0);
+        let text = ok(&tools, "run", json!({ "exec_id": 1 }));
         assert!(
-            wrote.contains("Exec 4 of sandbox") && wrote.contains("exec_id 4"),
-            "{wrote}"
+            text.contains("exit code 0") && text.contains("done\n"),
+            "{text}"
         );
-        tools.backend.plan(b"", b"", None);
-        ok(&tools, "run", json!({ "command": "long" }));
-        tools.backend.finish(FIRST, 6, Status::Exited, 0);
-        let reply = call(&tools, "read_file", json!({ "path": "/a" }));
-        assert!(reply.blocks[0].contains("exec_id 6"), "{:?}", reply.blocks);
-        assert_eq!(reply.blocks[1], "x");
-
-        // A command whose end the model has seen is never pointed at.
-        tools.backend.plan(b"", b"", None);
-        ok(&tools, "run", json!({ "command": "long" }));
-        tools.backend.finish(FIRST, 8, Status::Exited, 0);
-        ok(&tools, "run", json!({ "exec_id": 8 }));
-        let quiet = ok(&tools, "run", json!({ "command": "true" }));
-        assert!(!quiet.contains("has finished"), "{quiet}");
     }
 
     #[test]
-    fn stop_ends_a_running_command_and_says_what_is_left_of_it() {
+    fn a_call_retries_a_sandbox_that_asks_it_to_come_back() {
+        let tools = Tools::new(Fake::default(), Duration::from_secs(20));
+        ok(&tools, "run", json!({ "command": "true" }));
+        // The sandbox is shutting down for a moment, and says so with a
+        // conflict worth a retry.
+        tools.backend.lock().conflicts = 3;
+        let started = Instant::now();
+        let text = ok(&tools, "run", json!({ "command": "echo later" }));
+        assert!(text.contains("exec 2: exit code 0"), "{text}");
+        assert!(started.elapsed() >= BUSY_PAUSE * 3);
+        assert_eq!(tools.backend.lock().conflicts, 0);
+    }
+
+    #[test]
+    fn a_call_gives_up_on_a_sandbox_that_keeps_asking_when_its_time_is_up() {
+        let tools = Tools::new(Fake::default(), Duration::from_millis(300));
+        ok(&tools, "run", json!({ "command": "true" }));
+        tools.backend.lock().conflicts = usize::MAX;
+        let started = Instant::now();
+        let text = refused(&tools, "run", json!({ "command": "x" }));
+        assert!(text.contains("shutting down"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A refusal that is not worth a retry is told at once.
+        tools.backend.lock().conflicts = 0;
+        let text = refused(
+            &tools,
+            "run",
+            json!({ "command": "x", "sandbox": "sb_zzzzzzzz" }),
+        );
+        assert!(text.contains("does not exist"), "{text}");
+    }
+
+    #[test]
+    fn stop_ends_this_sessions_commands_and_leaves_the_sandbox_up() {
         let tools = tools();
         let text = refused(&tools, "stop", json!({}));
         assert!(text.contains("this session has no sandbox yet"), "{text}");
 
         tools.backend.plan(b"begun\n", b"", None);
-        let text = ok(
-            &tools,
-            "run",
-            json!({ "command": "sleep 500 & echo begun" }),
-        );
+        let text = ok(&tools, "run", json!({ "command": "echo begun; sleep 500" }));
         // The call that reports a command as running names the way out.
         assert!(
             text.contains(&format!("call stop with sandbox \"{FIRST}\" to end it now")),
             "{text}"
         );
         assert!(text.contains("Its timeout ends it in about 9m"), "{text}");
-        assert!(text.contains("takes no other command"), "{text}");
+        // A second one beside it, which ends by itself.
+        ok(&tools, "run", json!({ "command": "true" }));
 
-        tools.backend.lock().busy.push(FIRST.to_owned());
         let text = ok(&tools, "stop", json!({}));
-        assert_eq!(tools.backend.lock().stopped, [FIRST]);
+        assert_eq!(tools.backend.lock().killed, [(FIRST.to_owned(), 1)]);
         assert!(
             text.starts_with(&format!("sandbox {FIRST}: stopped exec 1.")),
             "{text}"
         );
         assert!(
-            text.contains("exec_id 1") && text.contains("takes commands again"),
+            text.contains("exec_id 1") && text.contains("The sandbox is still running"),
             "{text}"
         );
-        // The sandbox is free, and the next command is not told that the
-        // one the model itself stopped has finished.
-        let next = ok(&tools, "run", json!({ "command": "true" }));
-        assert!(
-            next.starts_with(&format!("sandbox {FIRST}, exec 2")),
-            "{next}"
-        );
+        // Not powered off: that is another tool's.
+        assert!(tools.backend.lock().shut.is_empty());
+        assert!(tools.backend.lock().up.contains(&FIRST.to_owned()));
+        // The call that waits on it is told it was stopped.
+        let text = ok(&tools, "run", json!({ "exec_id": 1 }));
+        assert!(text.contains("stopped by a stop call"), "{text}");
+        assert!(text.contains("exit code 143"), "{text}");
 
         // Nothing running: said, and not an error.
         let text = ok(&tools, "stop", json!({ "sandbox": FIRST }));
         assert!(text.contains("is not running a command"), "{text}");
-        // A command some other program started there has no number here.
-        tools.backend.lock().busy.push(FIRST.to_owned());
-        let text = ok(&tools, "stop", json!({ "sandbox": FIRST }));
-        assert!(
-            text.contains("stopped the command it was running"),
-            "{text}"
-        );
+
+        // Two of this session's at once are both ended.
+        tools.backend.plan(b"", b"", None);
+        tools.backend.plan(b"", b"", None);
+        ok(&tools, "run", json!({ "command": "a" }));
+        ok(&tools, "run", json!({ "command": "b" }));
+        let text = ok(&tools, "stop", json!({}));
+        assert!(text.contains("stopped execs 3, 4."), "{text}");
 
         // A call that waits on the command sees it end while the stop is
         // still on its way back, and marks it finished first. The answer
@@ -2067,9 +1909,8 @@ mod tests {
         let tools = std::sync::Arc::new(self::tools());
         tools.backend.plan(b"begun\n", b"", None);
         ok(&tools, "run", json!({ "command": "echo begun; sleep 500" }));
-        tools.backend.lock().busy.push(FIRST.to_owned());
         let waiting = std::sync::Arc::clone(&tools);
-        *tools.backend.on_stop.lock().unwrap() = Some(Box::new(move || {
+        *tools.backend.on_kill.lock().unwrap() = Some(Box::new(move || {
             let id = SandboxId::parse(FIRST).unwrap();
             waiting.state().tracked(&id, 1).unwrap().finished = true;
         }));
@@ -2087,6 +1928,33 @@ mod tests {
             let text = refused(&tools, "stop", arguments);
             assert!(text.contains(why), "{text}");
         }
+    }
+
+    #[test]
+    fn a_timeout_says_the_sandbox_is_still_running() {
+        let tools = tools();
+        tools
+            .backend
+            .plan(b"before\n", b"", Some((Status::TimedOut, 124)));
+        let text = ok(
+            &tools,
+            "run",
+            json!({ "command": "sleep 60", "timeout_seconds": 2 }),
+        );
+        assert!(
+            text.contains("timed out after 1.2s, exit code 124. The sandbox is still running."),
+            "{text}"
+        );
+        // A command the sandbox's shutdown ended says so, in enclo's words.
+        tools.backend.plan(b"", b"", None);
+        ok(&tools, "run", json!({ "command": "long" }));
+        let id = SandboxId::parse(FIRST).unwrap();
+        tools.backend.shutdown(&id).unwrap();
+        let text = ok(&tools, "run", json!({ "exec_id": 2 }));
+        assert!(
+            text.contains("the sandbox was shut down while the command ran"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2126,7 +1994,7 @@ mod tests {
         }
         let inner = tools.backend.lock();
         assert_eq!(inner.sandboxes.len(), 2, "one was removed or created");
-        assert!(inner.execs.is_empty() && inner.stopped.is_empty());
+        assert!(inner.execs.is_empty() && inner.killed.is_empty());
     }
 
     #[test]
@@ -2158,17 +2026,16 @@ mod tests {
     }
 
     #[test]
-    fn a_call_gives_up_on_a_busy_sandbox_when_its_time_is_up() {
+    fn a_transfer_keeps_a_third_of_its_time_for_itself() {
         let tools = Tools::new(Fake::default(), Duration::from_millis(1200));
         ok(&tools, "create", json!({}));
-        tools.backend.lock().busy.push(FIRST.to_owned());
+        tools.backend.lock().conflicts = usize::MAX;
         let started = Instant::now();
         let text = refused(&tools, "run", json!({ "command": "x" }));
-        assert!(text.contains("is running another command"), "{text}");
+        assert!(text.contains("shutting down"), "{text}");
         let waited = started.elapsed();
         assert!(waited >= Duration::from_millis(1100), "{waited:?}");
         assert!(waited < Duration::from_secs(10), "{waited:?}");
-        // A transfer keeps a third of its time for itself.
         let started = Instant::now();
         refused(
             &tools,
@@ -2178,19 +2045,6 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited >= Duration::from_millis(700), "{waited:?}");
         assert!(waited < Duration::from_millis(1100), "{waited:?}");
-
-        // While a call is waiting on the command that holds the sandbox,
-        // the one that gave up says to try again, not to wait by number.
-        tools.backend.lock().busy.clear();
-        tools.backend.plan(b"", b"", None);
-        ok(&tools, "run", json!({ "command": "long" }));
-        tools.state().execs[0].waiting = true;
-        tools.backend.lock().busy.push(FIRST.to_owned());
-        let text = refused(&tools, "run", json!({ "command": "x" }));
-        assert!(
-            text.contains("Try again when the call that waits for it has returned"),
-            "{text}"
-        );
     }
 
     #[test]
@@ -2268,7 +2122,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exec_that_is_not_there_is_an_error_and_is_not_remembered() {
+    fn a_number_that_is_not_there_is_an_error_and_is_not_remembered() {
         let tools = tools();
         ok(&tools, "run", json!({ "command": "true" }));
         let text = refused(&tools, "run", json!({ "exec_id": 9 }));
@@ -2309,6 +2163,11 @@ mod tests {
             "{run}"
         );
 
+        // Copied once it is stopped, which is what a copy needs for now.
+        tools
+            .backend
+            .shutdown(&SandboxId::parse(FIRST).unwrap())
+            .unwrap();
         let text = ok(&tools, "create", json!({ "from": FIRST }));
         assert!(
             text.contains(&format!("Created sandbox {SECOND}")),
@@ -2409,9 +2268,14 @@ mod tests {
         );
         {
             let inner = tools.backend.lock();
-            // One boot: empty the file, two commands of chunks, the size.
-            assert_eq!(inner.execs.len(), 1);
-            assert_eq!(inner.execs[0].request.commands.len(), 4);
+            // Empty the file, two commands of chunks, the size: an exec
+            // each, so each request fits in a frame to the supervisor.
+            assert_eq!(inner.execs.len(), 4);
+            for exec in &inner.execs {
+                assert_eq!(exec.request.commands.len(), 1);
+                let request = serde_json::to_vec(&exec.request.commands[0].argv).unwrap();
+                assert!(request.len() < enclo_ctl::MAX_FRAME, "{}", request.len());
+            }
             assert_eq!(inner.files[FIRST]["/big.txt"], content.as_bytes());
         }
         let reply = call(
@@ -2619,7 +2483,9 @@ mod tests {
             text.contains(&format!("sandbox {FIRST} and was stopped")),
             "{text}"
         );
-        assert_eq!(tools.backend.lock().stopped, [FIRST]);
+        // Its own exec, and nothing else in the sandbox.
+        assert_eq!(tools.backend.lock().killed, [(FIRST.to_owned(), 1)]);
+        assert!(tools.backend.lock().shut.is_empty());
     }
 
     #[test]
@@ -2630,13 +2496,25 @@ mod tests {
         assert!(text.contains("This session has no sandbox yet"), "{text}");
 
         ok(&tools, "run", json!({ "command": "true" }));
+        // A running sandbox cannot be copied yet, so it is stopped first.
+        let text = refused(&tools, "create", json!({ "from": FIRST }));
+        assert!(text.contains("is running"), "{text}");
+        tools
+            .backend
+            .shutdown(&SandboxId::parse(FIRST).unwrap())
+            .unwrap();
         ok(&tools, "create", json!({ "from": FIRST, "network": false }));
-        tools.backend.lock().busy.push(SECOND.to_owned());
+        tools.backend.plan(b"", b"", None);
+        ok(
+            &tools,
+            "run",
+            json!({ "command": "long", "sandbox": SECOND }),
+        );
         let text = ok(&tools, "list", json!({}));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "2 sandboxes:");
         assert!(
-            lines[1].starts_with(&format!("* {FIRST}  idle  created 2026-")),
+            lines[1].starts_with(&format!("* {FIRST}  stopped  created 2026-")),
             "{text}"
         );
         assert!(
@@ -2644,7 +2522,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            lines[2].starts_with(&format!("  {SECOND}  running  ")),
+            lines[2].starts_with(&format!("  {SECOND}  running (1)  ")),
             "{text}"
         );
         assert!(
@@ -2666,7 +2544,8 @@ mod tests {
         assert!(refused(&tools, "remove", json!({})).contains("`sandbox` is required"));
         assert!(refused(&tools, "remove", json!({ "sandbox": "sb_zzzzzzzz" })).contains("exist"));
 
-        tools.backend.lock().busy.push(FIRST.to_owned());
+        tools.backend.plan(b"", b"", None);
+        ok(&tools, "run", json!({ "command": "long" }));
         let text = refused(&tools, "remove", json!({ "sandbox": FIRST }));
         assert!(text.contains("pass `force` as true"), "{text}");
         assert!(!text.contains("--force"), "{text}");

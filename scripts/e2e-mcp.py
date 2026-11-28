@@ -15,6 +15,9 @@ stdin and stdout, and checks:
   - a run that outlasts the 45 second wait: it comes back as still running,
     the server answers other calls meanwhile, and a second call with the
     exec_id collects the rest with no line lost and none repeated,
+  - a sandbox that stays up between calls: a background process survives
+    to the next call, two runs overlap, and stop ends one command and
+    leaves the sandbox up,
   - a timeout, create, list, remove and stop,
   - what goes wrong in practice: a request that does not parse, a working
     directory that is not there, a sandbox that restarts itself, a file far
@@ -38,10 +41,14 @@ look afterwards.
 
 How fast a sandbox boots differs by a factor of fifty between hosts: a fifth
 of a second on a Mac, thirteen seconds on a Linux host that is itself a
-virtual machine. One command is timed at the start, and every bound on how
-long a call may take, the length of the long run and the number of calls
-sent side by side are worked out from it. Where a command has to be running
-before the test goes on, the test waits for the first line it prints.
+virtual machine. A cold command, which boots its sandbox, and a warm one,
+which finds it up, are timed at the start, and every bound on how long a
+call may take, the length of the long run and the number of calls sent side
+by side are worked out from them. Where a command has to be running before
+the test goes on, the test waits for the first line it prints.
+
+Every VM this test starts has the temporary directory in its command line.
+The cleanup stops them all, and the last check is that none is left.
 ENCLO_MEMORY_MIB is passed on to the server, so a slow host can run the
 whole test with sandboxes that boot faster.
 
@@ -54,6 +61,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -257,6 +265,15 @@ def wait_printed(home, marker, patience):
     return False
 
 
+def vm_pid(home, sandbox):
+    """The process id of a sandbox's supervisor, from its vm.json."""
+    try:
+        with open(os.path.join(home, "sandboxes", sandbox, "run", "vm.json")) as handle:
+            return json.load(handle)["pid"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def megabyte():
     """Exactly 1 MiB of text that a shell or a careless decoder would mangle."""
     parts = []
@@ -285,7 +302,14 @@ AWKWARD = (
 )
 
 
+def stop_signals(signum, _frame):
+    """Ends the test by way of its finally block, which stops every VM."""
+    raise SystemExit(128 + signum)
+
+
 def main():
+    signal.signal(signal.SIGINT, stop_signals)
+    signal.signal(signal.SIGTERM, stop_signals)
     if LONG_SECS <= SERVER_WAIT + 5:
         sys.exit(f"ENCLO_E2E_LONG_SECS must be above {SERVER_WAIT + 5}, got {LONG_SECS}")
     tmp = tempfile.mkdtemp(prefix="enclo-e2e-mcp.", dir="/tmp")
@@ -298,6 +322,8 @@ def main():
     # caller's own default number of vCPUs must not reach them.
     env.pop("ENCLO_CPUS", None)
     env["ENCLO_HOME"] = home
+    # A backstop: a VM this test leaves behind by mistake powers off by itself.
+    env["ENCLO_IDLE_TIMEOUT_SECS"] = "180"
     # Nothing here registers anything with a harness. If something ever did,
     # it would land in these directories and not in the real configuration.
     env["CLAUDE_CONFIG_DIR"] = os.path.join(tmp, "claude")
@@ -326,10 +352,16 @@ def main():
         for server in servers:
             if server.process.poll() is None:
                 server.process.kill()
-        if os.path.exists(enclo):
-            subprocess.run(
-                [enclo, "rm", "--all", "--force"], env=env, capture_output=True, check=False
-            )
+        # The build, which needs no install: every VM of every home goes.
+        built = os.path.join(REPO, "target", "release", "enclo")
+        for each in [home, os.path.join(tmp, "absent")]:
+            if os.path.isdir(os.path.join(each, "sandboxes")):
+                subprocess.run([built, "stop", "--all", "--grace", "0"],
+                               env={**env, "ENCLO_HOME": each}, capture_output=True, check=False)
+        time.sleep(0.5)
+        left = subprocess.run(["pgrep", "-fl", tmp + "/"], capture_output=True, text=True).stdout
+        check("no process names the temporary directory", left.strip() == "", left)
+        subprocess.run(["pkill", "-KILL", "-f", tmp + "/"], capture_output=True, check=False)
         if failures and os.path.exists(log):
             print("==> the servers' stderr")
             with open(log, errors="replace") as handle:
@@ -387,12 +419,17 @@ def run_checks(tmp, home, enclo, env, start):
     probe = cli("new").stdout.strip()
     started = time.monotonic()
     timed = cli("exec", probe, "true")
-    # One command from start to end, boot and shutdown included, in seconds.
+    # A command that boots its sandbox, from start to end, in seconds.
     one = time.monotonic() - started
+    started = time.monotonic()
+    again = cli("exec", probe, "true")
+    # One that finds it up.
+    warm = time.monotonic() - started
     cli("rm", probe)
-    if not check(f"one command takes {one:.2f}s here, boot and shutdown included",
+    if not check(f"a cold command takes {one:.2f}s here, the boot included",
                  timed.returncode == 0, timed.stderr):
         return
+    check(f"and a warm one {warm:.2f}s", again.returncode == 0 and warm < one, again.stderr)
     # How long to wait for a command that was just started to print.
     patience = 10 + 3 * one
 
@@ -560,10 +597,13 @@ def run_checks(tmp, home, enclo, env, start):
     text = server.text("run", {"command": "cat note; pwd", "cwd": "/srv/data"})
     holds("a file written by one run is there in the next, and cwd is honoured", text,
           rf"sandbox {session}, exec \d+: exit code 0.*\nstdout:\nkept\n/srv/data\n")
-    text = server.text("run", {"command": "sleep 300 >/dev/null 2>&1 & echo started"})
+    text = server.text("run", {"command": "nohup sleep 300 >/dev/null 2>&1 & echo started"})
     holds("a background process does not hold the call", text, r"exit code 0.*started")
-    text = server.text("run", {"command": "pgrep sleep || echo gone"})
-    holds("and is gone by the next call", text, r"stdout:\ngone\n")
+    started = time.monotonic()
+    text = server.text("run", {"command": "pgrep -x sleep >/dev/null && echo alive"})
+    took = time.monotonic() - started
+    holds("and is still there in the next call", text, r"stdout:\nalive\n")
+    check(f"which found the sandbox up and took {took:.2f}s", took < 2 + 2 * warm, took)
     text = server.text("run", {"command": "head -c 300000 /dev/zero | tr '\\0' 'a'; echo END"})
     holds("a large output is cut in the middle, keeping the start and the end", text,
           r"stdout:\naaaa.*\n\[\.\.\. 270004 bytes left out \.\.\.\]\naaaa.*aEND\n\(270004 bytes")
@@ -714,28 +754,24 @@ def run_checks(tmp, home, enclo, env, start):
           rf"could not be written in sandbox {session}: exit code \d+, and the sandbox said: .+")
     message = server.refusal("write_file", {"path": "relative.txt", "content": "x"})
     holds("a relative path is refused before anything runs", message, r"must be absolute")
-    # A harness sends calls it takes for read-only side by side. A sandbox
-    # takes them one at a time, a boot each, and a read waits two thirds of
-    # the server's wait for its turn. Four fit where a boot is fast, and
-    # fewer where it is slow, so the number comes from the boot.
-    side = max(2, min(4, int(SERVER_WAIT * 2 / 3 / one)))
+    # A harness sends calls it takes for read-only side by side. The
+    # sandbox is up and runs them side by side.
+    side = 4
     calls = [server.start_call("read_file", {"path": path}) for _ in range(side - 1)]
     calls.append(server.start_call("run", {"command": "echo side by side"}))
     results = [server.finish_call(call) for call in calls]
-    check(f"{side} calls sent at once to one sandbox each take their turn and succeed",
+    check(f"{side} calls sent at once to one sandbox all succeed",
           all(not is_error for _, is_error in results)
           and all(blocks[1:] == [AWKWARD] for blocks, _ in results[:-1])
           and "side by side" in results[-1][0][0],
           "\n".join(blocks[0][:200] for blocks, _ in results))
 
     print("==> more calls at once than the server has workers")
-    # Calls for one sandbox take their turns, a boot each, and a call waits
-    # no longer than the server's wait for its turn. Twenty boots of the
-    # session's sandbox fit in that only where a boot is fast. This check is
-    # about the server's workers and not about the sandbox, so the calls go
-    # to sandboxes with little memory, which boot fast on a slow host too,
-    # and to as many of them as it takes for every call to get its turn in
-    # half the wait.
+    # This check is about the server's workers and not about the sandbox, so
+    # the calls go to sandboxes with little memory, which boot fast on a
+    # slow host too, and to as many of them as it takes for their boots to
+    # fit in half the wait. Each call sleeps a second, so the calls are
+    # still running when the ping is answered.
     small = []
     per_sandbox = 0
     while len(small) * per_sandbox < 20:
@@ -747,7 +783,7 @@ def run_checks(tmp, home, enclo, env, start):
             server.text("run", {"sandbox": small[0], "command": "true"})
             per_sandbox = max(1, int(SERVER_WAIT / 2 / (time.monotonic() - started)))
     calls = [server.start_call("run", {"sandbox": small[n % len(small)],
-                                       "command": f"echo call-{n}"}) for n in range(20)]
+                                       "command": f"sleep 1; echo call-{n}"}) for n in range(20)]
     ping_started = time.monotonic()
     server.request("ping", timeout=20)
     ping_took = time.monotonic() - ping_started
@@ -764,6 +800,8 @@ def run_checks(tmp, home, enclo, env, start):
         server.text("remove", {"sandbox": sandbox})
 
     print("==> stop")
+    # A process of an earlier command, which a stop of another must leave.
+    server.text("run", {"command": "nohup sleep 400 >/dev/null 2>&1 & echo started"})
     stuck = server.start_call("run", {"command": "echo held-by-a-sleep; sleep 500"})
     # The command has printed and is now in its sleep. Two seconds later the
     # call is still held by it.
@@ -771,20 +809,31 @@ def run_checks(tmp, home, enclo, env, start):
     time.sleep(2)
     check("a command that is still running holds its call",
           printed and not server.answered(stuck))
+    supervisor = vm_pid(home, session)
     started = time.monotonic()
     text = server.text("stop", {})
     holds("stop ends it", text, rf"^sandbox {session}: stopped exec \d+\.")
+    holds("and says the sandbox is still running", text, r"The sandbox is still running")
     blocks, is_error = server.finish_call(stuck, timeout=10)
     took = time.monotonic() - started
     check(f"the call that was waiting on it returns {took:.1f}s later and says it was stopped",
-          is_error and "the command was stopped before it finished" in blocks[0] and took < 5,
-          blocks[0])
-    text = server.text("run", {"command": "cat /srv/data/note && echo usable"})
-    holds("the sandbox takes commands again and kept its files", text, r"kept\nusable\n")
+          not is_error and "stopped by a stop call" in blocks[0] and took < 8, blocks[0])
+    started = time.monotonic()
+    text = server.text("run", {"command": "cat /srv/data/note && pgrep -x sleep >/dev/null "
+                                          "&& echo usable"})
+    took = time.monotonic() - started
+    holds("the sandbox takes commands at once, with its files and its background process",
+          text, r"kept\nusable\n")
+    check(f"with no boot: {took:.2f}s, on the supervisor it had before",
+          took < 2 + 2 * warm and vm_pid(home, session) == supervisor,
+          f"{took:.2f}s, pid {supervisor} then {vm_pid(home, session)}")
     holds("stop with nothing running says so and is not an error",
           server.text("stop", {}), rf"sandbox {session} is not running a command")
 
     print("==> create and list")
+    # A copy of a running sandbox comes in a later version. For now the
+    # sandbox is stopped first.
+    same("the session's sandbox is stopped to be copied", cli("stop", session).returncode, 0)
     text = server.text("create", {"from": session, "cpus": 1, "memory_mib": 512})
     made = re.match(r"Created sandbox (sb_\w+): 1 vCPU, 512 MiB of memory, network on", text)
     if not check("create returns the id of a new sandbox", made, text):
@@ -795,8 +844,10 @@ def run_checks(tmp, home, enclo, env, start):
     holds("a copy has the files of the sandbox it was made from", text,
           rf"sandbox {fork}, exec 1: exit code 0.*stdout:\nkept\n1\n")
     text = server.text("list", {})
-    holds("list marks the session's sandbox", text, rf"\n\* {session}  idle  created ")
-    holds("and lists the other without a mark", text, rf"\n  {fork}  idle  .* copied from {session}")
+    holds("list marks the session's sandbox, and says it is stopped", text,
+          rf"\n\* {session}  stopped  created ")
+    holds("and lists the other without a mark, as running", text,
+          rf"\n  {fork}  running  .* copied from {session}")
 
     # The command has to be running when the first call gives up, 45 seconds
     # after it was sent, and to end while the second call waits, which is
@@ -816,8 +867,15 @@ def run_checks(tmp, home, enclo, env, start):
     text = server.text("run", {"sandbox": fork, "command": "echo meanwhile"})
     check("so is a run in another sandbox",
           "meanwhile" in text and not server.answered(long_call), text)
-    # A call for the busy sandbox waits its turn behind the call above.
-    queued = server.start_call("read_file", {"path": path})
+    printed = wait_printed(home, "tick 1", patience)
+    started_beside = time.monotonic()
+    text = server.text("run", {"command": "echo beside"})
+    took = time.monotonic() - started_beside
+    check(f"and a run in the same sandbox, beside the long one, in {took:.2f}s",
+          printed and "stdout:\nbeside\n" in text and not server.answered(long_call)
+          and took < 2 + 2 * warm, text)
+    blocks, is_error = server.call("read_file", {"path": path})
+    check("so is a read_file there", not is_error and blocks[1:] == [AWKWARD], blocks[0][:300])
 
     blocks, is_error = server.finish_call(long_call, timeout=SERVER_WAIT + 20)
     first_took = time.monotonic() - started
@@ -834,16 +892,9 @@ def run_checks(tmp, home, enclo, env, start):
     holds("how to end it, and when its timeout would", first,
           rf'call stop with sandbox "{session}" to end it now.*'
           r"Its timeout ends it in about 9m \d\ds")
-    blocks, is_error = server.finish_call(queued, timeout=10)
-    check("a call that waited for the busy sandbox is told which exec holds it",
-          is_error and f"sandbox {session} is still running exec {exec_id}" in blocks[0],
-          blocks[0][:300])
-    refused_at = time.monotonic()
-    message = server.refusal("run", {"command": "echo second"})
-    check("from then on a call for that sandbox is refused at once, with the exec_id to wait for",
-          f"exec_id {exec_id}" in message and time.monotonic() - refused_at < 2, message)
-    holds("and with the way to end it", message,
-          rf'call stop with sandbox "{session}" to end it now.*Its timeout ends it in about')
+    text = server.text("run", {"command": "echo second"})
+    check("and a run while it is still running succeeds",
+          "stdout:\nsecond\n" in text and "exit code 0" in text, text)
     first_out = stdout_of(first, "stdout so far") or ""
     seen = first_out.count("\n")
     # A line a second since the command started, which was a boot after
@@ -874,7 +925,8 @@ def run_checks(tmp, home, enclo, env, start):
                                "timeout_seconds": 2})
     took = time.monotonic() - started
     holds(f"a command past its timeout comes back after {took:.1f}s as timed out", text,
-          rf"sandbox {session}, exec \d+: timed out after .* exit code 124")
+          rf"sandbox {session}, exec \d+: timed out after .* exit code 124\. "
+          r"The sandbox is still running\.")
     check("with what it printed before", text.endswith("\nstdout:\nbefore\n"), text)
     text = server.text("run", {"command": "cat /srv/data/note && echo usable"})
     holds("the sandbox is usable afterwards and kept its files", text, r"kept\nusable\n")
@@ -899,7 +951,9 @@ def run_checks(tmp, home, enclo, env, start):
     same("and leaves its sandbox in place",
          [entry["id"] for entry in left], [renewed.group(1)] if renewed else None)
     same("labelled as made by the MCP server", [entry["label"] for entry in left], ["mcp"])
-    same("with no command left running", [entry["running"] for entry in left], [False])
+    same("still up, for its idle timeout to power off", [entry["state"] for entry in left],
+         ["running"])
+    same("with no command left running", [entry["commands"] for entry in left], [0])
 
     print("==> a harness that closes stdin while a call still waits")
     late = start()
@@ -916,7 +970,7 @@ def run_checks(tmp, home, enclo, env, start):
           status == 0 and took < 6, f"status {status} after {took:.1f}s")
     after = json.loads(subprocess.run(
         [enclo, "ls", "--json"], env=env, capture_output=True, check=True).stdout)
-    running = [entry["id"] for entry in after if entry["running"]]
+    running = [entry["id"] for entry in after if entry["commands"] > 0]
     same("the command it started runs on in its sandbox", len(running), 1)
     for sandbox in running:
         subprocess.run([enclo, "rm", "--force", sandbox], env=env, capture_output=True)

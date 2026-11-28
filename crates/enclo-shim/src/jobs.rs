@@ -502,14 +502,16 @@ impl Jobs {
                 }
                 Phase::Serving => return Ok(inner),
                 Phase::Stopping => return Err(stopping()),
+                // After a VM that served, this is the last moment of its
+                // shutdown: the process exits as soon as its repliers are
+                // done. A client that asks again finds the lock free and
+                // boots a new VM, so it is told to retry, as while stopping.
+                // Only a boot that failed is a refusal.
                 Phase::Gone => {
-                    return Err(Failure::new(
-                        Code::Unavailable,
-                        inner
-                            .boot_error
-                            .clone()
-                            .unwrap_or_else(|| "the sandbox has shut down".to_owned()),
-                    ));
+                    return Err(match &inner.boot_error {
+                        Some(error) => Failure::new(Code::Unavailable, error.clone()),
+                        None => stopping(),
+                    });
                 }
             }
         }
@@ -2618,6 +2620,35 @@ pub(crate) mod tests {
                 reason: Reason::Stop,
                 grace_ms: 5000
             })
+        );
+    }
+
+    #[test]
+    fn an_exec_after_a_served_vm_is_gone_gets_conflict_with_retry_and_a_failed_boot_does_not() {
+        // The last moment of a shutdown: the VM is down and the process has
+        // not exited yet. A client told to retry finds the lock free next.
+        let served = bench("gone", AgentOptions::default(), true);
+        served.jobs.request_shutdown(Reason::Stop, 5000);
+        served.jobs.gone(ShutdownReply {
+            clean: true,
+            forced: false,
+            detail: String::new(),
+        });
+        let failure = refused(served.exec(&["echo"], 5));
+        assert_eq!(failure.code, Code::Conflict);
+        assert!(failure.retry);
+
+        let failed = bench("gone-boot", AgentOptions::default(), false);
+        failed
+            .jobs
+            .boot_failed("the agent never dialled in".to_owned());
+        let failure = refused(failed.exec(&["echo"], 5));
+        assert_eq!(failure.code, Code::Unavailable);
+        assert!(!failure.retry);
+        assert!(
+            failure.message.contains("never dialled in"),
+            "{}",
+            failure.message
         );
     }
 

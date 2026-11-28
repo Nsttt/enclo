@@ -1,11 +1,12 @@
 //! `enclo doctor`: can this machine run a sandbox, and if not, what to do.
 //!
-//! Three checks, in the order they depend on each other:
+//! Four checks, in the order they depend on each other:
 //!
 //! 1. the shim and the guest images are where the dist says they are,
 //! 2. the hypervisor will let the shim create a VM: on macOS the shim must
 //!    carry the hypervisor entitlement, on Linux `/dev/kvm` must open,
-//! 3. a throwaway sandbox boots and runs `echo ok`.
+//! 3. a throwaway sandbox boots and runs `echo ok`,
+//! 4. it shuts down cleanly, with its disk unmounted.
 //!
 //! Each check is one line, and a failure names the fix. `enclo setup` runs
 //! the same checks before it registers anything, which is why they are a
@@ -13,8 +14,9 @@
 //!
 //! A check that passed may add one line of advice. The boot check does when
 //! the boot was slow, which is what a host that is itself a virtual machine
-//! looks like: every command pays for a boot, so it is worth saying how to
-//! make one cheaper.
+//! looks like. Only the first command after a sandbox was stopped pays for
+//! a boot, but that one is felt, so it is worth saying how to make it
+//! cheaper.
 //!
 //! What it does not check: the network. A sandbox with no route to the
 //! internet still boots, and whether one is wanted is not for this to say.
@@ -28,6 +30,7 @@ use crate::exec::{self, CommandSpec, Offsets, Request};
 use crate::home::{Dist, Home};
 use crate::id::SandboxId;
 use crate::store::{self, CreateOptions};
+use crate::vm::{self, Stopped};
 
 /// How long the boot check gives the one command it runs.
 const BOOT_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -119,12 +122,34 @@ pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
         return false;
     }
 
-    let booted = boot(home, &dist);
+    let (booted, stopped) = boot(home, &dist);
     let note = booted.as_ref().ok().and_then(Booted::slow_note);
     let mut boot = Check::new("boot", booted.map(|booted| booted.detail()));
     boot.note = note;
     report(&boot);
-    boot.ok
+    let Some(stopped) = stopped else {
+        return false;
+    };
+    let shutdown = Check::new("shutdown", stopped.and_then(shutdown_detail));
+    report(&shutdown);
+    boot.ok && shutdown.ok
+}
+
+/// What the shutdown check says of the sandbox's shutdown.
+fn shutdown_detail(stopped: Stopped) -> Result<String> {
+    if !stopped.was_running {
+        bail!("the sandbox had stopped before it was told to");
+    }
+    if !stopped.clean {
+        bail!(
+            "the guest did not unmount its disk on the way down: {}",
+            stopped.detail
+        );
+    }
+    if stopped.forced {
+        bail!("the VM had to be killed: {}", stopped.detail);
+    }
+    Ok("clean".to_owned())
 }
 
 /// What the boot check measured when it passed.
@@ -132,7 +157,8 @@ pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
 struct Booted {
     /// From the start of the shim to the guest being ready for a command.
     boot_ms: f64,
-    /// The whole run of the one command, boot and shutdown included.
+    /// From the request of the one command to its result, the boot
+    /// included.
     total_ms: u64,
     /// The memory of the sandbox that was booted, which is the default one.
     memory_mib: u32,
@@ -226,33 +252,40 @@ fn hypervisor(_dist: &Dist) -> Result<String> {
     }
 }
 
-/// Boots a sandbox made for the purpose, runs one command, and removes it.
-fn boot(home: &Home, dist: &Dist) -> Result<Booted> {
+/// Boots a sandbox made for the purpose, runs one command, shuts it down
+/// and removes it. The shutdown's outcome is there when the boot passed.
+fn boot(home: &Home, dist: &Dist) -> (Result<Booted>, Option<Result<Stopped>>) {
     let options = CreateOptions {
         label: Some("doctor".to_owned()),
         ..CreateOptions::default()
     };
-    let meta = store::create(home, dist, &options)?;
-    let id = SandboxId::parse(&meta.id)?;
+    let meta = match store::create(home, dist, &options) {
+        Ok(meta) => meta,
+        Err(err) => return (Err(err), None),
+    };
+    let id = match SandboxId::parse(&meta.id) {
+        Ok(id) => id,
+        Err(err) => return (Err(err), None),
+    };
 
     let outcome = run_probe(home, dist, &id).map(|(boot_ms, total_ms)| Booted {
         boot_ms,
         total_ms,
         memory_mib: meta.memory_mib,
     });
-    if outcome.is_err() {
-        // The sandbox is about to go, and its log is the evidence.
-        if let Ok(Some(number)) = exec::numbers(&home.sandbox(&id)).map(|n| n.last().copied()) {
-            let _ = fs::copy(
-                home.sandbox(&id).exec(number).shim_log(),
-                home.root().join("doctor.log"),
-            );
-        }
+    // The way every sandbox ends after use: its processes get the usual
+    // grace, and the guest unmounts its disk.
+    let stopped = vm::shutdown(home, &id, 5000, enclo_ctl::Reason::Stop);
+    // The sandbox is about to go, and its log is the evidence.
+    if outcome.is_err() || !stopped.as_ref().is_ok_and(|s| s.clean) {
+        let _ = fs::copy(home.sandbox(&id).shim_log(), home.root().join("doctor.log"));
     }
     let removed = store::remove(home, &id, true);
-    let booted = outcome?;
-    removed?;
-    Ok(booted)
+    let outcome = outcome.and_then(|booted| removed.map(|()| booted));
+    match outcome {
+        Ok(booted) => (Ok(booted), Some(stopped)),
+        Err(err) => (Err(err), None),
+    }
 }
 
 /// Runs `echo ok` in a sandbox. Returns how long the boot took and how long
@@ -261,8 +294,8 @@ fn run_probe(home: &Home, dist: &Dist, id: &SandboxId) -> Result<(f64, u64)> {
     let mut command = CommandSpec::shell("echo ok");
     command.timeout_secs = BOOT_COMMAND_TIMEOUT_SECS;
     let number = exec::start(home, dist, id, &Request::one(command))?;
-    // The runner bounds the shim, so this wait ends. The deadline is a
-    // second guard, generous enough never to cut a slow machine short.
+    // The command's timeout bounds the wait. The deadline is a second
+    // guard, generous enough never to cut a slow machine short.
     let deadline = std::time::Instant::now() + Duration::from_secs(180);
     let progress = exec::wait_with_output(home, id, number, Offsets::default(), deadline, 4096)?;
     let log = home.root().join("doctor.log");
@@ -273,7 +306,7 @@ fn run_probe(home: &Home, dist: &Dist, id: &SandboxId) -> Result<(f64, u64)> {
         log.display()
     );
     let Some(result) = progress.result else {
-        exec::stop(home, id)?;
+        exec::kill(home, id, Some(number))?;
         bail!("a sandbox did not finish `echo ok` in three minutes. {fix}");
     };
     if let Some(error) = &result.error {
@@ -360,6 +393,32 @@ mod tests {
                 .unwrap()
                 .contains("ENCLO_MEMORY_MIB=1024")
         );
+    }
+
+    #[test]
+    fn the_shutdown_check_passes_only_a_clean_one() {
+        let stopped = |was_running, clean, forced| Stopped {
+            was_running,
+            clean,
+            forced,
+            detail: "umount /run/enclo/rw: Resource busy".to_owned(),
+        };
+        assert_eq!(
+            shutdown_detail(stopped(true, true, false)).unwrap(),
+            "clean"
+        );
+        let check = Check::new("shutdown", shutdown_detail(stopped(true, true, false)));
+        assert_eq!(check.line(), "ok    shutdown: clean");
+        let err = format!(
+            "{:#}",
+            shutdown_detail(stopped(true, false, false)).unwrap_err()
+        );
+        assert!(
+            err.contains("did not unmount") && err.contains("Resource busy"),
+            "{err}"
+        );
+        assert!(shutdown_detail(stopped(true, true, true)).is_err());
+        assert!(shutdown_detail(stopped(false, true, false)).is_err());
     }
 
     #[test]

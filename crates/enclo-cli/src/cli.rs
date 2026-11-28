@@ -4,59 +4,77 @@
 //! [`Invocation`] that holds exactly what was asked. Parsing touches nothing
 //! on disk, so it is tested without a home directory. Each subcommand is then
 //! a short function over the library: `store` for `new`, `ls` and `rm`,
-//! `exec` for `exec` and `run`, `doctor` for `doctor`.
+//! `exec` for `exec`, `kill` and `run`, `vm` for `stop`, `doctor` for
+//! `doctor`.
 //!
 //! Exit statuses. `exec` and `run` exit with the command's own status, 124
 //! when it timed out, and 125 whenever enclo itself failed, a bad argument
 //! included, so a caller can always tell the command's failure from enclo's.
 //! The other subcommands exit with 1 on failure and 2 on a usage error.
 //!
+//! An interrupted `exec` ends its own command and nothing else: the sandbox
+//! stays up with whatever else runs in it. An interrupted `run` does the
+//! same, and then removes its sandbox as it would have anyway.
+//!
 //! What this file leaves out: `mcp` and `setup` hand their arguments to
-//! their own files untouched, and the hidden `_exec` subcommand is only the
-//! doorway to `exec::run_detached`.
+//! their own files untouched.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+use enclo_ctl::Reason;
 use serde_json::json;
 
 use crate::doctor;
-use crate::exec::{self, CommandSpec, ExecResult, Followed, Offsets, Request, Status};
+use crate::error::{Code, code_of, coded};
+use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Followed, Offsets, Request, Status};
 use crate::home::{Dist, Home};
 use crate::id::SandboxId;
 use crate::mcp;
 use crate::setup;
-use crate::store::{self, CreateOptions};
+use crate::store::{self, CreateOptions, State};
+use crate::units;
+use crate::vm;
 
 const USAGE: &str = "\
-enclo: sandboxes for agent harnesses. Each command boots a microVM on the
-sandbox's own disk, so files persist between commands and processes do not.
+enclo: sandboxes for agent harnesses. A sandbox is a microVM on its own disk.
+It boots on the first command and stays up, so files, packages and background
+processes persist until it is stopped or has had no command for 15 minutes.
 
 usage:
-  enclo new [--cpus N] [--memory MIB] [--from ID] [--no-network] [--json]
-  enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... [--json] COMMAND
+  enclo new [--cpus N] [--memory MIB] [--from ID] [--idle-timeout DUR]
+            [--no-network]
+  enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... COMMAND
   enclo run [--cpus N] [--memory MIB] [--no-network] [--timeout SECS] COMMAND
-  enclo ls [--json]
+  enclo kill ID [EXEC | --all]
+  enclo stop ID... | --all [--grace SECS]
+  enclo ls
   enclo rm ID... | --all [--force]
   enclo doctor
   enclo setup [claude-code|codex] [--print] [--remove]
   enclo mcp
   enclo version | help
 
+new, exec and ls also take --json.
 ID is a sandbox id such as sb_k3m9x2pq, or `current` for the last one made.
 COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
   enclo exec current \"apk add git && git --version\"
   enclo exec current -- ls -la /root
-exec and run exit with the command's status, 124 if it timed out, and 125
-if enclo failed or the sandbox shut itself down. run makes a sandbox, runs
-COMMAND and removes it. A sandbox gets at most the host's cores as vCPUs
-and half its memory, and 2 vCPUs and 2048 MiB when it asks for no size.
-ENCLO_CPUS and ENCLO_MEMORY_MIB, set in the environment, change those two.
+exec and run exit with the command's status, 124 if it timed out, and 125 if
+enclo failed or the sandbox went down. kill ends a running command and leaves
+the sandbox up; stop shuts it down cleanly and keeps its disk. run makes a
+sandbox, runs COMMAND and removes it. DUR is seconds or a number with s, m, h
+or d; 0 means never. A sandbox gets at most the host's cores as vCPUs and half
+its memory, and 2 vCPUs and 2048 MiB when it asks for no size. ENCLO_CPUS,
+ENCLO_MEMORY_MIB and ENCLO_IDLE_TIMEOUT_SECS change those defaults.
 Sandboxes live under $ENCLO_HOME, which defaults to ~/.enclo.
 ";
+
+/// The longest grace `stop` takes: what its processes get before SIGKILL.
+const MAX_GRACE_SECS: u32 = 600;
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_USAGE: u8 = 2;
@@ -79,6 +97,8 @@ pub enum Invocation {
         cpus: Option<u8>,
         memory_mib: Option<u32>,
         from: Option<String>,
+        /// In seconds. Zero means the VM stays up until it is stopped.
+        idle_timeout_secs: Option<u64>,
         no_network: bool,
         json: bool,
     },
@@ -106,18 +126,25 @@ pub enum Invocation {
         all: bool,
         force: bool,
     },
+    /// Ends a running command: the one named, every one with `all`, and
+    /// with neither the only one there is.
+    Kill {
+        target: String,
+        exec: Option<u64>,
+        all: bool,
+    },
+    /// Shuts sandboxes down. `grace_secs` is what their processes get
+    /// between SIGTERM and SIGKILL.
+    Stop {
+        targets: Vec<String>,
+        all: bool,
+        grace_secs: u32,
+    },
     Doctor,
     Setup(Vec<String>),
     Mcp(Vec<String>),
     Version,
     Help,
-    /// The hidden `_exec`: run exec `number` of a sandbox, holding the lock
-    /// inherited as descriptor `lock_fd`.
-    Runner {
-        id: String,
-        number: u64,
-        lock_fd: i32,
-    },
 }
 
 /// The options and arguments of one subcommand, sorted but not interpreted.
@@ -269,7 +296,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let scan = scan(
                 "new",
                 rest,
-                &["cpus", "memory", "from"],
+                &["cpus", "memory", "from", "idle-timeout"],
                 &["no-network", "json"],
             )?;
             no_arguments("new", &scan)?;
@@ -277,6 +304,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 cpus: scan.number("cpus", "a number of vCPUs")?,
                 memory_mib: scan.number("memory", "a size in MiB")?,
                 from: scan.value("from").map(str::to_owned),
+                idle_timeout_secs: scan
+                    .value("idle-timeout")
+                    .map(|text| {
+                        units::parse_duration_secs(text)
+                            .map_err(|why| format!("--idle-timeout: {why}"))
+                    })
+                    .transpose()?,
                 no_network: scan.switch("no-network"),
                 json: scan.switch("json"),
             })
@@ -336,6 +370,60 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 force: scan.switch("force"),
             })
         }
+        "kill" => {
+            let scan = scan("kill", rest, &[], &["all"])?;
+            let mut words = scan.positional.clone();
+            words.extend(scan.rest.iter().flatten().cloned());
+            let all = scan.switch("all");
+            let (target, exec) = match words.as_slice() {
+                [target] => (target.clone(), None),
+                [target, number] => (
+                    target.clone(),
+                    Some(
+                        exec::parse_number(number)
+                            .ok_or_else(|| format!("{number:?} is not an exec number"))?,
+                    ),
+                ),
+                [] => return Err("`enclo kill` needs a sandbox id".to_owned()),
+                _ => {
+                    return Err(
+                        "`enclo kill` takes a sandbox id and at most one exec number".to_owned(),
+                    );
+                }
+            };
+            if all && exec.is_some() {
+                return Err("`enclo kill` takes an exec number or --all, not both".to_owned());
+            }
+            Ok(Invocation::Kill { target, exec, all })
+        }
+        "stop" => {
+            let scan = scan("stop", rest, &["grace"], &["all"])?;
+            let all = scan.switch("all");
+            let mut targets = scan.positional.clone();
+            targets.extend(scan.rest.iter().flatten().cloned());
+            match (all, targets.is_empty()) {
+                (true, false) => {
+                    return Err("`enclo stop` takes sandbox ids or --all, not both".to_owned());
+                }
+                (false, true) => {
+                    return Err(
+                        "`enclo stop` needs the ids of the sandboxes to stop, or --all".to_owned(),
+                    );
+                }
+                _ => {}
+            }
+            let grace_secs: u32 = scan.number("grace", "a number of seconds")?.unwrap_or(5);
+            if grace_secs > MAX_GRACE_SECS {
+                return Err(format!(
+                    "--grace is at most {MAX_GRACE_SECS} seconds, got {grace_secs}"
+                ));
+            }
+            Ok(Invocation::Stop {
+                targets,
+                all,
+                grace_secs,
+            })
+        }
         "doctor" => {
             no_arguments("doctor", &scan("doctor", rest, &[], &[])?)?;
             Ok(Invocation::Doctor)
@@ -344,21 +432,6 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         "mcp" => Ok(Invocation::Mcp(rest.to_vec())),
         "version" | "--version" | "-V" => Ok(Invocation::Version),
         "help" | "--help" | "-h" => Ok(Invocation::Help),
-        exec::RUNNER_COMMAND => match rest {
-            [id, number, lock_fd] => Ok(Invocation::Runner {
-                id: id.clone(),
-                number: exec::parse_number(number)
-                    .ok_or_else(|| format!("{number:?} is not an exec number"))?,
-                lock_fd: lock_fd
-                    .parse()
-                    .map_err(|_| format!("{lock_fd:?} is not a file descriptor"))?,
-            }),
-            _ => Err(format!(
-                "`enclo {}` is started by enclo itself and takes an id, an exec number and \
-                 a descriptor",
-                exec::RUNNER_COMMAND
-            )),
-        },
         other => Err(format!("there is no `enclo {other}`")),
     }
 }
@@ -405,9 +478,10 @@ pub fn main(args: &[String]) -> ExitCode {
             cpus,
             memory_mib,
             from,
+            idle_timeout_secs,
             no_network,
             json,
-        } => new(cpus, memory_mib, from, no_network, json),
+        } => new(cpus, memory_mib, from, idle_timeout_secs, no_network, json),
         Invocation::Exec {
             target,
             command,
@@ -429,12 +503,13 @@ pub fn main(args: &[String]) -> ExitCode {
             all,
             force,
         } => rm(&targets, all, force),
+        Invocation::Kill { target, exec, all } => kill(&target, exec, all),
+        Invocation::Stop {
+            targets,
+            all,
+            grace_secs,
+        } => stop(&targets, all, grace_secs),
         Invocation::Doctor => doctor_command(),
-        Invocation::Runner {
-            id,
-            number,
-            lock_fd,
-        } => runner(&id, number, lock_fd),
     };
     match outcome {
         Ok(status) => ExitCode::from(status),
@@ -449,6 +524,7 @@ fn new(
     cpus: Option<u8>,
     memory_mib: Option<u32>,
     from: Option<String>,
+    idle_timeout_secs: Option<u64>,
     no_network: bool,
     json: bool,
 ) -> Result<u8> {
@@ -462,6 +538,7 @@ fn new(
         network: no_network.then_some(false),
         from,
         label: None,
+        idle_timeout_secs,
         make_current: true,
     };
     let meta = store::create(&home, &dist, &options)?;
@@ -521,7 +598,8 @@ fn exec_in(
                     "sandbox": null, "exec": null, "exit_code": exec::EXIT_FAILED,
                     "signal": null, "timed_out": false, "stdout": "", "stderr": "",
                     "duration_ms": 0, "stdout_truncated": false, "stderr_truncated": false,
-                    "error": format!("{err:#}"),
+                    "error": format!("{err:#}"), "error_code": code_of(&err).as_str(),
+                    "ended_by": null,
                 }));
             }
             return Err(err);
@@ -556,13 +634,22 @@ fn run(
         make_current: false,
         ..CreateOptions::default()
     };
+    // Caught before the sandbox exists, so a signal at any moment from here
+    // on still leads to the removal below.
+    catch_signals();
     let meta = store::create(&home, &dist, &options)?;
     let id = SandboxId::parse(&meta.id)?;
 
-    catch_signals();
-    let outcome = exec::start(&home, &dist, &id, &request)
-        .and_then(|number| stream(&home, &id, number, command.timeout_secs));
-    if let Err(err) = store::remove(&home, &id, true) {
+    let outcome = if INTERRUPTED.load(Ordering::Relaxed) {
+        Ok(interrupted_status(&id, None))
+    } else {
+        exec::start(&home, &dist, &id, &request)
+            .and_then(|number| stream(&home, &id, number, command.timeout_secs))
+    };
+    // The VM goes at once, with its disk unmounted, and then the sandbox.
+    if let Err(err) =
+        vm::shutdown(&home, &id, 0, Reason::Run).and_then(|_| store::remove(&home, &id, true))
+    {
         eprintln!("enclo: the sandbox {id} was left behind: {err:#}");
     }
     outcome
@@ -579,10 +666,9 @@ extern "C" fn on_signal(signal: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-/// Makes Ctrl-C, a hangup and a polite kill stop the command in the sandbox
-/// instead of only ending this process. The command runs under a detached
-/// runner, so without this it would go on until its timeout, holding the
-/// sandbox's lock.
+/// Makes Ctrl-C, a hangup and a polite kill end the command in the sandbox
+/// instead of only ending this process. The command belongs to the
+/// sandbox's supervisor, so without this it would go on until its timeout.
 ///
 /// A signal that was already being ignored stays ignored. That is how
 /// `nohup` asks a program to survive a hangup, and how a shell script keeps
@@ -602,8 +688,14 @@ fn catch_signals() {
 
 /// The exit status after a signal: 128 plus its number, as a shell reports
 /// a process that a signal ended.
-fn interrupted_status(id: &SandboxId) -> u8 {
-    eprintln!("enclo: interrupted, the command in {id} was stopped");
+fn interrupted_status(id: &SandboxId, number: Option<u64>) -> u8 {
+    match number {
+        Some(number) => eprintln!(
+            "enclo: interrupted, so exec {number} in {id} was stopped. The sandbox is still \
+             running"
+        ),
+        None => eprintln!("enclo: interrupted before the command started in {id}"),
+    }
     (128 + SIGNAL.load(Ordering::Relaxed)).clamp(129, 255) as u8
 }
 
@@ -617,7 +709,7 @@ fn stream(home: &Home, id: &SandboxId, number: u64, timeout_secs: u64) -> Result
     };
     let result = match followed {
         Followed::Finished(result) => result,
-        Followed::Interrupted => return Ok(interrupted_status(id)),
+        Followed::Interrupted(_) => return Ok(interrupted_status(id, Some(number))),
     };
     for (name, truncated, bytes) in [
         ("stdout", result.stdout_truncated, result.stdout_bytes),
@@ -627,22 +719,25 @@ fn stream(home: &Home, id: &SandboxId, number: u64, timeout_secs: u64) -> Result
         if truncated && bytes > limit {
             eprintln!("enclo: {name} was cut at {limit} bytes, the command wrote {bytes}");
         } else if truncated {
-            // Under the limit and still cut: the shim could not write it,
-            // and its log says why. A full volume is the usual reason.
+            // Under the limit and still cut: the supervisor could not write
+            // it, and its log says why. A full volume is the usual reason.
             eprintln!(
                 "enclo: part of {name} is missing. The command wrote {bytes} bytes of it and \
                  they could not all be stored, see {}",
-                home.sandbox(id).exec(number).shim_log().display()
+                home.sandbox(id).shim_log().display()
             );
         }
     }
     match result.status {
-        // The command was ended in the guest and the disk was unmounted, so
-        // everything it had written is there.
+        // Its processes were ended inside the guest, and the sandbox went
+        // on with everything else in it.
         Status::TimedOut => eprintln!(
-            "enclo: the command timed out after {timeout_secs}s and was stopped. \
-             The files in the sandbox are kept"
+            "enclo: the command timed out after {timeout_secs}s and was stopped. The sandbox is \
+             still running, with its files"
         ),
+        Status::Signaled if result.ended_by == Some(EndedBy::Kill) => {
+            eprintln!("enclo: the command was ended by `enclo kill`. The sandbox is still running")
+        }
         Status::Failed | Status::NotRun | Status::SandboxStopped => eprintln!(
             "enclo: {}",
             result.error.as_deref().unwrap_or("the command did not run")
@@ -660,8 +755,14 @@ fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
             break result;
         }
         if INTERRUPTED.load(Ordering::Relaxed) {
-            exec::stop(home, id)?;
-            return Ok(interrupted_status(id));
+            exec::kill(home, id, Some(number))?;
+            let _ = exec::wait(
+                home,
+                id,
+                number,
+                Some(Instant::now() + Duration::from_secs(10)),
+            );
+            return Ok(interrupted_status(id, Some(number)));
         }
     };
     // Both files are bounded by the output limit, so they fit in memory.
@@ -680,6 +781,8 @@ fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
         "stdout_truncated": result.stdout_truncated,
         "stderr_truncated": result.stderr_truncated,
         "error": result.error,
+        "error_code": result.error_code,
+        "ended_by": result.ended_by,
     }));
     if let Some(error) = &result.error {
         eprintln!("enclo: {error}");
@@ -713,22 +816,30 @@ fn ls(json: bool) -> Result<u8> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "  {:<12} {:<21} {:<21} {:>8}  STATE",
-        "ID", "CREATED", "LAST USED", "DISK"
+        "  {:<12} {:<12} {:<21} {:<21} {:>8}",
+        "ID", "STATE", "CREATED", "LAST USED", "DISK"
     )?;
     for info in &all {
         writeln!(
             out,
-            "{} {:<12} {:<21} {:<21} {:>8}  {}",
+            "{} {:<12} {:<12} {:<21} {:<21} {:>8}",
             if info.current { "*" } else { " " },
             info.meta.id,
+            state_word(info.state, info.commands),
             info.meta.created,
             info.last_used.as_deref().unwrap_or("never"),
             human_bytes(info.disk_bytes),
-            if info.running { "running" } else { "idle" },
         )?;
     }
     Ok(0)
+}
+
+/// A sandbox's state for a table: `running (2)` for one with two commands.
+pub(crate) fn state_word(state: State, commands: usize) -> String {
+    match state {
+        State::Running if commands > 0 => format!("running ({commands})"),
+        other => other.as_str().to_owned(),
+    }
 }
 
 /// A size in binary units with one decimal, for a table.
@@ -781,12 +892,90 @@ fn doctor_command() -> Result<u8> {
     Ok(if passed { 0 } else { EXIT_FAILURE })
 }
 
-fn runner(id: &str, number: u64, lock_fd: i32) -> Result<u8> {
+fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {
     let home = Home::from_env()?;
-    let id = SandboxId::parse(id)?;
-    exec::run_detached(&home, &id, number, lock_fd)
-        .map_err(|err| anyhow!("exec {number} of {id}: {err:#}"))?;
-    Ok(0)
+    let id = store::resolve(&home, target)?;
+    let which = match (number, all) {
+        (Some(number), _) => Some(number),
+        (None, true) => None,
+        (None, false) => match exec::running(&home, &id)?.as_slice() {
+            [] => {
+                println!("sandbox {id} is not running a command");
+                return Ok(0);
+            }
+            [only] => Some(*only),
+            several => {
+                let list: Vec<String> = several.iter().map(u64::to_string).collect();
+                return Err(coded(
+                    Code::Conflict,
+                    format!(
+                        "sandbox {id} is running {} commands, execs {}. Name the one to end, \
+                         or pass --all",
+                        several.len(),
+                        list.join(", ")
+                    ),
+                ));
+            }
+        },
+    };
+    let reply = exec::kill_reply(&home, &id, which)?;
+    if reply.ended.is_empty() && reply.pending.is_empty() {
+        println!("sandbox {id} is not running a command");
+    }
+    for number in &reply.ended {
+        println!("ended exec {number} in {id}");
+    }
+    for number in &reply.pending {
+        eprintln!("enclo: exec {number} in {id} was still running when enclo stopped waiting");
+    }
+    Ok(if reply.pending.is_empty() {
+        0
+    } else {
+        EXIT_FAILURE
+    })
+}
+
+fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
+    let home = Home::from_env()?;
+    let grace_ms = grace_secs.saturating_mul(1000);
+    let outcomes: Vec<(String, Result<vm::Stopped>)> = if all {
+        vm::stop_all(&home, grace_ms)
+            .into_iter()
+            .map(|(id, outcome)| (id.to_string(), outcome))
+            .collect()
+    } else {
+        targets
+            .iter()
+            .map(|target| match store::resolve(&home, target) {
+                Ok(id) => (
+                    id.to_string(),
+                    vm::shutdown(&home, &id, grace_ms, Reason::Stop),
+                ),
+                Err(err) => (target.clone(), Err(err)),
+            })
+            .collect()
+    };
+    let mut failed = false;
+    for (id, outcome) in outcomes {
+        match outcome {
+            Ok(stopped) if !stopped.was_running => println!("{id} was not running"),
+            Ok(stopped) if stopped.clean && !stopped.forced => println!("{id} stopped"),
+            Ok(stopped) => println!(
+                "{id} stopped{}{}",
+                if stopped.forced { " by force" } else { "" },
+                if stopped.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", stopped.detail)
+                }
+            ),
+            Err(err) => {
+                eprintln!("enclo: {err:#}");
+                failed = true;
+            }
+        }
+    }
+    Ok(if failed { EXIT_FAILURE } else { 0 })
 }
 
 #[cfg(test)]
@@ -813,6 +1002,7 @@ mod tests {
                 cpus: None,
                 memory_mib: None,
                 from: None,
+                idle_timeout_secs: None,
                 no_network: false,
                 json: false
             }
@@ -826,16 +1016,29 @@ mod tests {
                 "--from",
                 "current",
                 "--no-network",
-                "--json"
+                "--json",
+                "--idle-timeout",
+                "15m"
             ]),
             Invocation::New {
                 cpus: Some(4),
                 memory_mib: Some(512),
                 from: Some("current".to_owned()),
+                idle_timeout_secs: Some(900),
                 no_network: true,
                 json: true
             }
         );
+        for (text, secs) in [("0", 0), ("3", 3), ("2h", 7200)] {
+            match parsed(&["new", &format!("--idle-timeout={text}")]) {
+                Invocation::New {
+                    idle_timeout_secs, ..
+                } => assert_eq!(idle_timeout_secs, Some(secs)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(refused(&["new", "--idle-timeout", "soon"]).contains("--idle-timeout"));
+        assert!(refused(&["new", "--idle-timeout"]).contains("needs a value"));
         assert!(refused(&["new", "--cpus", "many"]).contains("--cpus needs a number"));
         assert!(refused(&["new", "--cpus", "300"]).contains("--cpus"));
         assert!(refused(&["new", "--memory"]).contains("--memory needs a value"));
@@ -1013,19 +1216,68 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_subcommand_checks_its_three_arguments() {
+    fn stop_takes_ids_or_all_and_a_grace() {
         assert_eq!(
-            parsed(&["_exec", "sb_k3m9x2pq", "12", "5"]),
-            Invocation::Runner {
-                id: "sb_k3m9x2pq".to_owned(),
-                number: 12,
-                lock_fd: 5
+            parsed(&["stop", "sb_k3m9x2pq", "current"]),
+            Invocation::Stop {
+                targets: args(&["sb_k3m9x2pq", "current"]),
+                all: false,
+                grace_secs: 5
             }
         );
-        assert!(refused(&["_exec", "sb_k3m9x2pq", "../1", "5"]).contains("exec number"));
-        assert!(refused(&["_exec", "sb_k3m9x2pq", "0", "5"]).contains("exec number"));
-        assert!(refused(&["_exec", "sb_k3m9x2pq", "1", "x"]).contains("descriptor"));
-        assert!(refused(&["_exec", "sb_k3m9x2pq"]).contains("started by enclo itself"));
+        assert_eq!(
+            parsed(&["stop", "--all", "--grace", "0"]),
+            Invocation::Stop {
+                targets: Vec::new(),
+                all: true,
+                grace_secs: 0
+            }
+        );
+        assert!(refused(&["stop"]).contains("or --all"));
+        assert!(refused(&["stop", "--all", "current"]).contains("not both"));
+        assert!(refused(&["stop", "current", "--grace", "-1"]).contains("--grace"));
+        assert!(refused(&["stop", "current", "--grace", "601"]).contains("at most 600"));
+    }
+
+    #[test]
+    fn kill_takes_an_id_and_a_number_or_all() {
+        assert_eq!(
+            parsed(&["kill", "current"]),
+            Invocation::Kill {
+                target: "current".to_owned(),
+                exec: None,
+                all: false
+            }
+        );
+        assert_eq!(
+            parsed(&["kill", "sb_k3m9x2pq", "12"]),
+            Invocation::Kill {
+                target: "sb_k3m9x2pq".to_owned(),
+                exec: Some(12),
+                all: false
+            }
+        );
+        assert_eq!(
+            parsed(&["kill", "current", "--all"]),
+            Invocation::Kill {
+                target: "current".to_owned(),
+                exec: None,
+                all: true
+            }
+        );
+        assert!(refused(&["kill"]).contains("needs a sandbox id"));
+        assert!(refused(&["kill", "current", "0"]).contains("exec number"));
+        assert!(refused(&["kill", "current", "3", "--all"]).contains("not both"));
+        assert!(refused(&["kill", "current", "3", "4"]).contains("at most one"));
+    }
+
+    #[test]
+    fn a_state_reads_like_a_table_column() {
+        assert_eq!(state_word(State::Running, 0), "running");
+        assert_eq!(state_word(State::Running, 2), "running (2)");
+        assert_eq!(state_word(State::Stopped, 0), "stopped");
+        assert_eq!(state_word(State::Starting, 0), "starting");
+        assert_eq!(state_word(State::Busy, 0), "busy");
     }
 
     #[test]
@@ -1057,7 +1309,7 @@ mod tests {
     #[test]
     fn the_usage_fits_on_one_screen() {
         assert!(
-            USAGE.lines().count() <= 24,
+            USAGE.lines().count() <= 40,
             "{} lines",
             USAGE.lines().count()
         );
@@ -1065,7 +1317,7 @@ mod tests {
             assert!(line.chars().count() <= 80, "too wide: {line}");
         }
         for word in [
-            "new", "exec", "run", "ls", "rm", "doctor", "setup", "mcp", "version",
+            "new", "exec", "run", "kill", "stop", "ls", "rm", "doctor", "setup", "mcp", "version",
         ] {
             assert!(
                 USAGE.contains(&format!("enclo {word}")),
@@ -1076,6 +1328,7 @@ mod tests {
         // The variables that change the default size, and the size they
         // change, which the usage states as numbers of its own.
         assert!(USAGE.contains(store::CPUS_VAR) && USAGE.contains(store::MEMORY_VAR));
+        assert!(USAGE.contains(vm::IDLE_TIMEOUT_VAR));
         let size = format!(
             "{} vCPUs and {} MiB",
             store::DEFAULT_CPUS,

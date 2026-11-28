@@ -56,9 +56,12 @@ install: guest shim cli
 
 # Removes what `make install` wrote and nothing else: the `enclo` command
 # and the dist. Whatever else is in the bin directory stays, and so does the
-# directory unless that leaves it empty.
+# directory unless that leaves it empty. Sandboxes that are up are stopped
+# first, while the command that stops them is still there: a VM keeps
+# running from the files it was started with.
 uninstall:
 	$(check_home)
+	@if [ -x "$(ENCLO_HOME)/bin/enclo" ]; then ENCLO_HOME="$(ENCLO_HOME)" "$(ENCLO_HOME)/bin/enclo" stop --all || true; fi
 	rm -f "$(ENCLO_HOME)/bin/enclo" "$(ENCLO_HOME)/bin/enclo.new"
 	@if [ -d "$(ENCLO_HOME)/bin" ]; then rmdir "$(ENCLO_HOME)/bin" 2>/dev/null || echo "$(ENCLO_HOME)/bin holds other things and was kept."; fi
 	rm -rf "$(ENCLO_HOME)/dist"
@@ -76,6 +79,7 @@ smoke: guest shim
 # into a temporary ENCLO_HOME and boot real VMs, so they need a machine that
 # can, and a network. The second one needs python3 and takes a minute and a
 # half, most of it one command that has to outlast the server's 45 second wait.
+# Each ends by checking that no process of its temporary homes is left.
 # Both time one command first and size their waits from it. On a host that
 # boots slowly, which `enclo doctor` says of it, they take half an hour, and
 # `ENCLO_MEMORY_MIB=1024 make e2e` takes five minutes.

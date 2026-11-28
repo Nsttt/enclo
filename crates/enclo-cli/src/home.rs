@@ -7,9 +7,12 @@
 //!   bin/enclo
 //!   current                         id of the last sandbox created
 //!   sandboxes/<id>/
-//!     meta.json  disk.ext4  lock  runner.pid
-//!     run/                          the shim's run directory
-//!     execs/<n>/                    one directory per command
+//!     meta.json  disk.ext4  lock
+//!     used                          its mtime is when it was last used
+//!     run/                          the supervisor's run directory:
+//!       spec.json  shim.log  ctl.sock  vm.json  last.json  console.log
+//!     execs/<n>/                    one directory per exec:
+//!       request.json  stdout  stderr  result.json
 //! ```
 //!
 //! A packaged install, such as the Homebrew cask, keeps the dist outside
@@ -56,8 +59,8 @@ impl Home {
                 PathBuf::from(home).join(".enclo")
             }
         };
-        // The shim and the detached runner change directory, so every path
-        // handed to them has to be absolute.
+        // The supervisor changes directory, so every path handed to it has
+        // to be absolute.
         let root = if root.is_absolute() {
             root
         } else {
@@ -174,14 +177,49 @@ impl SandboxPaths {
         self.dir.join("lock")
     }
 
-    /// Holds the process id of the detached runner while a command runs.
+    /// What enclo 0.1.0 kept while a command ran: the process id of the
+    /// detached runner that held the lock. Nothing writes it any more. It is
+    /// read only to recognise such a runner, and deleted where found.
     pub fn runner_pid(&self) -> PathBuf {
         self.dir.join("runner.pid")
     }
 
-    /// The shim's run directory: agent socket, console log, report.
+    /// An empty file whose modification time is when the sandbox was last
+    /// used. The supervisor touches it.
+    pub fn used(&self) -> PathBuf {
+        self.dir.join("used")
+    }
+
+    /// The supervisor's run directory: its sockets, its state files, the
+    /// console log.
     pub fn run_dir(&self) -> PathBuf {
         self.dir.join("run")
+    }
+
+    /// The control socket, while a supervisor is up.
+    pub fn ctl_socket(&self) -> PathBuf {
+        self.run_dir().join(enclo_ctl::files::CTL_SOCKET)
+    }
+
+    /// `vm.json`: what the VM is doing, while it is up.
+    pub fn vm_state(&self) -> PathBuf {
+        self.run_dir().join(enclo_ctl::files::VM_STATE)
+    }
+
+    /// `last.json`: how the last VM ended.
+    pub fn last(&self) -> PathBuf {
+        self.run_dir().join(enclo_ctl::files::LAST_SHUTDOWN)
+    }
+
+    /// The spec the supervisor of this boot was started with.
+    pub fn vm_spec(&self) -> PathBuf {
+        self.run_dir().join(enclo_ctl::files::SPEC)
+    }
+
+    /// What the supervisor and the VM process of this boot said. The one of
+    /// the boot before is beside it, as `shim.log.1`.
+    pub fn shim_log(&self) -> PathBuf {
+        self.run_dir().join(enclo_ctl::files::SHIM_LOG)
     }
 
     pub fn execs(&self) -> PathBuf {
@@ -206,14 +244,16 @@ impl ExecPaths {
         &self.dir
     }
 
-    /// The spec the shim is started with.
-    pub fn spec(&self) -> PathBuf {
-        self.dir.join("spec.json")
+    /// What was asked, without the environment. The supervisor writes it
+    /// when it takes the exec.
+    pub fn request(&self) -> PathBuf {
+        self.dir.join(enclo_ctl::files::REQUEST)
     }
 
-    /// What the detached runner needs besides the spec.
-    pub fn job(&self) -> PathBuf {
-        self.dir.join("job.json")
+    /// What enclo 0.1.0 started its shim with. Only its age is read now, as
+    /// the time an old exec was started.
+    pub fn old_spec(&self) -> PathBuf {
+        self.dir.join("spec.json")
     }
 
     pub fn stdout(&self) -> PathBuf {
@@ -224,21 +264,10 @@ impl ExecPaths {
         self.dir.join("stderr")
     }
 
-    /// The shim's own messages, and the runner's.
-    pub fn shim_log(&self) -> PathBuf {
-        self.dir.join("shim.log")
-    }
-
     /// Appears, by a rename, when the command is over. Nothing is ever
     /// written to it afterwards.
     pub fn result(&self) -> PathBuf {
-        self.dir.join("result.json")
-    }
-
-    /// Made just before a command is stopped by force, so that whoever then
-    /// finds it without a result knows why there is none.
-    pub fn stopped(&self) -> PathBuf {
-        self.dir.join("stopped")
+        self.dir.join(enclo_ctl::files::RESULT)
     }
 }
 
@@ -673,5 +702,26 @@ mod tests {
             sandbox.exec(7).result(),
             Path::new("/h/sandboxes/sb_abcdefgh/execs/7/result.json")
         );
+        assert_eq!(
+            sandbox.exec(7).request(),
+            Path::new("/h/sandboxes/sb_abcdefgh/execs/7/request.json")
+        );
+        assert_eq!(
+            sandbox.ctl_socket(),
+            Path::new("/h/sandboxes/sb_abcdefgh/run/ctl.sock")
+        );
+        assert_eq!(
+            sandbox.vm_spec(),
+            Path::new("/h/sandboxes/sb_abcdefgh/run/spec.json")
+        );
+        assert_eq!(
+            (sandbox.vm_state(), sandbox.last(), sandbox.shim_log()),
+            (
+                PathBuf::from("/h/sandboxes/sb_abcdefgh/run/vm.json"),
+                PathBuf::from("/h/sandboxes/sb_abcdefgh/run/last.json"),
+                PathBuf::from("/h/sandboxes/sb_abcdefgh/run/shim.log"),
+            )
+        );
+        assert_eq!(sandbox.used(), Path::new("/h/sandboxes/sb_abcdefgh/used"));
     }
 }

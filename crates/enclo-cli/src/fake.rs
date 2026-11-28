@@ -7,6 +7,10 @@
 //! its commands really are carried out, on the map of files, by
 //! `transfer::guest`, so a write followed by a read is a true round trip
 //! through the chunking and the base64.
+//!
+//! Like a real sandbox, one runs any number of commands at once. Its VM is
+//! up from its first command until it is shut down, and the listing says
+//! so.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -14,12 +18,14 @@ use std::time::Instant;
 
 use anyhow::{Result, bail};
 
-use crate::exec::{Busy, ExecResult, Offsets, Progress, Request, Status};
+use crate::error::{Code, coded, coded_retry};
+use crate::exec::{EndedBy, ExecResult, Offsets, Progress, Request, Status};
 use crate::id::{ALPHABET, SandboxId};
 use crate::output::cap_middle;
-use crate::store::{self, CreateOptions, Info, Meta};
+use crate::store::{self, CreateOptions, Info, Meta, State};
 use crate::tools::{Backend, Limits};
 use crate::transfer;
+use crate::vm::Stopped;
 
 pub struct FakeExec {
     pub sandbox: String,
@@ -42,12 +48,19 @@ pub struct Plan {
 #[derive(Default)]
 pub struct Inner {
     pub sandboxes: Vec<Meta>,
-    pub busy: Vec<String>,
+    /// The sandboxes whose VM is up.
+    pub up: Vec<String>,
     pub execs: Vec<FakeExec>,
     pub plans: Vec<Plan>,
     pub files: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
-    pub stopped: Vec<String>,
+    /// Every exec a kill ended, as sandbox and number.
+    pub killed: Vec<(String, u64)>,
+    /// Every sandbox that was shut down.
+    pub shut: Vec<String>,
     pub made: usize,
+    /// How many starts to refuse first, the way a sandbox that is shutting
+    /// down refuses: a conflict worth a retry.
+    pub conflicts: usize,
     /// Set to make `create` fail the way a missing install does.
     pub not_installed: bool,
     /// Set to make a transfer never finish.
@@ -73,15 +86,14 @@ pub struct Fake {
     pub inner: Mutex<Inner>,
     /// When set, `wait` blocks until the flag in it is raised.
     pub gate: Option<Arc<(Mutex<bool>, Condvar)>>,
-    /// Run once by the next `stop`, after the command is ended and before
-    /// the call returns: the moment in which a call that waits on the same
+    /// Run once by the next `kill`, after the exec is ended and before the
+    /// call returns: the moment in which a call that waits on the same
     /// command sees it end.
-    pub on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub on_kill: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub fn result(id: &str, exec: u64, status: Status, code: i32) -> ExecResult {
-    let id = SandboxId::parse(id).unwrap();
-    let mut result = ExecResult::failed(&id, exec, "the fake backend failed it");
+    let mut result = ExecResult::failed(id, exec, "the fake backend failed it", Code::Internal);
     result.status = status;
     result.exit_code = code;
     result.duration_ms = 1234;
@@ -89,16 +101,23 @@ pub fn result(id: &str, exec: u64, status: Status, code: i32) -> ExecResult {
         Status::Failed | Status::NotRun => {}
         Status::Signaled => {
             result.error = None;
+            result.error_code = None;
             result.signal = Some(code - 128);
         }
         Status::TimedOut => {
             result.error = None;
+            result.error_code = None;
             result.timed_out = true;
+            result.ended_by = Some(EndedBy::Timeout);
         }
         Status::SandboxStopped => {
             result.error = Some("the sandbox shut itself down".to_owned());
+            result.error_code = Some(Code::Unavailable.as_str().to_owned());
         }
-        Status::Exited => result.error = None,
+        Status::Exited => {
+            result.error = None;
+            result.error_code = None;
+        }
     }
     result
 }
@@ -139,6 +158,15 @@ impl Inner {
     fn has(&self, id: &str) -> bool {
         self.sandboxes.iter().any(|meta| meta.id == id)
     }
+
+    /// The execs of a sandbox that have no result yet.
+    pub fn running(&self, id: &str) -> Vec<u64> {
+        self.execs
+            .iter()
+            .filter(|e| e.sandbox == id && e.result.is_none())
+            .map(|e| e.number)
+            .collect()
+    }
 }
 
 impl Backend for Fake {
@@ -152,6 +180,14 @@ impl Backend for Fake {
             options.memory_mib.unwrap_or(store::DEFAULT_MEMORY_MIB),
             LIMITS.max_memory_mib,
         )?;
+        if let Some(from) = &options.from
+            && inner.up.iter().any(|up| up == from.as_str())
+        {
+            return Err(coded(
+                Code::Conflict,
+                format!("sandbox {from} is running, so its disk cannot be copied now"),
+            ));
+        }
         let letter = ALPHABET[inner.made % ALPHABET.len()] as char;
         inner.made += 1;
         let meta = Meta {
@@ -162,6 +198,7 @@ impl Backend for Fake {
             network: options.network.unwrap_or(true),
             forked_from: options.from.as_ref().map(SandboxId::to_string),
             label: options.label.clone(),
+            idle_timeout_secs: options.idle_timeout_secs,
         };
         if let Some(from) = &options.from {
             let copied = inner.files.get(from.as_str()).cloned().unwrap_or_default();
@@ -187,23 +224,34 @@ impl Backend for Fake {
         Ok(inner
             .sandboxes
             .iter()
-            .map(|meta| Info {
-                meta: meta.clone(),
-                last_used: None,
-                disk_bytes: 4_718_592,
-                running: inner.busy.contains(&meta.id),
-                current: false,
+            .map(|meta| {
+                let up = inner.up.contains(&meta.id);
+                Info {
+                    meta: meta.clone(),
+                    last_used: None,
+                    disk_bytes: 4_718_592,
+                    disk_size_bytes: 64 << 30,
+                    running: up,
+                    state: if up { State::Running } else { State::Stopped },
+                    commands: inner.running(&meta.id).len(),
+                    current: false,
+                }
             })
             .collect())
     }
 
     fn remove(&self, id: &SandboxId, force: bool) -> Result<()> {
         let mut inner = self.lock();
-        if inner.busy.iter().any(|b| b == id.as_str()) && !force {
-            bail!("sandbox {id} is running a command. Wait, or pass --force to stop it");
+        let running = inner.running(id.as_str());
+        if !running.is_empty() && !force {
+            return Err(coded(
+                Code::Conflict,
+                format!("sandbox {id} is running a command. Wait, or pass --force to end it"),
+            ));
         }
         inner.sandboxes.retain(|meta| meta.id != id.as_str());
         inner.files.remove(id.as_str());
+        inner.up.retain(|up| up != id.as_str());
         Ok(())
     }
 
@@ -213,8 +261,15 @@ impl Backend for Fake {
         if !inner.has(id.as_str()) {
             bail!("sandbox {id} does not exist");
         }
-        if inner.busy.iter().any(|b| b == id.as_str()) {
-            return Err(Busy { id: id.clone() }.into());
+        if inner.conflicts > 0 {
+            inner.conflicts -= 1;
+            return Err(coded_retry(
+                Code::Conflict,
+                format!("sandbox {id} is shutting down"),
+            ));
+        }
+        if !inner.up.iter().any(|up| up == id.as_str()) {
+            inner.up.push(id.to_string());
         }
         let number = 1 + inner
             .execs
@@ -311,19 +366,48 @@ impl Backend for Fake {
         })
     }
 
-    fn stop(&self, id: &SandboxId) -> Result<bool> {
+    fn kill(&self, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>> {
         let mut inner = self.lock();
-        // A transfer that hangs is the one case with no `busy` entry.
-        let running = inner.busy.iter().any(|b| b == id.as_str()) || inner.hang_transfers;
-        if !running {
-            return Ok(false);
+        let targets: Vec<u64> = match exec {
+            Some(number) => inner
+                .running(id.as_str())
+                .into_iter()
+                .filter(|n| *n == number)
+                .collect(),
+            None => inner.running(id.as_str()),
+        };
+        for number in &targets {
+            let mut ended = result(id.as_str(), *number, Status::Signaled, 143);
+            ended.ended_by = Some(EndedBy::Kill);
+            inner.exec(id.as_str(), *number).unwrap().result = Some(ended);
+            inner.killed.push((id.to_string(), *number));
         }
-        inner.stopped.push(id.to_string());
-        inner.busy.retain(|b| b != id.as_str());
         drop(inner);
-        if let Some(seen) = self.on_stop.lock().unwrap().take() {
+        if !targets.is_empty()
+            && let Some(seen) = self.on_kill.lock().unwrap().take()
+        {
             seen();
         }
-        Ok(true)
+        Ok(targets)
+    }
+
+    fn shutdown(&self, id: &SandboxId) -> Result<Stopped> {
+        let mut inner = self.lock();
+        let was_running = inner.up.iter().any(|up| up == id.as_str());
+        for number in inner.running(id.as_str()) {
+            let mut ended = result(id.as_str(), number, Status::SandboxStopped, 125);
+            ended.ended_by = Some(EndedBy::Shutdown);
+            inner.exec(id.as_str(), number).unwrap().result = Some(ended);
+        }
+        inner.up.retain(|up| up != id.as_str());
+        if was_running {
+            inner.shut.push(id.to_string());
+        }
+        Ok(Stopped {
+            was_running,
+            clean: true,
+            forced: false,
+            detail: String::new(),
+        })
     }
 }

@@ -82,6 +82,7 @@ name = "enclo-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "enclo-ctl",
  "enclo-proto",
  "libc",
  "prost",
