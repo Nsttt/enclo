@@ -12,7 +12,7 @@
 //!     execs/<n>/                    one directory per command
 //! ```
 //!
-//! A packaged install, such as the Homebrew formula, keeps the dist outside
+//! A packaged install, such as the Homebrew cask, keeps the dist outside
 //! the home, beside the binary: `<prefix>/bin/enclo` with
 //! `<prefix>/libexec/enclo/`.
 //!
@@ -328,15 +328,19 @@ impl Dist {
         // A package ships the binary and its runtime together, so they are
         // the same version. It comes before the home, where an older
         // `make install` may have left another one.
-        if let Some(packaged) = exe.and_then(package_of).filter(|dir| dir.exists()) {
+        if let Some(packaged) = exe.and_then(package_of) {
             let dist = Dist::in_dir(&packaged);
             let missing = dist.missing();
             if !missing.is_empty() {
                 bail!(
-                    "the install at {} is incomplete: {} is missing. Install enclo again, \
-                     with `brew reinstall enclo` if Homebrew installed it",
+                    "the install at {} is incomplete: {} is missing. Install enclo again{}",
                     packaged.display(),
-                    missing.join(", ")
+                    missing.join(", "),
+                    if HAS_HOMEBREW_PACKAGE {
+                        ", with `brew reinstall enclo` if Homebrew installed it"
+                    } else {
+                        ""
+                    }
                 );
             }
             return Ok(dist);
@@ -374,12 +378,29 @@ impl Dist {
         }
 
         bail!(
-            "the enclo runtime is not installed: {} does not exist. Install enclo with \
-             `brew install nsttt/enclo/enclo`, or run `make install` in the enclo source \
-             tree, or point ENCLO_DIST at a directory with {SHIM}, {SYSTEM_IMAGE}, \
-             {ROOT_IMAGE} and {TEMPLATE}",
-            installed.display()
+            "the enclo runtime is not installed: {} does not exist. {}un `make install` in \
+             the enclo source tree, or point ENCLO_DIST at a directory with {SHIM}, \
+             {SYSTEM_IMAGE}, {ROOT_IMAGE} and {TEMPLATE}",
+            installed.display(),
+            if HAS_HOMEBREW_PACKAGE {
+                "Install enclo with `brew install nsttt/enclo/enclo`, or r"
+            } else {
+                "R"
+            }
         )
+    }
+}
+
+/// Whether a Homebrew package of enclo exists for this machine. The cask is
+/// for Apple Silicon Macs, so only there do the messages name `brew`.
+pub const HAS_HOMEBREW_PACKAGE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+/// How to install enclo again, for a message that ends by saying so.
+pub fn reinstall_hint() -> &'static str {
+    if HAS_HOMEBREW_PACKAGE {
+        "with `brew reinstall enclo`, or with `make install` in the enclo source tree"
+    } else {
+        "with `make install` in the enclo source tree"
     }
 }
 
@@ -387,12 +408,30 @@ impl Dist {
 /// `<prefix>/libexec/enclo`. `exe` has to be the real file, with symlinks
 /// resolved, because Homebrew's `bin/enclo` is a link into its own directory
 /// for the version, and the dist is in that directory.
+///
+/// The directory counts only when it came with the binary. A `bin` of one's
+/// own can sit in a directory where anyone may create a `libexec` beside it,
+/// such as `/tmp`, and enclo starts the shim it finds. So `libexec` and
+/// `libexec/enclo` both have to be real directories that belong to the
+/// owner of the binary or to root, and that nobody else can write to.
+/// Anything else is passed over, and the search goes on to the home.
 fn package_of(exe: &Path) -> Option<PathBuf> {
     let bin = exe.parent()?;
     if bin.file_name()?.to_str()? != "bin" {
         return None;
     }
-    Some(bin.parent()?.join("libexec").join("enclo"))
+    let owner = fs::metadata(exe).ok()?.uid();
+    let libexec = bin.parent()?.join("libexec");
+    let package = libexec.join("enclo");
+    for dir in [&libexec, &package] {
+        // Not followed: a link here could point anywhere.
+        let meta = fs::symlink_metadata(dir).ok()?;
+        let ours = meta.uid() == owner || meta.uid() == 0;
+        if !meta.is_dir() || !ours || meta.permissions().mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    Some(package)
 }
 
 /// The source tree a binary at `<repo>/target/{release,debug}/<name>` belongs
@@ -467,6 +506,8 @@ mod tests {
         let prefix = tmp.path().join("Cellar/enclo/0.1.0");
         let exe = prefix.join("bin/enclo");
         let packaged = prefix.join("libexec/enclo");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"").unwrap();
         // An older `make install` left a dist in the home as well.
         fill(&Dist::in_dir(&home.root().join("dist/current")));
 
@@ -494,16 +535,59 @@ mod tests {
         fs::remove_file(packaged.join("sandbox-template.ext4")).unwrap();
         let text = format!("{:#}", Dist::locate(None, &home, Some(&exe)).unwrap_err());
         assert!(
-            text.contains("sandbox-template.ext4") && text.contains("brew reinstall enclo"),
+            text.contains("sandbox-template.ext4") && text.contains("Install enclo again"),
             "{text}"
         );
+        assert_eq!(text.contains("brew reinstall enclo"), HAS_HOMEBREW_PACKAGE);
 
         // Only a binary in a `bin` directory has a package beside it.
         let odd = prefix.join("tools/enclo");
+        fs::create_dir_all(odd.parent().unwrap()).unwrap();
+        fs::write(&odd, b"").unwrap();
         assert_eq!(
             Dist::locate(None, &home, Some(&odd)).unwrap(),
             Dist::in_dir(&home.root().join("dist/current"))
         );
+    }
+
+    #[test]
+    fn a_package_directory_someone_else_could_have_made_is_passed_over() {
+        let tmp = TempDir::new("dist-package-foreign");
+        let home = Home::at(tmp.path().join("home"));
+        let in_home = Dist::in_dir(&home.root().join("dist/current"));
+        fill(&in_home);
+        let prefix = tmp.path().join("shared");
+        let exe = prefix.join("bin/enclo");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"").unwrap();
+        let libexec = prefix.join("libexec");
+        let packaged = libexec.join("enclo");
+        fill(&Dist::in_dir(&packaged));
+        let located = || Dist::locate(None, &home, Some(&exe)).unwrap();
+        assert_eq!(located(), Dist::in_dir(&packaged));
+
+        // Writable by others, at either level: not the package's any more.
+        for dir in [&packaged, &libexec] {
+            for mode in [0o775, 0o757] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+                assert_eq!(located(), in_home, "{} at {mode:o}", dir.display());
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(located(), Dist::in_dir(&packaged));
+        }
+
+        // A link in place of the directory is not followed.
+        let real = tmp.path().join("elsewhere");
+        fs::rename(&packaged, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &packaged).unwrap();
+        assert_eq!(located(), in_home);
+
+        // An empty directory there no longer blocks the home's dist either,
+        // once it is not one the binary's owner alone controls.
+        fs::remove_file(&packaged).unwrap();
+        fs::create_dir(&packaged).unwrap();
+        fs::set_permissions(&packaged, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(located(), in_home);
     }
 
     #[test]
@@ -570,7 +654,9 @@ mod tests {
         let tmp = TempDir::new("dist-none");
         let home = Home::at(tmp.path());
         let text = format!("{:#}", Dist::locate(None, &home, None).unwrap_err());
-        assert!(text.contains("make install"), "{text}");
+        assert!(text.contains("un `make install` in the enclo"), "{text}");
+        // The cask is for Apple Silicon Macs, so only there is it offered.
+        assert_eq!(text.contains("brew install"), HAS_HOMEBREW_PACKAGE);
     }
 
     #[test]

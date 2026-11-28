@@ -966,8 +966,8 @@ This is not the release of D29, which is still the plan for milestone 1.
 **Considered.** A formula that installs the same tarball. Homebrew treats a
 formula with no bottle as a build from source and checks the developer tools
 first. On the development Mac, with Homebrew 7.0.12, macOS 27.0.1 and
-Xcode 26.3, it refused with "Your Xcode (26.3) is too outdated". A cask
-installs with no such check.
+Xcode 26.3, it refused with "Your Xcode (26.3) at /Applications/Xcode.app is
+too outdated". A cask installs with no such check.
 
 A formula with bottles built in CI. Homebrew's documentation sends prebuilt
 software to casks, and a bottle would have to hold the sandbox disk
@@ -997,6 +997,10 @@ and the checksum in the cask, as with a formula from any tap.
 
 A developer builds the release by hand on a Mac. No CI builds it and nothing
 signs the checksum.
+
+This tarball is the project's first public artifact. It holds no part of
+libkrun, libkrunfw or Alpine, so the licence check D29 promises was not done
+for it. That check is still due before the first release that bundles them.
 
 The install needs Alpine's download server. If that server is down, the
 install fails.

@@ -259,9 +259,14 @@ that directory because it sits at `../libexec/enclo` from the real path of
 its own binary. That lookup comes after `ENCLO_DIST` and before
 `~/.enclo/dist/current`.
 
-To publish a version: change `version` in `Cargo.toml`, commit, run the
-script, upload the tarball as a release asset, and put the new `version`
-and `sha256` in `Casks/enclo.rb` in the tap.
+To publish a version:
+
+1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock`
+   follows, and commit both.
+2. Run `scripts/release.sh`.
+3. Upload the tarball to a release of `Nsttt/homebrew-enclo` tagged
+   `v<version>`. That is the URL the cask downloads from.
+4. Put the new `version` and `sha256` in `Casks/enclo.rb` in the tap.
 
 This is not the release the [design](design/06-operations.md#what-a-release-holds)
 describes, which bundles its own libkrun and is signed by CI. D33 in the

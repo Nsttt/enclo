@@ -624,10 +624,10 @@ fn runner_binary(home: &Home, current: io::Result<PathBuf>) -> Result<PathBuf> {
     }
     bail!(
         "the enclo binary this process was started from, {}, is gone, and there is none at \
-         {} either. Install enclo again, with `brew reinstall enclo` or with \
-         `make install` in the enclo source tree, then start a new session",
+         {} either. Install enclo again, {}, then start a new session",
         current.display(),
-        installed.display()
+        installed.display(),
+        crate::home::reinstall_hint()
     )
 }
 
@@ -987,12 +987,11 @@ fn commands_from_report(report: &Value, expected: usize) -> Result<Vec<CommandRe
                 Some("timed_out") => Status::TimedOut,
                 Some("not_run") => Status::NotRun,
                 _ => {
-                    return Err(
+                    return Err(format!(
                         "the shim's report does not say how a command ended. The installed \
-                         enclo-shim is older than this enclo: install enclo again, with \
-                         `brew reinstall enclo` or `make install`"
-                            .to_owned(),
-                    );
+                         enclo-shim is older than this enclo: install enclo again, {}",
+                        crate::home::reinstall_hint()
+                    ));
                 }
             };
             let exit_code = entry["code"].as_i64().map(|code| code as i32);

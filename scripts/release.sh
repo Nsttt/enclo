@@ -44,6 +44,11 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 commit=$(git rev-parse HEAD)
 name=enclo-$version-darwin-arm64
 
+# A lock file that does not match Cargo.toml would be rewritten by the
+# build, and the release would then hold dependencies no commit records.
+cargo metadata --locked --format-version 1 >/dev/null ||
+    die "Cargo.lock does not match Cargo.toml. Run \`cargo check\` and commit Cargo.lock first"
+
 echo "==> building enclo $version at $commit"
 # Rust keeps the paths of source files for its panic messages. Without this
 # the binaries would carry the home directory of whoever built them. The
@@ -54,10 +59,15 @@ export RUSTFLAGS="--remap-path-prefix=$cargo_home/registry/src=/cargo --remap-pa
 make guest shim cli
 for binary in target/release/enclo target/release/enclo-shim \
     target/aarch64-unknown-linux-musl/release/enclo-agent; do
-    if strings -a "$binary" | grep -q -e "$HOME" -e "$repo"; then
+    # grep reads the file itself. With `strings` in front, grep -q would
+    # close the pipe at the first match and pipefail would hide the match.
+    if LC_ALL=C grep -a -q -F -e "$HOME" -e "$repo" "$binary"; then
         die "$binary still holds a path under $HOME"
     fi
 done
+
+[ -z "$(git status --porcelain)" ] ||
+    die "the build changed tracked files, so $commit is not what was built: $(git status --porcelain | head -n 3)"
 
 shim=$repo/target/release/enclo-shim
 cli=$repo/target/release/enclo

@@ -12,7 +12,8 @@
 # architecture: it downloads it from Alpine unless the file is already there
 # with the right checksum. `rootfs` turns that tarball into the root image.
 # `all` does the three steps for an install: it leaves `rootfs.erofs` and
-# `sandbox-template.ext4` in DIR and keeps no tarball.
+# `sandbox-template.ext4` in DIR and keeps no tarball. It does nothing when
+# both are already there.
 #
 # `guest/build.sh` calls this, and a release carries a copy of it. So an
 # install from a release, such as the one Homebrew does, makes these images
@@ -98,7 +99,7 @@ case $action in
         name=alpine-minirootfs-$ALPINE_VERSION-$arch.tar.gz
         echo "==> Alpine $ALPINE_VERSION $arch, from dl-cdn.alpinelinux.org"
         rm -f "$tarball.tmp"
-        curl -fsSL -o "$tarball.tmp" \
+        curl -fsSL --retry 3 -o "$tarball.tmp" \
             "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/$arch/$name" ||
             die "downloading $name from dl-cdn.alpinelinux.org failed"
         actual=$(sha256 "$tarball.tmp")
@@ -141,11 +142,20 @@ case $action in
         [ $# -eq 3 ] || usage
         mkfs_erofs=$1 mke2fs=$2 dir=$3
         [ -d "$dir" ] || die "$dir is not a directory"
+        # Each image is written under another name and renamed, so one that
+        # is there is whole. Homebrew runs this again when it puts an old
+        # version back after a failed upgrade, and that must not depend on
+        # Alpine's server answering.
+        if [ -f "$dir/rootfs.erofs" ] && [ -f "$dir/sandbox-template.ext4" ]; then
+            exit 0
+        fi
         tarball=$dir/alpine-minirootfs.tar.gz
-        "$0" alpine "$tarball"
-        "$0" rootfs "$mkfs_erofs" "$tarball" "$dir/rootfs.erofs"
+        # "$BASH" and not "$0" alone: a script started as `bash mkimage.sh`
+        # has a name bash would look up on PATH.
+        "$BASH" "$0" alpine "$tarball"
+        "$BASH" "$0" rootfs "$mkfs_erofs" "$tarball" "$dir/rootfs.erofs"
         rm -f "$tarball"
-        "$0" disk "$mke2fs" "$dir/sandbox-template.ext4"
+        "$BASH" "$0" disk "$mke2fs" "$dir/sandbox-template.ext4"
         ;;
     *)
         usage

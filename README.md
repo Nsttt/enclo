@@ -20,9 +20,9 @@ image from it.
 
 On Linux there is no package yet, so you build from a clone on a machine
 with `/dev/kvm`. [Building from source](docs/building.md) has the steps for
-each distribution tested. They end with `make install`, which installs
-under `~/.enclo` and prints the `PATH` line to add to your shell's startup
-file.
+each distribution tested. Run `make install` in place of the `make m0` that
+ends them. It installs under `~/.enclo` and prints the `PATH` line to add
+to your shell's startup file.
 
 ### 2. Connect your harness
 

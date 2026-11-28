@@ -312,8 +312,8 @@ brew install <tap>/enclo
 enclo setup
 ```
 
-The tap is `nsttt/enclo`. Since 27 November 2026 it holds a cask for the
-interim command, which D33 describes and which differs from the list below:
+The tap is `nsttt/enclo`. It holds a cask for the interim command, which
+D33 describes and which differs from the list below:
 it depends on Homebrew's libkrun, builds the Alpine image during the
 install, and runs sandboxes from Homebrew's directory. The product name and
 the release host of the designed release are the owner's to settle and are
