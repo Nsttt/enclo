@@ -184,6 +184,25 @@ done
 if [ -z "$e2fsck" ]; then
     e2fsck=$(PATH="$PATH:/usr/sbin:/sbin" command -v e2fsck) || e2fsck=
 fi
+# dumpe2fs comes with e2fsck and sits beside it.
+dumpe2fs=${e2fsck:+${e2fsck%/*}/dumpe2fs}
+[ -x "$dumpe2fs" ] || dumpe2fs=
+# unmounted <image>: whether the ext4 in the image was unmounted, or made
+# read-only, by the guest that had it last. Its superblock says so: a
+# filesystem that was left mounted still has `needs_recovery` set. A pass of
+# `e2fsck -n` does not say it. That skips the journal, and so it also passes
+# an image that was synced and then never unmounted.
+unmounted() {
+    local features
+    features=$("$dumpe2fs" -h "$1" 2>/dev/null | grep '^Filesystem features:') || return 1
+    case $features in
+        *needs_recovery*) return 1 ;;
+    esac
+}
+# The word the shim's last report has for how the guest's disk was left.
+shutdown_of() {
+    sed -n 's/.*"shutdown": *"\([a-z]*\)".*/\1/p' "$sandboxes/$1/run/report.json" 2>/dev/null
+}
 
 echo "==> install into $ENCLO_HOME"
 if ! "$repo/scripts/install.sh" >"$tmp/install.log" 2>&1; then
@@ -357,6 +376,35 @@ if [ -n "$e2fsck" ]; then
 else
     echo "  skip  the disk is clean at once: e2fsck not found"
 fi
+# The report is the guest's own word. The disk's superblock is the proof.
+if [ -n "$dumpe2fs" ]; then
+    check "and it was unmounted: its journal needs no recovery" \
+        unmounted "$sandboxes/$id/disk.ext4"
+else
+    echo "  skip  the disk was unmounted: dumpe2fs not found"
+fi
+# A command that is printing when its time is up. The shim's deadline then
+# falls in the middle of a frame of output, about every other time, and the
+# shim has to go on reading from there to end the command and power off.
+# Three rounds, so that a shim which loses its place is caught.
+flood=
+unclean=
+for round in 1 2 3; do
+    "$enclo" exec current --timeout 1 "yes" >/dev/null 2>"$tmp/flood.err"
+    flood="$flood $?:$(shutdown_of "$id")"
+    [ -z "$dumpe2fs" ] || unmounted "$sandboxes/$id/disk.ext4" || unclean="$unclean $round"
+done
+if [ "$flood" = " 124:clean 124:clean 124:clean" ]; then
+    ok "a command that is printing at its timeout gives 124 and a clean shutdown, three times"
+else
+    bad "a command that is printing at its timeout gives 124 and a clean shutdown, three times" \
+        "got$flood, and enclo said: $(tail -3 "$tmp/flood.err")"
+fi
+if [ -n "$dumpe2fs" ]; then
+    same "and the disk was unmounted each time" "$unclean" ""
+else
+    echo "  skip  the disk was unmounted each time: dumpe2fs not found"
+fi
 run "$enclo" exec current "cat /root/note; jq --version >/dev/null && echo jq-ok"
 same "the sandbox boots again, with its files and packages" "$(echo $out)" "kept jq-ok"
 same "and that exec succeeds" "$status" 0
@@ -365,6 +413,29 @@ if [ -n "$e2fsck" ]; then
 else
     echo "  skip  the disk is clean after the next shutdown: e2fsck not found"
 fi
+if [ -n "$dumpe2fs" ]; then
+    check "and was unmounted then too" unmounted "$sandboxes/$id/disk.ext4"
+else
+    echo "  skip  the disk was unmounted then too: dumpe2fs not found"
+fi
+
+echo "==> a mount left inside the sandbox"
+# A mount outlives the processes of the command that made it. Left inside
+# the workload's root it keeps the root busy, and the writable disk under
+# it, unless the guest takes it away before it unmounts.
+run "$enclo" exec current "mount -t tmpfs none /mnt && echo left > /root/mounted && cat /root/mounted"
+same "a command may mount a filesystem and leave it mounted" "$out$status" left0
+same "the guest still shuts down cleanly" "$(shutdown_of "$id")" clean
+lacks "and has nothing to report about its unmounts" \
+    "$(cat "$sandboxes/$id/execs/$(newest_exec "$id")/shim.log")" 'the guest reported while shutting down'
+if [ -n "$dumpe2fs" ]; then
+    check "the disk was unmounted, with the mount gone first" unmounted "$sandboxes/$id/disk.ext4"
+else
+    echo "  skip  the disk was unmounted: dumpe2fs not found"
+fi
+run "$enclo" exec current "cat /root/mounted; grep -c ' /mnt ' /proc/mounts"
+same "what the command wrote is kept, and the mount is not there at the next boot" \
+    "$(echo $out)" "left 0"
 
 echo "==> one command at a time"
 "$enclo" exec current "echo begun; sleep 5; echo slow-done" >"$tmp/slow.out" 2>&1 &
@@ -733,6 +804,9 @@ SPEC
         holds "and the guest was shut down cleanly" "$report" '"shutdown":"clean"'
         if [ -n "$e2fsck" ]; then
             check "so its disk is clean" "$e2fsck" -fn "$tmp/full-disk.ext4"
+        fi
+        if [ -n "$dumpe2fs" ]; then
+            check "and was unmounted" unmounted "$tmp/full-disk.ext4"
         fi
 
         rm -f "$vol/filler" "$vol/stdout-on-the-full-volume"

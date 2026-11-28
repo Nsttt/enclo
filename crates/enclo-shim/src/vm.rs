@@ -272,10 +272,12 @@ fn session(
             }
             shutdown_name(&bye)
         }
-        // A command that would not end, or an agent that stopped
-        // answering. The commands' own results are known and are worth
-        // more than this failure, so the report is written before the
-        // caller ends the process, and with it the VM, disk mounted.
+        // A command that would not end, an agent that stopped answering,
+        // or one that took only part of a frame before the command's time
+        // was up, which the session refuses to send anything after. The
+        // commands' own results are known and are worth more than this
+        // failure, so the report is written before the caller ends the
+        // process, and with it the VM, disk mounted.
         Err(err) if timed_out => {
             eprintln!("enclo-shim: {err:#}");
             "killed"

@@ -73,6 +73,10 @@ pub struct Fake {
     pub inner: Mutex<Inner>,
     /// When set, `wait` blocks until the flag in it is raised.
     pub gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    /// Run once by the next `stop`, after the command is ended and before
+    /// the call returns: the moment in which a call that waits on the same
+    /// command sees it end.
+    pub on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub fn result(id: &str, exec: u64, status: Status, code: i32) -> ExecResult {
@@ -316,6 +320,10 @@ impl Backend for Fake {
         }
         inner.stopped.push(id.to_string());
         inner.busy.retain(|b| b != id.as_str());
+        drop(inner);
+        if let Some(seen) = self.on_stop.lock().unwrap().take() {
+            seen();
+        }
         Ok(true)
     }
 }

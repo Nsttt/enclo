@@ -9,13 +9,17 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::mounts;
+
 fn cstr(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "embedded NUL"))
 }
 
+/// The error of the call that just failed, with `what` in front of it. A
+/// caller that has to tell errors apart reads the kind, as
+/// `mounts::Tried::of` does: the number does not survive this.
 fn os_error(what: impl AsRef<str>) -> io::Error {
-    let err = io::Error::last_os_error();
-    io::Error::new(err.kind(), format!("{}: {err}", what.as_ref()))
+    mounts::described(what.as_ref(), &io::Error::last_os_error())
 }
 
 /// Nanoseconds since the guest kernel started.
@@ -58,13 +62,46 @@ pub fn mount(
     Ok(())
 }
 
-pub fn umount(target: &str, flags: c_int) -> io::Result<()> {
-    let c_target = cstr(target)?;
+/// Unmounts `target`, which is bytes because a workload names its own mount
+/// points.
+pub fn umount(target: &[u8], flags: c_int) -> io::Result<()> {
+    let c_target = CString::new(target)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "embedded NUL"))?;
     // SAFETY: `c_target` is a live NUL-terminated string.
     if unsafe { libc::umount2(c_target.as_ptr(), flags) } != 0 {
-        return Err(os_error(format!("umount {target}")));
+        return Err(os_error(format!(
+            "umount {}",
+            String::from_utf8_lossy(target)
+        )));
     }
     Ok(())
+}
+
+/// Whether some filesystem still holds the block device `device`.
+///
+/// An exclusive open of a block device is refused while a filesystem is
+/// mounted from it, wherever that mount is and whether or not any directory
+/// still leads to it. That makes it the one question whose answer is about
+/// the disk itself and not about one mount point.
+pub fn device_in_use(device: &str) -> io::Result<bool> {
+    let c_device = cstr(device)?;
+    // SAFETY: `c_device` is a live NUL-terminated string.
+    let raw = unsafe {
+        libc::open(
+            c_device.as_ptr(),
+            libc::O_RDONLY | libc::O_EXCL | libc::O_CLOEXEC,
+        )
+    };
+    if raw >= 0 {
+        // SAFETY: `raw` is a fresh descriptor nobody else owns.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        return Ok(false);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EBUSY) {
+        return Ok(true);
+    }
+    Err(mounts::described(&format!("open {device}"), &err))
 }
 
 /// Opens a vsock stream to `port` on the host.

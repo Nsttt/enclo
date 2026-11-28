@@ -15,8 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use enclo_proto::{
-    Body, Bye, CONTROL_STREAM, Configure, ExecExit, ExecSignal, ExecStart, Frame, Hello, Network,
-    PROTOCOL_VERSION, Poweroff, Ready, RootMount, capability, read_frame, write_frame,
+    Body, Bye, CONTROL_STREAM, Configure, ExecExit, ExecSignal, ExecStart, Frame, Hello,
+    MAX_FRAME_LEN, Network, PROTOCOL_VERSION, Poweroff, Ready, RootMount, capability, read_frame,
+    write_frame,
 };
 
 use crate::spec::{ExecSpec, Spec};
@@ -270,20 +271,22 @@ const REQUIRED_CAPABILITIES: [&str; 3] = [
 const KILL_GRACE: Duration = Duration::from_secs(5);
 
 pub struct Session {
-    stream: UnixStream,
+    link: Link,
     pub marks: BootMarks,
     pub hello: Hello,
     pub ready: Ready,
     kill_grace: Duration,
 }
 
-/// Blocks until `fd` is readable or the deadline passes.
-fn wait_readable(fd: i32, deadline: Instant) -> io::Result<bool> {
+/// Blocks until `fd` is ready for `events`, which is `POLLIN` or `POLLOUT`,
+/// or the deadline passes. A peer that hung up counts as ready: the read or
+/// write that follows says what happened.
+fn wait_ready(fd: i32, events: libc::c_short, deadline: Instant) -> io::Result<bool> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let mut pollfd = libc::pollfd {
             fd,
-            events: libc::POLLIN,
+            events,
             revents: 0,
         };
         // Round up so a sub-millisecond remainder does not spin.
@@ -306,59 +309,159 @@ fn wait_readable(fd: i32, deadline: Instant) -> io::Result<bool> {
     }
 }
 
-/// The agent's stream with one deadline for everything that goes through it.
+/// How much is asked of the socket in one read. A frame of command output
+/// is at most a little more than this.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// The connection to the agent, read and written one frame at a time, each
+/// with a deadline.
 ///
-/// A socket timeout bounds a single `read` or `write` call, and moving one
-/// frame takes several. A guest that sends a byte just before each timeout,
-/// or takes one, would keep the shim waiting for as long as it liked. This
-/// counts every call against the same deadline.
-struct Until<'a> {
-    stream: &'a UnixStream,
-    deadline: Instant,
+/// Moving one frame takes several `read` or `write` calls. If each call
+/// had a timeout of its own, a guest that sent one byte just before every
+/// timeout, or took one, would keep the shim waiting for as long as it
+/// liked. So the socket never blocks, and every wait for it counts against
+/// the one deadline of the frame.
+///
+/// A deadline can pass in the middle of a frame, and the session goes on
+/// after some of them: a command's time is up while it is printing, and the
+/// shim still has to end it and power the guest off. So what has arrived of
+/// a frame stays in `held`, and the next read carries on from there. A
+/// reader that dropped those bytes would take the middle of the frame for
+/// the start of the next one.
+struct Link {
+    stream: UnixStream,
+    /// What arrived and was not handed out yet: the rest of `held` from
+    /// `at` on. It is never more than one frame and one read.
+    held: Vec<u8>,
+    at: usize,
+    /// Set when a frame went out in part. The agent is then waiting for the
+    /// rest of it, and would read anything sent later as that rest.
+    cut: bool,
 }
 
-impl Read for Until<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
+impl Link {
+    fn new(stream: UnixStream) -> io::Result<Link> {
+        // The waiting is done by `wait_ready`, with the deadline. A socket
+        // timeout would do it too, but macOS refuses to set one on a socket
+        // whose peer has hung up, and a hangup would then be reported as an
+        // invalid argument.
+        stream.set_nonblocking(true)?;
+        Ok(Link {
+            stream,
+            held: Vec::new(),
+            at: 0,
+            cut: false,
+        })
+    }
+
+    /// Takes one whole frame out of what has arrived, if there is one.
+    fn whole(&mut self) -> io::Result<Option<Frame>> {
+        let waiting = &self.held[self.at..];
+        let Some((prefix, rest)) = waiting.split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_be_bytes(*prefix) as usize;
+        // Checked as soon as the length is known, before any of the frame
+        // is waited for or stored.
+        if len > MAX_FRAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("peer announced a {len} byte frame, limit is {MAX_FRAME_LEN}"),
+            ));
         }
-        self.stream.set_read_timeout(Some(left))?;
-        match self.stream.read(buf) {
-            // What a socket read timeout looks like on Unix.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
-            other => other,
+        if rest.len() < len {
+            return Ok(None);
+        }
+        // The protocol's own reader decodes it, from bytes that are all
+        // here, so it cannot stop halfway.
+        let mut whole = &waiting[..4 + len];
+        let frame = read_frame(&mut whole)?;
+        self.at += 4 + len;
+        if self.at == self.held.len() {
+            self.held.clear();
+            self.at = 0;
+        }
+        Ok(frame)
+    }
+
+    /// Reads one frame, giving up at `deadline` however the bytes arrive.
+    /// `Ok(None)` means the agent closed the connection between frames.
+    ///
+    /// When the deadline passes, the error is `TimedOut` and nothing is
+    /// lost: a later call returns the frame that was on its way.
+    fn read(&mut self, deadline: Instant) -> io::Result<Option<Frame>> {
+        loop {
+            if let Some(frame) = self.whole()? {
+                return Ok(Some(frame));
+            }
+            // Looked at before every read, so an agent that never stops
+            // sending cannot keep the shim past the deadline either.
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // What was handed out is dropped here, so `held` stays as small
+            // as its comment says.
+            self.held.drain(..self.at);
+            self.at = 0;
+            let filled = self.held.len();
+            self.held.resize(filled + READ_CHUNK, 0);
+            let read = self.stream.read(&mut self.held[filled..]);
+            self.held.truncate(filled + *read.as_ref().unwrap_or(&0));
+            match read {
+                Ok(0) if filled == 0 => return Ok(None),
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if !wait_ready(self.stream.as_raw_fd(), libc::POLLIN, deadline)? {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
-}
 
-impl Write for Until<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
+    /// Writes one frame, giving up at `deadline`. An agent that stops
+    /// reading fills the socket, and a plain write would then block for
+    /// good.
+    ///
+    /// A frame that went out only in part leaves the agent in the middle of
+    /// it. Nothing more is sent after that: every later write fails at once.
+    fn write(&mut self, deadline: Instant, frame: &Frame) -> io::Result<()> {
+        if self.cut {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "an earlier frame reached the agent only in part, so it cannot read another",
+            ));
         }
-        self.stream.set_write_timeout(Some(left))?;
-        match self.stream.write(buf) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
-            other => other,
-        }
+        let mut wire = Vec::new();
+        write_frame(&mut wire, frame)?;
+        let mut sent = 0;
+        let failed = loop {
+            if sent == wire.len() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break io::ErrorKind::TimedOut.into();
+            }
+            match self.stream.write(&wire[sent..]) {
+                Ok(0) => break io::ErrorKind::WriteZero.into(),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    match wait_ready(self.stream.as_raw_fd(), libc::POLLOUT, deadline) {
+                        Ok(true) => {}
+                        Ok(false) => break io::ErrorKind::TimedOut.into(),
+                        Err(e) => break e,
+                    }
+                }
+                Err(e) => break e,
+            }
+        };
+        self.cut = sent > 0;
+        Err(failed)
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Writes one frame, giving up at `deadline`. An agent that stops reading
-/// fills the socket, and a plain write would then block for good.
-fn write_frame_until(stream: &UnixStream, deadline: Instant, frame: &Frame) -> io::Result<()> {
-    write_frame(&mut Until { stream, deadline }, frame)
-}
-
-/// Reads one frame, giving up at `deadline` however the bytes arrive.
-fn read_frame_until(stream: &UnixStream, deadline: Instant) -> io::Result<Option<Frame>> {
-    read_frame(&mut Until { stream, deadline })
 }
 
 /// Names a frame for an error message without printing what is in it. The
@@ -400,13 +503,14 @@ impl Session {
     pub fn establish(listener: &UnixListener, spec: &Spec) -> Result<Session> {
         let deadline = Instant::now() + Duration::from_secs(spec.boot_timeout_secs);
 
-        if !wait_readable(listener.as_raw_fd(), deadline)? {
+        if !wait_ready(listener.as_raw_fd(), libc::POLLIN, deadline)? {
             bail!(
                 "the agent did not connect within {}s",
                 spec.boot_timeout_secs
             );
         }
         let (stream, _) = listener.accept().context("accepting the agent")?;
+        let mut link = Link::new(stream).context("setting up the agent's connection")?;
         let agent_connected = Instant::now();
 
         let late = || {
@@ -416,7 +520,7 @@ impl Session {
             )
         };
 
-        let hello = match read_frame_until(&stream, deadline) {
+        let hello = match link.read(deadline) {
             Ok(Some(Frame {
                 body: Some(Body::Hello(hello)),
                 ..
@@ -470,17 +574,13 @@ impl Session {
             }),
             clock_unix_ns,
         };
-        match write_frame_until(
-            &stream,
-            deadline,
-            &Frame::control(Body::Configure(configure)),
-        ) {
+        match link.write(deadline, &Frame::control(Body::Configure(configure))) {
             Ok(()) => {}
             Err(e) if timed_out(&e) => return Err(late()),
             Err(e) => return Err(e).context("sending configure"),
         }
 
-        let ready = match read_frame_until(&stream, deadline) {
+        let ready = match link.read(deadline) {
             Ok(Some(Frame {
                 body: Some(Body::Ready(ready)),
                 ..
@@ -500,7 +600,7 @@ impl Session {
         let ready_at = Instant::now();
 
         Ok(Session {
-            stream,
+            link,
             marks: BootMarks {
                 agent_connected,
                 hello: hello_at,
@@ -548,14 +648,14 @@ impl Session {
             stdout_truncated: stdout.truncated(),
             stderr_truncated: stderr.truncated(),
         };
-        match write_frame_until(
-            &self.stream,
-            deadline,
-            &Frame::on(stream_id, Body::ExecStart(start)),
-        ) {
+        match self
+            .link
+            .write(deadline, &Frame::on(stream_id, Body::ExecStart(start)))
+        {
             Ok(()) => {}
             // The agent never took the whole frame, so there is no command
-            // to end.
+            // to end. If it took a part, the link refuses the power-off
+            // that comes next, and the caller ends the VM as it is.
             Err(e) if timed_out(&e) => return Ok(timeout(&stdout, &stderr)),
             Err(e) => return Err(e).context("sending exec"),
         }
@@ -567,10 +667,13 @@ impl Session {
             stderr: &mut stderr,
         };
         loop {
-            let exit = match read_frame_until(&self.stream, deadline) {
+            let exit = match self.link.read(deadline) {
                 Ok(frame) => sinks.take(frame)?,
+                // The deadline may have passed with a frame half read. The
+                // link keeps that half, and the reads that follow, to end
+                // the command and to power off, carry on from it.
                 Err(e) if timed_out(&e) => {
-                    self.end_command(&mut sinks)?;
+                    Self::end_command(&mut self.link, self.kill_grace, &mut sinks)?;
                     return Ok(timeout(&stdout, &stderr));
                 }
                 Err(e) => return Err(e).context("reading from the agent"),
@@ -603,17 +706,17 @@ impl Session {
     /// It returns when the agent reports the exit, and also when it never
     /// does. The caller records a timeout either way and powers the guest
     /// off, which ends whatever is left.
-    fn end_command(&self, sinks: &mut Sinks) -> Result<()> {
+    fn end_command(link: &mut Link, grace: Duration, sinks: &mut Sinks) -> Result<()> {
         for signal in [libc::SIGTERM, libc::SIGKILL] {
-            let deadline = Instant::now() + self.kill_grace;
+            let deadline = Instant::now() + grace;
             let frame = Frame::on(sinks.stream_id, Body::ExecSignal(ExecSignal { signal }));
-            match write_frame_until(&self.stream, deadline, &frame) {
+            match link.write(deadline, &frame) {
                 Ok(()) => {}
                 Err(e) if timed_out(&e) => return Ok(()),
                 Err(e) => return Err(e).context("sending a signal for the command"),
             }
             loop {
-                match read_frame_until(&self.stream, deadline) {
+                match link.read(deadline) {
                     Ok(frame) => {
                         if sinks.take(frame)?.is_some() {
                             return Ok(());
@@ -640,8 +743,7 @@ impl Session {
                 timeout.as_secs()
             )
         };
-        match write_frame_until(
-            &self.stream,
+        match self.link.write(
             deadline,
             &Frame::control(Body::Poweroff(Poweroff { grace_ms })),
         ) {
@@ -650,7 +752,7 @@ impl Session {
             Err(e) => return Err(e).context("sending poweroff"),
         }
         loop {
-            match read_frame_until(&self.stream, deadline) {
+            match self.link.read(deadline) {
                 Ok(Some(Frame {
                     body: Some(Body::Bye(bye)),
                     ..
@@ -732,14 +834,75 @@ mod tests {
     #[test]
     fn a_whole_frame_arrives_before_the_deadline() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
         theirs.write_all(&bye_bytes()).unwrap();
-        let frame = read_frame_until(&ours, Instant::now() + Duration::from_secs(5)).unwrap();
+        let frame = link.read(Instant::now() + Duration::from_secs(5)).unwrap();
         assert_eq!(frame, Some(Frame::control(Body::Bye(Bye::default()))));
+    }
+
+    #[test]
+    fn a_deadline_inside_a_frame_loses_none_of_it() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &output(1, b"cut in two")).unwrap();
+
+        // The length and a little of the body, and then the deadline. A
+        // reader that forgot these bytes would read the rest of the body as
+        // a length, and the session would be over.
+        for cut in [2, 6, wire.len() - 1] {
+            theirs.write_all(&wire[..cut]).unwrap();
+            let err = link
+                .read(Instant::now() + Duration::from_millis(30))
+                .unwrap_err();
+            assert!(timed_out(&err), "{err}");
+            // The rest arrives with the next frame right behind it, and
+            // both come out whole and in order.
+            theirs.write_all(&wire[cut..]).unwrap();
+            theirs.write_all(&bye_bytes()).unwrap();
+            let patience = Instant::now() + Duration::from_secs(5);
+            assert_eq!(link.read(patience).unwrap(), Some(output(1, b"cut in two")));
+            assert_eq!(
+                link.read(patience).unwrap(),
+                Some(Frame::control(Body::Bye(Bye::default())))
+            );
+        }
+
+        // A hangup between frames is the end, and one inside a frame is an
+        // error, as it is for the protocol's own reader.
+        theirs.write_all(&wire[..5]).unwrap();
+        drop(theirs);
+        let err = link
+            .read(Instant::now() + Duration::from_secs(5))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        let mut link = Link::new(ours).unwrap();
+        assert_eq!(
+            link.read(Instant::now() + Duration::from_secs(5)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_limit_is_refused_at_its_length() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
+        theirs
+            .write_all(&((MAX_FRAME_LEN + 1) as u32).to_be_bytes())
+            .unwrap();
+        // Refused on the four bytes alone: the megabyte is never waited for.
+        let started = Instant::now();
+        let err = link.read(started + Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn a_trickling_peer_cannot_outlast_the_deadline() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
         // One byte every 40 ms. Each byte arrives well inside any per-read
         // timeout, and the frame would take far longer than the deadline.
         let mut wire = bye_bytes();
@@ -758,7 +921,7 @@ mod tests {
         let deadline = started + Duration::from_millis(150);
         let mut frames = 0;
         let err = loop {
-            match read_frame_until(&ours, deadline) {
+            match link.read(deadline) {
                 Ok(Some(_)) => frames += 1,
                 Ok(None) => panic!("the peer has not hung up"),
                 Err(e) => break e,
@@ -769,7 +932,7 @@ mod tests {
         assert!(timed_out(&err), "{err}");
         assert!(frames < 3, "read {frames} frames past the deadline");
         assert!(elapsed < Duration::from_millis(400), "took {elapsed:?}");
-        drop(ours);
+        drop(link);
         trickle.join().unwrap();
     }
 
@@ -825,6 +988,7 @@ mod tests {
         // Nobody reads the other end, so the socket fills partway through a
         // large frame.
         let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
         let frame = Frame::on(
             1,
             Body::ExecStart(ExecStart {
@@ -834,8 +998,9 @@ mod tests {
         );
 
         let started = Instant::now();
-        let err =
-            write_frame_until(&ours, started + Duration::from_millis(100), &frame).unwrap_err();
+        let err = link
+            .write(started + Duration::from_millis(100), &frame)
+            .unwrap_err();
         let elapsed = started.elapsed();
 
         assert!(timed_out(&err), "{err}");
@@ -844,6 +1009,41 @@ mod tests {
             "gave up early: {elapsed:?}"
         );
         assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+
+        // Part of the frame went out, so the peer is in the middle of it.
+        // A frame sent now would be read as the rest of that one, so none
+        // is sent, and the refusal does not wait for the deadline.
+        assert!(link.cut);
+        let started = Instant::now();
+        let err = link
+            .write(started + Duration::from_secs(5), &exit(0, 0))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_frame_that_never_started_leaves_the_link_usable() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
+        // The deadline is already over, so not one byte goes out.
+        let err = link.write(Instant::now(), &exit(0, 0)).unwrap_err();
+        assert!(timed_out(&err), "{err}");
+        assert!(!link.cut);
+        link.write(Instant::now() + Duration::from_secs(5), &exit(3, 0))
+            .unwrap();
+        assert_eq!(read_frame(&mut theirs).unwrap(), Some(exit(3, 0)));
+    }
+
+    #[test]
+    fn poweroff_is_not_waited_for_once_a_frame_was_cut() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut session = session_over(ours);
+        session.link.cut = true;
+        let started = Instant::now();
+        let err = session.poweroff(5000, Duration::from_secs(25)).unwrap_err();
+        assert!(format!("{err:#}").contains("only in part"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -990,9 +1190,15 @@ mod tests {
             let mut scratch = [0u8; 64];
             while matches!(theirs.read(&mut scratch), Ok(n) if n > 0) {}
         });
+        session_over(ours)
+    }
+
+    /// A session as `establish` leaves it, over a socket a test holds the
+    /// other end of.
+    fn session_over(stream: UnixStream) -> Session {
         let now = Instant::now();
         Session {
-            stream: ours,
+            link: Link::new(stream).unwrap(),
             marks: BootMarks {
                 agent_connected: now,
                 hello: now,
@@ -1024,19 +1230,7 @@ mod tests {
                 }
             }
         });
-        let now = Instant::now();
-        let session = Session {
-            stream: ours,
-            marks: BootMarks {
-                agent_connected: now,
-                hello: now,
-                ready: now,
-            },
-            hello: Hello::default(),
-            ready: Ready::default(),
-            kill_grace: TEST_KILL_GRACE,
-        };
-        (session, asked)
+        (session_over(ours), asked)
     }
 
     /// The signals among the frames a scripted agent was sent, in order.
@@ -1209,6 +1403,129 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_in_the_middle_of_a_frame_is_still_a_timeout() {
+        let spec = exec_spec("midframe", 1);
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let agent = thread::spawn(move || {
+            let mut asked = Vec::new();
+            asked.push(read_frame(&mut theirs).unwrap().unwrap());
+            // The command is printing when its time is up: the frame's
+            // length and its first bytes are out, and the rest follows only
+            // after the shim, past its deadline, has sent the signal.
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &output(1, b"cut by the deadline")).unwrap();
+            theirs.write_all(&wire[..6]).unwrap();
+            asked.push(read_frame(&mut theirs).unwrap().unwrap());
+            theirs.write_all(&wire[6..]).unwrap();
+            write_frame(&mut theirs, &exit(143, 15)).unwrap();
+            // The power-off comes on the same connection and is answered.
+            asked.push(read_frame(&mut theirs).unwrap().unwrap());
+            let bye = Bye {
+                clean: true,
+                detail: String::new(),
+            };
+            write_frame(&mut theirs, &Frame::control(Body::Bye(bye))).unwrap();
+            asked
+        });
+        let mut session = session_over(ours);
+
+        let result = session.exec(1, &spec, None).unwrap();
+        assert_eq!((result.outcome, result.code), (Outcome::TimedOut, None));
+        // The frame the deadline fell into arrived whole.
+        assert_eq!(
+            std::fs::read(spec.stdout_file.as_ref().unwrap()).unwrap(),
+            b"cut by the deadline"
+        );
+        let bye = session.poweroff(0, Duration::from_secs(5)).unwrap();
+        assert!(bye.clean);
+
+        let asked = agent.join().unwrap();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(
+            asked[1],
+            Frame::on(
+                1,
+                Body::ExecSignal(ExecSignal {
+                    signal: libc::SIGTERM
+                })
+            )
+        );
+        assert_eq!(
+            asked[2],
+            Frame::control(Body::Poweroff(Poweroff { grace_ms: 0 }))
+        );
+        cleanup(&spec);
+    }
+
+    #[test]
+    fn a_command_that_floods_its_output_past_its_time_is_ended_and_powered_off() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        let spec = exec_spec("flood", 1);
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        // The last signal the shim sent, seen by a second thread so the
+        // flood never stops to look.
+        let signalled = Arc::new(AtomicI32::new(0));
+        let (powered_off, poweroff) = channel();
+        let listening = {
+            let signalled = Arc::clone(&signalled);
+            let mut theirs = theirs.try_clone().unwrap();
+            thread::spawn(move || {
+                while let Ok(Some(frame)) = read_frame(&mut theirs) {
+                    match frame.body {
+                        Some(Body::ExecSignal(signal)) => {
+                            signalled.store(signal.signal, Ordering::SeqCst);
+                        }
+                        Some(Body::Poweroff(_)) => {
+                            let _ = powered_off.send(());
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        };
+        // Like `trap "" TERM; exec yes`: full frames without a pause, right
+        // through SIGTERM, and an exit only once it is killed. Each of the
+        // two deadlines the shim runs into falls inside a frame.
+        let flooding = thread::spawn(move || {
+            let chunk = output(1, &[b'y'; 64 * 1024]);
+            while signalled.load(Ordering::SeqCst) != libc::SIGKILL {
+                if write_frame(&mut theirs, &chunk).is_err() {
+                    return;
+                }
+            }
+            write_frame(&mut theirs, &exit(137, 9)).unwrap();
+            poweroff.recv().unwrap();
+            let bye = Bye {
+                clean: true,
+                detail: String::new(),
+            };
+            write_frame(&mut theirs, &Frame::control(Body::Bye(bye))).unwrap();
+        });
+        let mut session = session_over(ours);
+
+        let result = session
+            .exec(1, &spec, Some(16))
+            .expect("the flood broke the session");
+        assert_eq!((result.outcome, result.code), (Outcome::TimedOut, None));
+        // Whole frames only: a byte count that is not a multiple of the
+        // chunk would mean one was taken apart.
+        assert!(result.stdout_bytes >= 64 * 1024, "{}", result.stdout_bytes);
+        assert_eq!(result.stdout_bytes % (64 * 1024), 0);
+        assert!(result.stdout_truncated);
+        let bye = session
+            .poweroff(0, Duration::from_secs(5))
+            .expect("the power-off after the flood failed");
+        assert!(bye.clean);
+
+        flooding.join().unwrap();
+        drop(session);
+        listening.join().unwrap();
+        cleanup(&spec);
+    }
+
+    #[test]
     fn poweroff_names_the_grace_and_skips_the_last_frames_of_a_command() {
         let (mut session, asked) = session_with_scripted_agent(|frame| match &frame.body {
             // A command the shim gave up on is ended by the power-off, and
@@ -1313,7 +1630,7 @@ mod tests {
         // which for a session that was made is when it is dropped.
         let (session, sent) = match session {
             Ok(session) => {
-                let stream = session.stream.try_clone().unwrap();
+                let stream = session.link.stream.try_clone().unwrap();
                 stream.shutdown(std::net::Shutdown::Both).unwrap();
                 (Ok(session), agent.join().unwrap())
             }
@@ -1384,8 +1701,9 @@ mod tests {
     #[test]
     fn a_silent_peer_times_out() {
         let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut link = Link::new(ours).unwrap();
         let started = Instant::now();
-        let err = read_frame_until(&ours, started + Duration::from_millis(50)).unwrap_err();
+        let err = link.read(started + Duration::from_millis(50)).unwrap_err();
         assert!(timed_out(&err), "{err}");
         assert!(started.elapsed() >= Duration::from_millis(50));
     }

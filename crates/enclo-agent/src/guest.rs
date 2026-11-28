@@ -16,8 +16,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use enclo_proto::{
 
 use crate::exec::{self, Wire};
 use crate::flow::Link;
+use crate::mounts::{self, Tried};
 use crate::reaper;
 use crate::sys;
 use crate::table::{self, Table};
@@ -63,9 +64,14 @@ const EXIT_WAIT: Duration = Duration::from_millis(500);
 /// How long an unmount is tried again while the kernel says busy. A process
 /// that is gone can leave its last open file to be closed a moment later.
 const UNMOUNT_WAIT: Duration = Duration::from_secs(1);
+/// How often the mounts inside the workload root are listed and detached.
+const DETACH_PASSES: usize = 3;
 
 /// Set once the first mount is made. From then on every way out unmounts.
 static MOUNTED: AtomicBool = AtomicBool::new(false);
+/// The device of the writable disk, set just before it is mounted. The
+/// shutdown asks it whether a filesystem still holds it.
+static UPPER_DEVICE: OnceLock<String> = OnceLock::new();
 
 /// Entry point. Whatever happens, the guest stops when this is done, because
 /// PID 1 must never return.
@@ -323,6 +329,7 @@ fn mount_root(root: &RootMount) -> io::Result<()> {
         libc::MS_RDONLY,
         None,
     )?;
+    let _ = UPPER_DEVICE.set(root.upper_device.clone());
     sys::mount(
         &root.upper_device,
         RW_DIR,
@@ -417,17 +424,88 @@ fn wait_until(patience: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Unmounts `target`. Something that is not mounted counts as unmounted:
-/// the boot may have failed before it got that far.
-fn unmount(target: &str, flags: libc::c_int) -> io::Result<()> {
+/// Unmounts `target`, trying again for a moment while the kernel says it
+/// is busy. Something that is not mounted counts as unmounted: the boot may
+/// have failed before it got that far.
+fn unmount(target: &[u8], flags: libc::c_int) -> io::Result<()> {
     let mut result = Ok(());
     wait_until(UNMOUNT_WAIT, || {
         result = sys::umount(target, flags);
-        !matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EBUSY))
+        Tried::of(&result) != Tried::Busy
     });
-    match result {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => Ok(()),
-        other => other,
+    match Tried::of(&result) {
+        Tried::NotMounted => Ok(()),
+        _ => result,
+    }
+}
+
+/// Detaches everything that has to go before the workload root can be
+/// unmounted: the three kernel filesystems bound into it, and whatever a
+/// command mounted there. A mount outlives the processes of the command
+/// that made it, and one left inside the root would keep the overlay busy,
+/// and with it the writable disk.
+///
+/// They are detached, not unmounted: what a command mounted may be busy for
+/// reasons of its own, and all that matters here is that it stops holding
+/// the root. The unmounts of the root and of the disk are the checked ones.
+fn clear_the_root(problems: &mut Vec<String>) {
+    let detach = |targets: Vec<Vec<u8>>| -> Vec<String> {
+        targets
+            .iter()
+            .filter_map(|target| unmount(target, libc::MNT_DETACH).err())
+            .map(|e| e.to_string())
+            .collect()
+    };
+    let mut failed = Vec::new();
+    // One pass does it. The listing is read again to see that it did, and
+    // to take what a mount that was in the way had hidden from the first.
+    for _ in 0..DETACH_PASSES {
+        let listing = match fs::read("/proc/self/mountinfo") {
+            Ok(listing) => listing,
+            // The agent's own `/proc` is gone, which only a workload that
+            // left its root can have done. The binds are what is known to
+            // be there.
+            Err(e) => {
+                problems.push(format!("reading the mounts: {e}"));
+                let bound = BOUND.map(|name| format!("{ROOT_DIR}/{name}").into_bytes());
+                failed = detach(bound.to_vec());
+                break;
+            }
+        };
+        let targets = mounts::in_the_way(&listing, ROOT_DIR);
+        if targets.is_empty() {
+            return;
+        }
+        failed = detach(targets);
+    }
+    problems.append(&mut failed);
+}
+
+/// The system calls behind [`mounts::release_disk`].
+struct Mounts;
+
+impl mounts::Kernel for Mounts {
+    fn unmount(&mut self, target: &str) -> io::Result<()> {
+        unmount(target.as_bytes(), 0)
+    }
+
+    fn remount_read_only(&mut self, target: &str) -> io::Result<()> {
+        sys::remount_ro(target)
+    }
+
+    fn disk_in_use(&mut self) -> io::Result<bool> {
+        // Never set means the boot failed before the disk was mounted.
+        let Some(device) = UPPER_DEVICE.get() else {
+            return Ok(false);
+        };
+        // The kernel lets go of the device a moment after the unmount
+        // returns, so one busy answer is not the last word.
+        let mut answer = Ok(true);
+        wait_until(UNMOUNT_WAIT, || {
+            answer = sys::device_in_use(device);
+            !matches!(answer, Ok(true))
+        });
+        answer
     }
 }
 
@@ -440,7 +518,7 @@ fn unmount(target: &str, flags: libc::c_int) -> io::Result<()> {
 ///
 /// The disk counts as clean when it is unmounted, or read-only when it
 /// could not be: either way its journal is flushed and nothing writes to it
-/// again.
+/// again. [`mounts::release_disk`] decides which it is.
 fn teardown(table: &Table, grace_ms: u32) -> (bool, String) {
     let mut problems: Vec<String> = Vec::new();
     {
@@ -472,31 +550,9 @@ fn teardown(table: &Table, grace_ms: u32) -> (bool, String) {
     wait_until(EXIT_WAIT, || table.lock().is_empty());
 
     sys::sync();
-    for name in BOUND {
-        if let Err(e) = unmount(&format!("{ROOT_DIR}/{name}"), libc::MNT_DETACH) {
-            problems.push(e.to_string());
-        }
-    }
-    if let Err(e) = unmount(ROOT_DIR, 0) {
-        problems.push(e.to_string());
-    }
-    let clean = match unmount(RW_DIR, 0) {
-        Ok(()) => true,
-        Err(e) => {
-            problems.push(e.to_string());
-            match sys::remount_ro(RW_DIR) {
-                Ok(()) => {
-                    problems.push("the writable disk was made read-only instead".to_owned());
-                    true
-                }
-                Err(e) => {
-                    problems.push(e.to_string());
-                    false
-                }
-            }
-        }
-    };
-    if let Err(e) = unmount(LOWER_DIR, 0) {
+    clear_the_root(&mut problems);
+    let clean = mounts::release_disk(&mut Mounts, ROOT_DIR, RW_DIR, &mut problems);
+    if let Err(e) = unmount(LOWER_DIR.as_bytes(), 0) {
         problems.push(e.to_string());
     }
     (clean, problems.join("; "))

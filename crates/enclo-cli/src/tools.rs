@@ -1202,20 +1202,27 @@ impl<B: Backend> Tools<B> {
                 )
             })?,
         };
-        let stopped = self.backend.stop(&id)?;
-
         // The command this server knows of there, if it is one of its own.
-        let mut state = self.state();
-        let exec = state
+        // Looked up before the stop, not after it. A call that waits on
+        // the same command sees it end as soon as the stop has killed it,
+        // and marks it finished on its own thread. Looked up afterwards,
+        // the command would by then pass for one that some other program
+        // started, and the answer would not name it.
+        let exec = self
+            .state()
             .execs
-            .iter_mut()
+            .iter()
             .rev()
-            .find(|t| t.sandbox == id && !t.finished);
-        let exec = exec.map(|tracked| {
-            // The model ended it, so it does not need telling that it ended.
-            tracked.unread = false;
-            tracked.exec
-        });
+            .find(|t| t.sandbox == id && !t.finished)
+            .map(|tracked| tracked.exec);
+        let stopped = self.backend.stop(&id)?;
+        if let Some(exec) = exec {
+            if let Some(tracked) = self.state().tracked(&id, exec) {
+                // The model ended it, so it does not need telling that it
+                // ended.
+                tracked.unread = false;
+            }
+        }
         if !stopped {
             return Ok(Reply::text(format!(
                 "sandbox {id} is not running a command, so nothing was stopped."
@@ -2051,6 +2058,24 @@ mod tests {
         let text = ok(&tools, "stop", json!({ "sandbox": FIRST }));
         assert!(
             text.contains("stopped the command it was running"),
+            "{text}"
+        );
+
+        // A call that waits on the command sees it end while the stop is
+        // still on its way back, and marks it finished first. The answer
+        // names the command all the same.
+        let tools = std::sync::Arc::new(self::tools());
+        tools.backend.plan(b"begun\n", b"", None);
+        ok(&tools, "run", json!({ "command": "echo begun; sleep 500" }));
+        tools.backend.lock().busy.push(FIRST.to_owned());
+        let waiting = std::sync::Arc::clone(&tools);
+        *tools.backend.on_stop.lock().unwrap() = Some(Box::new(move || {
+            let id = SandboxId::parse(FIRST).unwrap();
+            waiting.state().tracked(&id, 1).unwrap().finished = true;
+        }));
+        let text = ok(&tools, "stop", json!({}));
+        assert!(
+            text.starts_with(&format!("sandbox {FIRST}: stopped exec 1.")),
             "{text}"
         );
 
