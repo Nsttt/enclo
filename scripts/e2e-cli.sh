@@ -836,6 +836,82 @@ holds "naming the file" "$err" "opening the output file .*no-such-dir/stdout"
 check "before it boots anything: the guest console was never set up" \
     test ! -e "$tmp/badout-run/console.log"
 
+echo "==> the supervisor is killed, or told to stop, under a running command"
+shim=$ENCLO_HOME/dist/dev/enclo-shim
+# raw_spec <name>: a fresh disk and a spec of its own for `enclo-shim run`,
+# whose one command says it has begun and then sleeps for two minutes.
+raw_spec() {
+    cp -c "$ENCLO_HOME/dist/dev/sandbox-template.ext4" "$tmp/$1-disk.ext4" 2>/dev/null ||
+        cp "$ENCLO_HOME/dist/dev/sandbox-template.ext4" "$tmp/$1-disk.ext4"
+    cat >"$tmp/$1-spec.json" <<SPEC
+{
+  "system_image": "$ENCLO_HOME/dist/dev/system.erofs",
+  "root_image": "$ENCLO_HOME/dist/dev/rootfs.erofs",
+  "writable_disk": "$tmp/$1-disk.ext4",
+  "run_dir": "$tmp/$1-run",
+  "exec": [{ "argv": ["sh", "-c", "echo begun; sleep 120"], "stdout_file": "$tmp/$1.out" }]
+}
+SPEC
+}
+# The VM process the supervisor started for this spec, if there is one.
+vm_of() {
+    pgrep -f "enclo-shim vm $1\$" | head -1
+}
+# gone_after <pid> <seconds>: waits for the process to be gone and leaves in
+# `took` how long that was, in tenths of a second.
+gone_after() {
+    took=0
+    while alive "$1" && [ "$took" -lt $(($2 * 10)) ]; do
+        sleep 0.1
+        took=$((took + 1))
+    done
+    ! alive "$1"
+}
+
+# Killed outright, the supervisor can do nothing. The agent sees its
+# connection close and unmounts by itself, and the VM process goes with
+# the guest. Its lifeline ends it after 30 s if the guest does not stop.
+raw_spec killed
+"$shim" run "$tmp/killed-spec.json" >/dev/null 2>"$tmp/killed.err" &
+pid=$!
+started "$tmp/killed.out" begun
+vm=$(vm_of "$tmp/killed-spec.json")
+check "the supervisor runs its VM process as a second process" alive "$vm"
+kill -9 "$pid"
+wait "$pid" 2>/dev/null
+gone_after "$vm" 35
+check "the VM process is gone within 35s of the supervisor: it took $((took / 10)).$((took % 10))s" \
+    test -z "$(vm_of "$tmp/killed-spec.json")"
+if [ -n "$e2fsck" ]; then
+    check "the disk is clean" "$e2fsck" -fn "$tmp/killed-disk.ext4"
+fi
+if [ -n "$dumpe2fs" ]; then
+    check "and was unmounted by the guest" unmounted "$tmp/killed-disk.ext4"
+fi
+
+# Told to stop, it ends the command, powers the guest off and reports.
+raw_spec termed
+"$shim" run "$tmp/termed-spec.json" >/dev/null 2>"$tmp/termed.err" &
+pid=$!
+started "$tmp/termed.out" begun
+vm=$(vm_of "$tmp/termed-spec.json")
+kill -TERM "$pid"
+wait "$pid"
+same "a supervisor sent SIGTERM ends the run with 1" "$?" 1
+holds "and says why" "$(cat "$tmp/termed.err")" 'got SIGTERM, so the run ends here'
+report=$(tr -d '\n ' <"$tmp/termed-run/report.json" 2>/dev/null)
+holds "its report has the command ended by the signal" "$report" '"code":143,[^}]*"status":"signaled"'
+holds "and a clean shutdown" "$report" '"shutdown":"clean"'
+check "its VM process is gone" wait_gone "$vm"
+if [ -n "$e2fsck" ]; then
+    check "the disk is clean" "$e2fsck" -fn "$tmp/termed-disk.ext4"
+fi
+if [ -n "$dumpe2fs" ]; then
+    check "and was unmounted" unmounted "$tmp/termed-disk.ext4"
+fi
+# Whatever failed above, no VM of these two runs may outlive the suite.
+pkill -KILL -f "enclo-shim (run|vm) $tmp/(killed|termed)-spec.json" 2>/dev/null
+
 echo "==> install and uninstall keep to their own"
 shared=$tmp/shared
 mkdir -p "$shared/bin" "$shared/share"

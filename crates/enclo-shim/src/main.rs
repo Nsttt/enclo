@@ -1,4 +1,4 @@
-//! `enclo-shim`: one host process per sandbox.
+//! `enclo-shim`: the host side of one sandbox, as two processes.
 //!
 //! Milestone 0 scope: this is the spike from the roadmap. It boots one VM
 //! from three block devices, runs the spec's commands through the agent,
@@ -14,34 +14,40 @@
 //!
 //! Two subcommands, because of how libkrun ends a process:
 //!
-//! - `enclo-shim vm <spec>` is the real shim. It links libkrun, owns the
-//!   network stack and the agent link, and becomes the VM. libkrun ends it
-//!   with `_exit` when the guest stops, with status 0 whatever happened
-//!   inside the guest, so its exit status says nothing.
-//! - `enclo-shim run <spec>` starts `vm` as a child and judges the outcome
-//!   from the report the child leaves behind. It stands in for the daemon,
-//!   which will learn a sandbox's fate over the control socket the same way.
+//! - `enclo-shim run <spec>` is the supervisor. It owns the agent socket and
+//!   the session on it, the network stack and the console, starts `vm` as
+//!   its child, and writes the report. It is what a caller starts, signals
+//!   and waits for.
+//! - `enclo-shim vm <spec>` links libkrun and becomes the VM, and holds
+//!   nothing else. libkrun ends it with `_exit` when the guest stops, with
+//!   status 0 whatever happened inside the guest, so its exit status says
+//!   little. Only the supervisor starts it: see `vm.rs`.
 //!
 //! `run` exits with 0 when every command succeeded, 1 when one did not or
 //! the shim itself failed, 2 for a usage error, and 3 when the guest shut
 //! down or restarted by itself before the run was over. The last is the
 //! guest's doing and not a fault of the shim, so a caller can tell them apart.
+//!
+//! SIGTERM, SIGINT and SIGHUP to `run` end the run in order: the command in
+//! progress is ended, the guest unmounts its disk and powers off, and the
+//! report is written. If `run` is killed outright, the guest sees its
+//! connection close and unmounts by itself, and the VM process is gone
+//! within seconds.
 
 mod console;
 mod session;
 mod spec;
+mod supervisor;
 mod vm;
 
 use std::env;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
-
-use crate::spec::Spec;
+use crate::supervisor::{Deadlines, VmLauncher};
 
 /// File names inside the run directory.
 pub const AGENT_SOCKET: &str = "agent.sock";
@@ -49,77 +55,44 @@ pub const AGENT_SOCKET: &str = "agent.sock";
 pub const CONSOLE_LOG: &str = "console.log";
 /// The named pipe libkrun writes the console to.
 pub const CONSOLE_PIPE: &str = "console.pipe";
+/// When the VM process handed itself to libkrun: nanoseconds since the Unix
+/// epoch, in decimal. Written by that process for the supervisor's report.
+pub const ENTER_MARK: &str = "enter.mark";
 pub const REPORT: &str = "report.json";
 
-pub const EXIT_FAILED: u8 = 1;
+const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 /// The guest stopped by itself before the run was over.
-const EXIT_GUEST_STOPPED: u8 = 3;
+pub const EXIT_GUEST_STOPPED: u8 = 3;
 
 fn main() -> ExitCode {
     let start = Instant::now();
     let args: Vec<String> = env::args().collect();
     let result = match args.as_slice() {
-        [_, command, spec] if command == "run" => supervise(Path::new(spec)),
-        // On success this never returns: libkrun ends the process.
-        [_, command, spec] if command == "vm" => {
-            vm::run(start, Path::new(spec)).map(|never| match never {})
+        [_, command, spec] if command == "run" => {
+            VmLauncher::this_executable().and_then(|launcher| {
+                supervisor::one_shot(start, Path::new(spec), &launcher, &Deadlines::default())
+            })
         }
+        [_, command, spec] if command == "vm" => match vm::Inherited::from_env() {
+            // On success this never returns: libkrun ends the process.
+            Ok(inherited) => vm::run(Path::new(spec), inherited, Deadlines::default().orphan)
+                .map(|never| match never {}),
+            Err(usage) => {
+                eprintln!("{usage}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        },
         _ => {
             eprintln!("usage: enclo-shim run <spec.json>");
             return ExitCode::from(EXIT_USAGE);
         }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("enclo-shim: {err:#}");
             ExitCode::from(EXIT_FAILED)
-        }
-    }
-}
-
-/// Runs the VM in a child process and decides whether the run succeeded.
-fn supervise(spec_path: &Path) -> Result<()> {
-    let spec = Spec::load(spec_path)?;
-    let report_path = spec.run_dir.join(REPORT);
-    let console_path = spec.run_dir.join(CONSOLE_LOG);
-
-    // The report is the child's verdict, so one from an earlier run must not
-    // survive into this one.
-    match fs::remove_file(&report_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("removing the previous report"),
-    }
-
-    let exe = env::current_exe().context("locating this executable")?;
-    let status = Command::new(exe)
-        .arg("vm")
-        .arg(spec_path)
-        .status()
-        .context("starting the VM process")?;
-
-    let verdict = fs::read_to_string(&report_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|report| report["result"].as_str().map(str::to_owned));
-
-    match (verdict.as_deref(), status.success()) {
-        (Some("ok"), true) => Ok(()),
-        (Some("ok"), false) => {
-            bail!("the commands succeeded but the VM process ended with {status}")
-        }
-        (Some(_), _) => bail!("a command failed, see the output above"),
-        // The child already printed what went wrong.
-        (None, false) => bail!("the VM process failed with {status}"),
-        (None, true) => {
-            // The guest stopped before the run finished. libkrun reports
-            // that as a successful exit, so the missing report is the only
-            // sign of it.
-            print_console_tail(&console_path);
-            eprintln!("enclo-shim: the guest stopped before the run finished");
-            std::process::exit(i32::from(EXIT_GUEST_STOPPED));
         }
     }
 }

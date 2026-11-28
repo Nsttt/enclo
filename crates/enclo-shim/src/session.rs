@@ -4,13 +4,21 @@
 //! A command that runs out of time is ended inside the guest, with SIGTERM
 //! and then SIGKILL to its process group, and the guest is powered off like
 //! after any other command. The disk is unmounted either way.
+//!
+//! The session runs in the supervisor, and the VM is another process. Two
+//! things can therefore happen while it waits for the agent that the agent
+//! does not announce: the VM process ends, and the supervisor is told to
+//! stop. Each is a [`Flag`] that the waits here watch beside the socket.
 
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -276,29 +284,201 @@ pub struct Session {
     pub hello: Hello,
     pub ready: Ready,
     kill_grace: Duration,
+    /// Raised when the run is asked to end. Only a command that is running
+    /// looks at it: see [`Session::exec`].
+    stop: Option<Arc<Flag>>,
+}
+
+/// A pipe whose two ends are closed by an exec. A descriptor is passed to
+/// a child on purpose or not at all.
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` is the two-entry array `pipe` fills in.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created and belong to nobody else.
+    let ends = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for end in [&ends.0, &ends.1] {
+        // macOS has no call that makes a pipe with the flag already set.
+        // SAFETY: fcntl on a descriptor this function owns, with no pointers.
+        if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(ends)
+}
+
+/// Something that happened once and that a thread blocked in `poll` has to
+/// hear of: the VM process ended, or the run was asked to stop.
+///
+/// It is a pipe that gets one byte when the flag is raised and is never
+/// read, so its read end is readable from then on. A condition variable
+/// would not do, because the waiting thread waits for a socket at the same
+/// time.
+pub struct Flag {
+    raised: AtomicBool,
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl Flag {
+    pub fn new() -> io::Result<Flag> {
+        let (read, write) = pipe()?;
+        Ok(Flag {
+            raised: AtomicBool::new(false),
+            read,
+            write,
+        })
+    }
+
+    /// Raises the flag. It stays raised.
+    pub fn raise(&self) {
+        if self.raised.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        loop {
+            // One byte into an empty pipe: it cannot block or be cut short.
+            // SAFETY: the buffer is one valid byte and the count says so.
+            let rc = unsafe { libc::write(self.write.as_raw_fd(), b"!".as_ptr().cast(), 1) };
+            if rc != -1 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+    }
+
+    pub fn is_raised(&self) -> bool {
+        self.raised.load(Ordering::SeqCst)
+    }
+}
+
+/// Why a wait for the agent's socket ended without the socket.
+#[derive(Debug)]
+enum Cut {
+    /// The VM process ended. Nothing more will come from the agent.
+    VmGone,
+    /// The run was asked to stop while a command was running.
+    Asked,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Cut::VmGone => "the VM process ended",
+            Cut::Asked => "the run was asked to stop",
+        })
+    }
+}
+
+impl std::error::Error for Cut {}
+
+impl From<Cut> for io::Error {
+    fn from(cut: Cut) -> io::Error {
+        io::Error::other(cut)
+    }
+}
+
+fn cut_of(err: &io::Error) -> Option<&Cut> {
+    err.get_ref()?.downcast_ref()
+}
+
+/// The agent closed the connection where the protocol has more to say.
+#[derive(Debug)]
+struct HungUp(String);
+
+impl fmt::Display for HungUp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the agent hung up {}", self.0)
+    }
+}
+
+impl std::error::Error for HungUp {}
+
+/// Whether a session's error says that the guest's side went away under
+/// it: the agent hung up, the connection broke, or the VM process ended.
+///
+/// The supervisor asks this to tell a guest that stopped by itself from a
+/// run the supervisor gave up on. An error of the second kind, a timeout or
+/// a frame that has no place, leaves the guest running.
+pub fn went_away(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if cause.is::<HungUp>() {
+            return true;
+        }
+        let Some(io) = cause.downcast_ref::<io::Error>() else {
+            return false;
+        };
+        match io.kind() {
+            _ if matches!(cut_of(io), Some(Cut::VmGone)) => true,
+            // The end of the stream inside a frame.
+            io::ErrorKind::UnexpectedEof => true,
+            // From the kernel, and not the refusal `Link::write` makes up
+            // after a frame that went out in part.
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
+                io.raw_os_error().is_some()
+            }
+            _ => false,
+        }
+    })
+}
+
+/// What a wait for a descriptor ended with.
+enum Waited {
+    /// The descriptor is ready. A peer that hung up counts: the read or
+    /// write that follows says what happened.
+    Ready,
+    /// The deadline passed.
+    Late,
+    /// The flag at this place in the list was raised, and the descriptor
+    /// had nothing.
+    Raised(usize),
 }
 
 /// Blocks until `fd` is ready for `events`, which is `POLLIN` or `POLLOUT`,
-/// or the deadline passes. A peer that hung up counts as ready: the read or
-/// write that follows says what happened.
-fn wait_ready(fd: i32, events: libc::c_short, deadline: Instant) -> io::Result<bool> {
+/// one of `flags` is raised, or the deadline passes.
+///
+/// The descriptor is looked at first. Whatever the agent sent before the VM
+/// ended is still in the socket, and a caller that was told of the flag
+/// first would never read it.
+fn wait_ready(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    flags: [Option<&Flag>; 2],
+) -> io::Result<Waited> {
+    let entry = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let mut pollfd = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
+        let mut fds = [entry(fd, events); 3];
+        let mut places = [0usize; 3];
+        let mut count = 1;
+        for (place, flag) in flags.iter().enumerate() {
+            if let Some(flag) = flag {
+                fds[count] = entry(flag.read.as_raw_fd(), libc::POLLIN);
+                places[count] = place;
+                count += 1;
+            }
+        }
         // Round up so a sub-millisecond remainder does not spin.
         let millis = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-        // SAFETY: `pollfd` is one valid entry and the count says so.
-        let rc = unsafe { libc::poll(&mut pollfd, 1, millis) };
+        // SAFETY: the first `count` entries are valid and the count says so.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, millis) };
         if rc > 0 {
-            return Ok(true);
+            if fds[0].revents != 0 {
+                return Ok(Waited::Ready);
+            }
+            if let Some(at) = (1..count).find(|&at| fds[at].revents != 0) {
+                return Ok(Waited::Raised(places[at]));
+            }
+            continue;
         }
         if rc == 0 {
             if left.is_zero() {
-                return Ok(false);
+                return Ok(Waited::Late);
             }
             continue;
         }
@@ -328,7 +508,11 @@ const READ_CHUNK: usize = 64 * 1024;
 /// a frame stays in `held`, and the next read carries on from there. A
 /// reader that dropped those bytes would take the middle of the frame for
 /// the start of the next one.
-struct Link {
+///
+/// Every wait also watches for the end of the VM process, when the link was
+/// told how. The agent's socket is libkrun's, so it closes when that process
+/// ends, but only the flag says so at once and for certain.
+pub struct Link {
     stream: UnixStream,
     /// What arrived and was not handed out yet: the rest of `held` from
     /// `at` on. It is never more than one frame and one read.
@@ -337,6 +521,10 @@ struct Link {
     /// Set when a frame went out in part. The agent is then waiting for the
     /// rest of it, and would read anything sent later as that rest.
     cut: bool,
+    /// Raised when the VM process has ended.
+    gone: Option<Arc<Flag>>,
+    /// When the agent dialled in.
+    connected: Instant,
 }
 
 impl Link {
@@ -351,6 +539,8 @@ impl Link {
             held: Vec::new(),
             at: 0,
             cut: false,
+            gone: None,
+            connected: Instant::now(),
         })
     }
 
@@ -390,6 +580,12 @@ impl Link {
     /// When the deadline passes, the error is `TimedOut` and nothing is
     /// lost: a later call returns the frame that was on its way.
     fn read(&mut self, deadline: Instant) -> io::Result<Option<Frame>> {
+        self.read_or(deadline, None)
+    }
+
+    /// Like [`Link::read`], and gives up as well when `stop` is raised
+    /// while there is nothing to read. Nothing is lost then either.
+    fn read_or(&mut self, deadline: Instant, stop: Option<&Flag>) -> io::Result<Option<Frame>> {
         loop {
             if let Some(frame) = self.whole()? {
                 return Ok(Some(frame));
@@ -413,8 +609,12 @@ impl Link {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if !wait_ready(self.stream.as_raw_fd(), libc::POLLIN, deadline)? {
-                        return Err(io::ErrorKind::TimedOut.into());
+                    let flags = [self.gone.as_deref(), stop];
+                    match wait_ready(self.stream.as_raw_fd(), libc::POLLIN, deadline, flags)? {
+                        Waited::Ready => {}
+                        Waited::Late => return Err(io::ErrorKind::TimedOut.into()),
+                        Waited::Raised(0) => return Err(Cut::VmGone.into()),
+                        Waited::Raised(_) => return Err(Cut::Asked.into()),
                     }
                 }
                 Err(e) => return Err(e),
@@ -450,9 +650,11 @@ impl Link {
                 Ok(n) => sent += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    match wait_ready(self.stream.as_raw_fd(), libc::POLLOUT, deadline) {
-                        Ok(true) => {}
-                        Ok(false) => break io::ErrorKind::TimedOut.into(),
+                    let flags = [self.gone.as_deref(), None];
+                    match wait_ready(self.stream.as_raw_fd(), libc::POLLOUT, deadline, flags) {
+                        Ok(Waited::Ready) => {}
+                        Ok(Waited::Late) => break io::ErrorKind::TimedOut.into(),
+                        Ok(Waited::Raised(_)) => break Cut::VmGone.into(),
                         Err(e) => break e,
                     }
                 }
@@ -466,7 +668,7 @@ impl Link {
 
 /// Names a frame for an error message without printing what is in it. The
 /// agent chooses the contents, and a frame can be a megabyte.
-fn kind(frame: &Frame) -> &'static str {
+pub fn kind(frame: &Frame) -> &'static str {
     match &frame.body {
         Some(Body::Hello(_)) => "hello",
         Some(Body::Configure(_)) => "configure",
@@ -498,27 +700,63 @@ fn timed_out(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::TimedOut
 }
 
-impl Session {
-    /// Waits for the agent to dial in, then takes it from hello to ready.
-    pub fn establish(listener: &UnixListener, spec: &Spec) -> Result<Session> {
-        let deadline = Instant::now() + Duration::from_secs(spec.boot_timeout_secs);
+/// The one deadline of a boot, and what else the boot watches.
+pub struct Boot {
+    deadline: Instant,
+    /// What the deadline was counted from, for the messages.
+    patience: Duration,
+    /// Raised when the VM process has ended.
+    gone: Option<Arc<Flag>>,
+    /// Raised when the run is asked to end.
+    stop: Option<Arc<Flag>>,
+}
 
-        if !wait_ready(listener.as_raw_fd(), libc::POLLIN, deadline)? {
-            bail!(
-                "the agent did not connect within {}s",
-                spec.boot_timeout_secs
-            );
+impl Boot {
+    /// A boot that has `patience` from now. `gone` ends it at once, with
+    /// an error. `stop` does not: a guest that is half way up has its disk
+    /// mounted, and the way to unmount it is to finish the boot and power
+    /// off. The session keeps `stop` for the commands that follow.
+    pub fn new(patience: Duration, gone: Option<Arc<Flag>>, stop: Option<Arc<Flag>>) -> Boot {
+        Boot {
+            deadline: Instant::now() + patience,
+            patience,
+            gone,
+            stop,
+        }
+    }
+
+    fn secs(&self) -> f64 {
+        self.patience.as_secs_f64()
+    }
+}
+
+impl Session {
+    /// Waits for the agent to dial in.
+    ///
+    /// This is a step of its own because of what a failure means. Before
+    /// it, the guest has not shown that it runs. After it, the guest is up
+    /// and may have the disk mounted, so it is worth waiting for.
+    pub fn accept(listener: &UnixListener, boot: &Boot) -> Result<Link> {
+        let flags = [boot.gone.as_deref(), None];
+        match wait_ready(listener.as_raw_fd(), libc::POLLIN, boot.deadline, flags)? {
+            Waited::Ready => {}
+            Waited::Late => bail!("the agent did not connect within {}s", boot.secs()),
+            Waited::Raised(_) => {
+                return Err(io::Error::from(Cut::VmGone)).context("waiting for the agent");
+            }
         }
         let (stream, _) = listener.accept().context("accepting the agent")?;
         let mut link = Link::new(stream).context("setting up the agent's connection")?;
-        let agent_connected = Instant::now();
+        link.gone.clone_from(&boot.gone);
+        Ok(link)
+    }
 
-        let late = || {
-            anyhow!(
-                "the agent did not become ready within {}s",
-                spec.boot_timeout_secs
-            )
-        };
+    /// Takes an agent that has dialled in from hello to ready.
+    pub fn greet(mut link: Link, spec: &Spec, boot: &Boot) -> Result<Session> {
+        let deadline = boot.deadline;
+        let agent_connected = link.connected;
+
+        let late = || anyhow!("the agent did not become ready within {}s", boot.secs());
 
         let hello = match link.read(deadline) {
             Ok(Some(Frame {
@@ -526,7 +764,7 @@ impl Session {
                 ..
             })) => hello,
             Ok(Some(other)) => bail!("expected hello, got {}", kind(&other)),
-            Ok(None) => bail!("the agent hung up before its hello"),
+            Ok(None) => return Err(HungUp("before its hello".to_owned()).into()),
             Err(e) if timed_out(&e) => return Err(late()),
             Err(e) => return Err(e).context("reading the agent's hello"),
         };
@@ -593,7 +831,7 @@ impl Session {
                 printable(&error.message)
             ),
             Ok(Some(other)) => bail!("expected ready, got {}", kind(&other)),
-            Ok(None) => bail!("the agent hung up before it was ready"),
+            Ok(None) => return Err(HungUp("before it was ready".to_owned()).into()),
             Err(e) if timed_out(&e) => return Err(late()),
             Err(e) => return Err(e).context("waiting for the agent to be ready"),
         };
@@ -609,6 +847,7 @@ impl Session {
             hello,
             ready,
             kill_grace: KILL_GRACE,
+            stop: boot.stop.clone(),
         })
     }
 
@@ -618,6 +857,9 @@ impl Session {
     /// A command that runs out of time is a result, not an error. Its
     /// process group is ended first, so the session can go on to power the
     /// guest off. See [`Session::end_command`].
+    ///
+    /// A run that is asked to stop while the command runs ends the command
+    /// the same way, and that is a result too: what the signal made of it.
     pub fn exec(
         &mut self,
         stream_id: u32,
@@ -667,7 +909,15 @@ impl Session {
             stderr: &mut stderr,
         };
         loop {
-            let exit = match self.link.read(deadline) {
+            // Asked before every read as well as inside it. A command that
+            // never stops printing always has a frame waiting, and the read
+            // would not get as far as looking at the flag.
+            let read = if self.stop.as_deref().is_some_and(Flag::is_raised) {
+                Err(Cut::Asked.into())
+            } else {
+                self.link.read_or(deadline, self.stop.as_deref())
+            };
+            let exit = match read {
                 Ok(frame) => sinks.take(frame)?,
                 // The deadline may have passed with a frame half read. The
                 // link keeps that half, and the reads that follow, to end
@@ -675,6 +925,19 @@ impl Session {
                 Err(e) if timed_out(&e) => {
                     Self::end_command(&mut self.link, self.kill_grace, &mut sinks)?;
                     return Ok(timeout(&stdout, &stderr));
+                }
+                Err(e) if matches!(cut_of(&e), Some(Cut::Asked)) => {
+                    // A command that outlives both signals is recorded as
+                    // killed, which is what the power-off makes of it next.
+                    Some(
+                        Self::end_command(&mut self.link, self.kill_grace, &mut sinks)?.unwrap_or(
+                            ExecExit {
+                                code: 128 + libc::SIGKILL,
+                                signal: libc::SIGKILL,
+                                duration_ns: 0,
+                            },
+                        ),
+                    )
                 }
                 Err(e) => return Err(e).context("reading from the agent"),
             };
@@ -699,27 +962,32 @@ impl Session {
         }
     }
 
-    /// Ends a command whose time is up: SIGTERM to its process group, then
-    /// SIGKILL if it has not exited within the grace, then the same wait
-    /// once more. What the command prints on its way out is kept.
+    /// Ends a command whose time is up, or whose run was asked to stop:
+    /// SIGTERM to its process group, then SIGKILL if it has not exited
+    /// within the grace, then the same wait once more. What the command
+    /// prints on its way out is kept.
     ///
-    /// It returns when the agent reports the exit, and also when it never
-    /// does. The caller records a timeout either way and powers the guest
+    /// It returns the exit when the agent reports one, and `None` when it
+    /// never does. The caller has a result either way and powers the guest
     /// off, which ends whatever is left.
-    fn end_command(link: &mut Link, grace: Duration, sinks: &mut Sinks) -> Result<()> {
+    fn end_command(
+        link: &mut Link,
+        grace: Duration,
+        sinks: &mut Sinks,
+    ) -> Result<Option<ExecExit>> {
         for signal in [libc::SIGTERM, libc::SIGKILL] {
             let deadline = Instant::now() + grace;
             let frame = Frame::on(sinks.stream_id, Body::ExecSignal(ExecSignal { signal }));
             match link.write(deadline, &frame) {
                 Ok(()) => {}
-                Err(e) if timed_out(&e) => return Ok(()),
+                Err(e) if timed_out(&e) => return Ok(None),
                 Err(e) => return Err(e).context("sending a signal for the command"),
             }
             loop {
                 match link.read(deadline) {
                     Ok(frame) => {
-                        if sinks.take(frame)?.is_some() {
-                            return Ok(());
+                        if let Some(exit) = sinks.take(frame)? {
+                            return Ok(Some(exit));
                         }
                     }
                     Err(e) if timed_out(&e) => break,
@@ -727,7 +995,7 @@ impl Session {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Asks the agent to end every process, giving them `grace_ms` between
@@ -765,7 +1033,7 @@ impl Session {
                     body: Some(Body::ExecOutput(_) | Body::ExecExit(_)),
                 })) if stream != CONTROL_STREAM => {}
                 Ok(Some(other)) => return Err(anyhow!("expected bye, got {}", kind(&other))),
-                Ok(None) => return Err(anyhow!("the agent hung up before saying bye")),
+                Ok(None) => return Err(HungUp("before saying bye".to_owned()).into()),
                 Err(e) if timed_out(&e) => return Err(late()),
                 Err(e) => return Err(e).context("waiting for the agent's bye"),
             }
@@ -787,10 +1055,7 @@ impl Sinks<'_> {
     /// command runs is a broken session.
     fn take(&mut self, frame: Option<Frame>) -> Result<Option<ExecExit>> {
         let Some(frame) = frame else {
-            bail!(
-                "the agent hung up while running {:?}",
-                shown_argv(self.argv)
-            );
+            return Err(HungUp(format!("while running {:?}", shown_argv(self.argv))).into());
         };
         if frame.stream != self.stream_id {
             bail!(
@@ -1207,6 +1472,7 @@ mod tests {
             hello: Hello::default(),
             ready: Ready::default(),
             kill_grace: TEST_KILL_GRACE,
+            stop: None,
         }
     }
 
@@ -1577,8 +1843,7 @@ mod tests {
         assert!(format!("{err:#}").contains("expected bye, got exec output"));
     }
 
-    /// A spec with the shortest boot timeout, for a handshake that is over
-    /// in milliseconds.
+    /// A spec for a handshake that is over in milliseconds.
     fn boot_spec(name: &str) -> (Spec, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("enclo-hs-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1587,7 +1852,7 @@ mod tests {
             std::fs::write(dir.join(image), b"").unwrap();
         }
         let text = r#"{ "system_image": "system", "root_image": "root", "writable_disk": "disk",
-                        "boot_timeout_secs": 5, "exec": [{ "argv": ["true"] }] }"#;
+                        "exec": [{ "argv": ["true"] }] }"#;
         std::fs::write(dir.join("spec.json"), text).unwrap();
         (Spec::load(&dir.join("spec.json")).unwrap(), dir)
     }
@@ -1625,7 +1890,9 @@ mod tests {
                 sent
             })
         };
-        let session = Session::establish(&listener, &spec);
+        let boot = Boot::new(Duration::from_secs(5), None, None);
+        let session =
+            Session::accept(&listener, &boot).and_then(|link| Session::greet(link, &spec, &boot));
         // The agent thread ends when the shim's end of the socket closes,
         // which for a session that was made is when it is dropped.
         let (session, sent) = match session {

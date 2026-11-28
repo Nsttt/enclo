@@ -1,46 +1,53 @@
-//! The `vm` subcommand: the process that becomes one sandbox's VM.
+//! The `vm` subcommand: the process that becomes one sandbox's VM, and does
+//! nothing else.
+//!
+//! It is started by the supervisor, never by hand. The supervisor binds the
+//! agent socket, drains the console and runs the network stack, and this
+//! process only hands their names and one descriptor to libkrun. So a guest
+//! that breaks out of the VM lands in a process that holds no session and no
+//! IP socket.
+//!
+//! libkrun ends this process with `_exit` when the guest stops. The guest
+//! stops when the agent is told to power off, and also when the agent loses
+//! its connection, which is what happens when the supervisor dies. This
+//! process learns of that death through the lifeline, and has two things to
+//! do then: keep the guest's console flowing so the guest can get through
+//! its shutdown, and end a guest that does not. See [`watch_lifeline`] and
+//! [`drain`].
 
 use std::convert::Infallible;
 use std::env;
-use std::fs;
-use std::io::Write;
-use std::net::SocketAddrV4;
-use std::os::unix::net::UnixListener;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-use enclo_net::{Egress, StackConfig, StatsSnapshot};
-use enclo_proto::{AGENT_PORT, Bye};
+use anyhow::{Context, Result, bail};
+use enclo_proto::AGENT_PORT;
 use enclo_vmm::{Disk, Init, LogLevel, NetDevice, RootDisk, VmConfig, VsockPort};
-use serde_json::json;
 
-use crate::console::{self, Capture};
-use crate::session::{self, ExecResult, Outcome, Session};
-use crate::spec::{EgressSpec, Spec};
-use crate::{AGENT_SOCKET, CONSOLE_LOG, CONSOLE_PIPE, EXIT_FAILED, REPORT, print_console_tail};
+use crate::spec::Spec;
+use crate::{AGENT_SOCKET, CONSOLE_PIPE, ENTER_MARK};
 
-/// Locally administered addresses. Nothing outside this process sees them.
-const GATEWAY_MAC: [u8; 6] = [0x02, 0x45, 0x4e, 0x43, 0x4c, 0x01];
+/// Names the descriptor of the lifeline's read end. Always set.
+pub const LIFELINE_ENV: &str = "ENCLO_VM_LIFELINE_FD";
+/// Names the descriptor of the VM's end of the network link. Set when the
+/// spec has a network.
+pub const NET_ENV: &str = "ENCLO_VM_NET_FD";
+
+/// A locally administered address. Nothing outside the two processes of
+/// this sandbox sees it.
 const GUEST_MAC: [u8; 6] = [0x02, 0x45, 0x4e, 0x43, 0x4c, 0x02];
 
-const DNS_PORT: u16 = 53;
+/// What this process exits with when it outlived its supervisor and the
+/// guest did not stop.
+const EXIT_ORPHANED: i32 = 71;
 
-/// How long the agent gets to sync and unmount before the shim gives up,
-/// on top of the grace it gives the guest's processes.
-const POWEROFF_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long the guest's processes get between SIGTERM and SIGKILL when a
-/// run ends. A run that ended normally has left at most background
-/// processes, and most of them go at once.
-const POWEROFF_GRACE_MS: u32 = 5000;
-/// How long libkrun gets to end the process once the guest was told to stop.
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
-const EXIT_GUEST_DID_NOT_STOP: i32 = 70;
-
-/// Set just before the VM is entered, read by the session thread.
-static VM_ENTER: OnceLock<Instant> = OnceLock::new();
+/// What `vm` says when it was not started the way the supervisor starts it.
+const NOT_BY_HAND: &str = "enclo-shim vm is started by enclo-shim run or serve";
 
 fn log_level() -> LogLevel {
     match env::var("ENCLO_KRUN_LOG").as_deref() {
@@ -53,58 +60,189 @@ fn log_level() -> LogLevel {
     }
 }
 
+/// The descriptors the supervisor left open for this process.
+#[derive(Debug)]
+pub struct Inherited {
+    lifeline: OwnedFd,
+    net: Option<OwnedFd>,
+}
+
+impl Inherited {
+    /// Takes the descriptors the environment names. The error is a usage
+    /// error: this process was started by something other than the
+    /// supervisor, and must not boot a VM that nothing looks after.
+    pub fn from_env() -> Result<Inherited, String> {
+        let var = |name| env::var(name).ok();
+        Inherited::named(var(LIFELINE_ENV).as_deref(), var(NET_ENV).as_deref())
+    }
+
+    fn named(lifeline: Option<&str>, net: Option<&str>) -> Result<Inherited, String> {
+        let Some(lifeline) = lifeline else {
+            return Err(NOT_BY_HAND.to_owned());
+        };
+        let lifeline = descriptor(LIFELINE_ENV, lifeline, libc::S_IFIFO, "a pipe")?;
+        let net = net
+            .map(|net| descriptor(NET_ENV, net, libc::S_IFSOCK, "a socket"))
+            .transpose()?;
+        Ok(Inherited { lifeline, net })
+    }
+}
+
+/// Takes over the descriptor that `value` numbers, once it is known to be
+/// open and of the kind the supervisor passes under that name.
+fn descriptor(
+    name: &str,
+    value: &str,
+    kind: libc::mode_t,
+    kind_name: &str,
+) -> Result<OwnedFd, String> {
+    let refuse = |why: &str| format!("{NOT_BY_HAND}: {name} is {value:?}, {why}");
+    // The first three are the standard streams, whatever a caller says.
+    let fd = match value.parse::<RawFd>() {
+        Ok(fd) if fd >= 3 => fd,
+        _ => return Err(refuse("which is not a descriptor it could have been given")),
+    };
+    // SAFETY: `stat` is a plain C struct that fstat fills in, and all-zero
+    // bytes are a valid value of it.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat writes to the struct it is given and keeps no pointer.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return Err(refuse("which is not open"));
+    }
+    if stat.st_mode & libc::S_IFMT != kind {
+        return Err(refuse(&format!("which is not {kind_name}")));
+    }
+    // SAFETY: the descriptor is open, and the supervisor left it to this
+    // process for exactly this use. Nothing else here knows its number.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Runs `orphaned` on a thread of its own once the supervisor is gone.
+///
+/// The supervisor holds the write end of the pipe and never writes to it, so
+/// a read returns only when every copy of that end is closed, which is when
+/// the supervisor has died.
+fn watch_lifeline(pipe: OwnedFd, orphaned: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    thread::Builder::new()
+        .name("lifeline".to_owned())
+        .spawn(move || {
+            let mut pipe = File::from(pipe);
+            let mut scratch = [0u8; 16];
+            loop {
+                match pipe.read(&mut scratch) {
+                    // Not written to. Were it ever, the bytes mean nothing.
+                    Ok(n) if n > 0 => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    // The end of the pipe, or a pipe that cannot be read
+                    // and so can never report it.
+                    _ => break,
+                }
+            }
+            orphaned();
+        })
+        .map(drop)
+}
+
+/// Opens the console pipe for reading, without ever waiting for a writer.
+///
+/// The supervisor reads the console. This second reader reads nothing while
+/// the supervisor lives, and is there for when it dies: a pipe that has lost
+/// its last reader fails every write, libkrun's console device then stops
+/// taking what the guest prints, and a guest whose kernel or agent prints
+/// one line on its way down never gets there. Measured on macOS with
+/// libkrun 1.19.8: without this the guest hung with its disk mounted, and
+/// with it the guest was gone a tenth of a second after the supervisor.
+fn console_of_last_resort() -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(CONSOLE_PIPE)
+}
+
+/// Reads the console and drops what it reads, for `grace`.
+///
+/// This is the time an orphaned guest gets to stop by itself. The agent has
+/// lost its connection and is unmounting, and libkrun ends this process when
+/// the guest is down, usually within a second. A guest that is still up
+/// when this returns is stuck, and nothing is left that could stop it in an
+/// orderly way.
+fn drain(console: &mut File, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    let mut scratch = vec![0u8; 64 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let mut pollfd = libc::pollfd {
+            fd: console.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = left.as_millis().clamp(1, 1000) as i32;
+        // SAFETY: `pollfd` is one valid entry and the count says so.
+        if unsafe { libc::poll(&mut pollfd, 1, millis) } <= 0 {
+            continue;
+        }
+        match console.read(&mut scratch) {
+            Ok(n) if n > 0 => {}
+            // Nothing to read after all, or no writer at the moment. Not a
+            // reason to spin: a pipe without a writer is always readable.
+            _ => thread::sleep(Duration::from_millis(10).min(left)),
+        }
+    }
+}
+
+/// Makes this process deaf to the signals that ask a process to stop.
+///
+/// They are the supervisor's to act on. A terminal sends them to both
+/// processes at once, and a VM that died of one would take the guest down
+/// with the disk mounted, just as the supervisor starts a clean power-off.
+fn ignore_stop_signals() {
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        // SAFETY: SIG_IGN is a valid disposition and no handler is involved.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+}
+
 /// Boots the VM described by the spec. Returns only on failure.
-pub fn run(start: Instant, spec_path: &Path) -> Result<Infallible> {
+pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<Infallible> {
     let spec = Spec::load(spec_path)?;
 
-    fs::create_dir_all(&spec.run_dir)
-        .with_context(|| format!("creating {}", spec.run_dir.display()))?;
     // Everything in the run directory is addressed by a relative name from
-    // here on. That keeps the agent socket's path short: Unix socket paths
-    // are limited to about a hundred bytes, and a run directory can be deep.
+    // here on, as the supervisor does. That keeps the agent socket's path
+    // short: Unix socket paths are limited to about a hundred bytes, and a
+    // run directory can be deep.
     env::set_current_dir(&spec.run_dir)
         .with_context(|| format!("entering {}", spec.run_dir.display()))?;
 
-    // The agent dials out as soon as it starts, so the socket has to be
-    // listening before the guest boots.
-    match fs::remove_file(AGENT_SOCKET) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("removing a stale agent socket"),
-    }
-    let listener = UnixListener::bind(AGENT_SOCKET).context("binding the agent socket")?;
+    ignore_stop_signals();
+    let mut console = console_of_last_resort().context("opening the guest console")?;
+    watch_lifeline(inherited.lifeline, move || {
+        drain(&mut console, orphan);
+        // Not `eprintln`, which panics when stderr is a pipe whose reader
+        // died with the supervisor, and the exit below must be reached.
+        let _ = writeln!(
+            io::stderr(),
+            "enclo-shim: the supervisor is gone and the guest did not stop within {}s, so the \
+             VM is ended as it is",
+            orphan.as_secs()
+        );
+        // SAFETY: `_exit` takes no pointers. It is what libkrun itself ends
+        // this process with, and nothing here needs to run first.
+        unsafe { libc::_exit(EXIT_ORPHANED) }
+    })
+    .context("starting the lifeline thread")?;
 
-    // A wrong path fails here, with no guest booted and no disk mounted.
-    session::check_output_files(&spec)?;
-    // libkrun writes the console to the pipe, and the capture keeps the end
-    // of it in the log. See `console.rs` for why it is not a plain file.
-    let capture = console::capture(Path::new(CONSOLE_PIPE), Path::new(CONSOLE_LOG))
-        .context("setting up the guest console")?;
-
-    let mut net_device = None;
-    let mut stack = None;
-    if let Some(net) = &spec.network {
-        let (vmm_end, stack_end) = enclo_net::vm_socket_pair().context("creating the net link")?;
-        let config = StackConfig {
-            gateway: net.gateway,
-            prefix_len: net.prefix_len,
-            gateway_mac: GATEWAY_MAC,
-            dns_upstream: net
-                .dns_upstream
-                .iter()
-                .map(|&ip| SocketAddrV4::new(ip, DNS_PORT))
-                .collect(),
-            egress: match net.egress {
-                EgressSpec::Public => Egress::Public,
-                EgressSpec::Open => Egress::Open,
-            },
-        };
-        stack = Some(enclo_net::spawn(config, stack_end).context("starting the network stack")?);
-        net_device = Some(NetDevice {
-            socket: vmm_end,
+    let net = match (&spec.network, inherited.net) {
+        (Some(_), Some(socket)) => Some(NetDevice {
+            socket,
             mac: GUEST_MAC,
-        });
-    }
+        }),
+        (None, None) => None,
+        (Some(_), None) => bail!("the spec has a network and {NET_ENV} names no link for it"),
+        (None, Some(_)) => bail!("{NET_ENV} names a link and the spec has no network"),
+    };
 
     let config = VmConfig {
         vcpus: spec.vcpus,
@@ -139,31 +277,24 @@ pub fn run(start: Instant, spec_path: &Path) -> Result<Infallible> {
             args: Vec::new(),
             env: Vec::new(),
         },
-        net: net_device,
+        net,
+        // libkrun connects to the socket when the guest first dials the
+        // port. The supervisor is listening on it already.
         vsock_ports: vec![VsockPort {
             port: AGENT_PORT,
             socket_path: AGENT_SOCKET.into(),
         }],
+        // The supervisor made this pipe and drains it.
         console_log: CONSOLE_PIPE.into(),
         log_level: log_level(),
     };
 
-    let spec_path = spec_path.to_owned();
-    thread::Builder::new()
-        .name("agent-session".to_owned())
-        .spawn(move || {
-            drive(
-                start,
-                &listener,
-                &spec,
-                &spec_path,
-                stack.as_ref(),
-                &capture,
-            )
-        })
-        .context("starting the session thread")?;
-
-    VM_ENTER.get_or_init(Instant::now);
+    // For the report's boot figures, which the supervisor writes: it cannot
+    // see the moment this process hands itself to libkrun. A mark that
+    // cannot be written costs one figure and is no reason not to boot.
+    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        let _ = fs::write(ENTER_MARK, now.as_nanos().to_string());
+    }
     let err = match enclo_vmm::enter(config) {
         Ok(never) => match never {},
         Err(err) => err,
@@ -181,251 +312,112 @@ pub fn run(start: Instant, spec_path: &Path) -> Result<Infallible> {
     Err(anyhow::Error::new(err).context(format!("the VM did not start{hint}")))
 }
 
-/// Runs the session to completion on its own thread. It never returns: every
-/// path ends the process, because the main thread belongs to libkrun.
-fn drive(
-    start: Instant,
-    listener: &UnixListener,
-    spec: &Spec,
-    spec_path: &Path,
-    stack: Option<&enclo_net::Handle>,
-    console: &Capture,
-) -> ! {
-    match session(start, listener, spec, spec_path, stack) {
-        Ok(true) => {
-            // The agent stops the guest when it sees the connection close,
-            // and libkrun then ends this process with status 0. If that does
-            // not happen, say so instead of hanging.
-            thread::sleep(STOP_TIMEOUT);
-            eprintln!(
-                "enclo-shim: the guest did not stop within {}s of poweroff",
-                STOP_TIMEOUT.as_secs()
-            );
-            std::process::exit(EXIT_GUEST_DID_NOT_STOP);
-        }
-        Ok(false) => std::process::exit(i32::from(EXIT_FAILED)),
-        Err(err) => {
-            eprintln!("enclo-shim: {err:#}");
-            console.settle();
-            print_console_tail(Path::new(CONSOLE_LOG));
-            std::process::exit(i32::from(EXIT_FAILED));
-        }
-    }
-}
-
-/// Returns whether every command exited with status zero.
-///
-/// Every run ends with a power-off, a run that timed out included: the
-/// command was ended in the guest, so the agent is free to unmount. By the
-/// time this returns the report is written, and after a clean power-off the
-/// session is closed.
-fn session(
-    start: Instant,
-    listener: &UnixListener,
-    spec: &Spec,
-    spec_path: &Path,
-    stack: Option<&enclo_net::Handle>,
-) -> Result<bool> {
-    let mut session = Session::establish(listener, spec)?;
-
-    let mut results = Vec::new();
-    let mut timed_out = false;
-    let mut pending = spec.exec.iter().enumerate();
-    for (index, exec) in pending.by_ref() {
-        // Stream zero is control, so execs count from one.
-        let result = session.exec(index as u32 + 1, exec, spec.output_limit_bytes)?;
-        match (result.outcome, result.code) {
-            (Outcome::TimedOut, _) => eprintln!(
-                "enclo-shim: {:?} timed out after {}s",
-                result.argv, exec.timeout_secs
-            ),
-            (Outcome::Signaled, _) => eprintln!(
-                "enclo-shim: {:?} was killed by signal {}",
-                result.argv, result.signal
-            ),
-            (_, Some(code)) if code != 0 => {
-                eprintln!("enclo-shim: {:?} exited with status {code}", result.argv);
-            }
-            _ => {}
-        }
-        timed_out = result.outcome == Outcome::TimedOut;
-        let stop = timed_out || (spec.stop_on_failure && !result.succeeded());
-        results.push(result);
-        if stop {
-            break;
-        }
-    }
-    // Whatever is left was never started. Each still gets its entry, so the
-    // report has one per command of the spec, in the spec's order.
-    results.extend(pending.map(|(_, exec)| ExecResult::not_run(exec)));
-    let all_ok = results.iter().all(ExecResult::succeeded);
-    let net = stack.map(|s| s.stats());
-
-    let patience = POWEROFF_TIMEOUT + Duration::from_millis(u64::from(POWEROFF_GRACE_MS));
-    let shutdown = match session.poweroff(POWEROFF_GRACE_MS, patience) {
-        Ok(bye) => {
-            if !bye.detail.is_empty() {
-                eprintln!(
-                    "enclo-shim: the guest reported while shutting down: {}",
-                    session::printable(&bye.detail)
-                );
-            }
-            shutdown_name(&bye)
-        }
-        // A command that would not end, an agent that stopped answering,
-        // or one that took only part of a frame before the command's time
-        // was up, which the session refuses to send anything after. The
-        // commands' own results are known and are worth more than this
-        // failure, so the report is written before the caller ends the
-        // process, and with it the VM, disk mounted.
-        Err(err) if timed_out => {
-            eprintln!("enclo-shim: {err:#}");
-            "killed"
-        }
-        Err(err) => return Err(err),
-    };
-    let run = Run {
-        start,
-        spec_path,
-        session: &session,
-    };
-    publish(&report(&run, &results, net, all_ok, shutdown))?;
-
-    // Dropping the session closes the connection, which is the agent's cue
-    // to stop the guest.
-    drop(session);
-    Ok(all_ok)
-}
-
-/// The word the report has for how the guest's disk was left.
-fn shutdown_name(bye: &Bye) -> &'static str {
-    if bye.clean { "clean" } else { "unclean" }
-}
-
-/// Writes the report whole or not at all, since the supervisor reads it as
-/// the verdict: a temporary file first, then a rename over the real name.
-fn publish(report: &serde_json::Value) -> Result<()> {
-    let partial = format!("{REPORT}.tmp");
-    fs::write(&partial, format!("{report:#}\n")).context("writing the report")?;
-    fs::rename(&partial, REPORT).context("publishing the report")?;
-    summarize(report);
-    std::io::stdout().flush().ok();
-    Ok(())
-}
-
-fn millis(duration: Duration) -> f64 {
-    (duration.as_secs_f64() * 1e5).round() / 100.0
-}
-
-/// What a report says about the run as a whole.
-struct Run<'a> {
-    start: Instant,
-    spec_path: &'a Path,
-    session: &'a Session,
-}
-
-fn report(
-    run: &Run,
-    results: &[ExecResult],
-    net: Option<StatsSnapshot>,
-    all_ok: bool,
-    shutdown: &str,
-) -> serde_json::Value {
-    let (start, session) = (run.start, run.session);
-    let vm_enter = *VM_ENTER.get().unwrap_or(&start);
-    let marks = &session.marks;
-    let (hello, ready) = (&session.hello, &session.ready);
-    let guest_ms = |from: u64, to: u64| millis(Duration::from_nanos(to.saturating_sub(from)));
-
-    json!({
-        "result": if all_ok { "ok" } else { "failed" },
-        // The spec this run was started with, as it was named on the command
-        // line. A run directory is reused, and this is how a reader tells
-        // that a report belongs to the run it is asking about.
-        "spec": run.spec_path,
-        // "clean" when the agent unmounted the writable disk, "unclean"
-        // when it said it could not, and "killed" when it never answered
-        // and the VM was ended as it was.
-        "shutdown": shutdown,
-        "boot_ms": {
-            // Host clock, from the first line of this process's main.
-            "shim_start_to_vm_enter": millis(vm_enter - start),
-            "shim_start_to_agent_connect": millis(marks.agent_connected - start),
-            "shim_start_to_hello": millis(marks.hello - start),
-            "shim_start_to_ready": millis(marks.ready - start),
-            // Guest clock, from the moment the guest kernel started.
-            "guest_kernel_to_agent_main": guest_ms(0, hello.agent_start_boot_ns),
-            "guest_agent_main_to_hello": guest_ms(hello.agent_start_boot_ns, hello.hello_boot_ns),
-            "guest_mount_root": guest_ms(ready.configure_boot_ns, ready.root_mounted_boot_ns),
-            "guest_network": guest_ms(ready.root_mounted_boot_ns, ready.network_up_boot_ns),
-        },
-        "guest": {
-            "kernel_release": ready.kernel_release,
-            "agent_pid": ready.pid,
-            "agent_version": hello.agent_version,
-            "filesystems": ready.filesystems,
-        },
-        "exec": results.iter().map(|r| json!({
-            "argv": r.argv,
-            // One of exited, signaled, timed_out and not_run. `code` is
-            // null for the last two, which have no exit code.
-            "status": r.outcome.name(),
-            "code": r.code,
-            "signal": r.signal,
-            "guest_ms": millis(r.guest_duration),
-            "host_ms": millis(r.host_duration),
-            "stdout_bytes": r.stdout_bytes,
-            "stderr_bytes": r.stderr_bytes,
-            "stdout_truncated": r.stdout_truncated,
-            "stderr_truncated": r.stderr_truncated,
-        })).collect::<Vec<_>>(),
-        "net": net.map(|n| json!({
-            "frames_from_guest": n.frames_from_guest,
-            "frames_to_guest": n.frames_to_guest,
-            "bytes_from_guest": n.bytes_from_guest,
-            "bytes_to_guest": n.bytes_to_guest,
-            "tcp_accepted": n.tcp_accepted,
-            "tcp_denied": n.tcp_denied,
-            "tcp_dial_failed": n.tcp_dial_failed,
-            "tcp_bytes_up": n.tcp_bytes_up,
-            "tcp_bytes_down": n.tcp_bytes_down,
-            "dns_queries": n.dns_queries,
-            "dns_answers": n.dns_answers,
-            "dns_dropped": n.dns_dropped,
-        })),
-    })
-}
-
-fn summarize(report: &serde_json::Value) {
-    let boot = &report["boot_ms"];
-    eprintln!(
-        "enclo-shim: {} ms to hello, {} ms to ready, guest kernel to agent {} ms, result {}",
-        boot["shim_start_to_hello"],
-        boot["shim_start_to_ready"],
-        boot["guest_kernel_to_agent_main"],
-        report["result"].as_str().unwrap_or("?"),
-    );
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::channel;
+
     use super::*;
+    use crate::session::pipe;
 
     #[test]
-    fn the_report_says_unclean_when_the_agent_could_not_unmount() {
-        let clean = Bye {
-            clean: true,
-            detail: String::new(),
-        };
-        assert_eq!(shutdown_name(&clean), "clean");
-        // Made read-only is clean too, and the agent says so in `clean`.
-        let unclean = Bye {
-            clean: false,
-            detail: "umount /run/enclo/rw: Device or resource busy".to_owned(),
-        };
-        assert_eq!(shutdown_name(&unclean), "unclean");
-        // A bye from an agent of 0.1.0 has no fields. It cannot be taken
-        // for a clean one, though this shim never gets that far with it.
-        assert_eq!(shutdown_name(&Bye::default()), "unclean");
+    fn vm_refuses_to_start_without_a_lifeline() {
+        let err = Inherited::named(None, None).unwrap_err();
+        assert_eq!(err, "enclo-shim vm is started by enclo-shim run or serve");
+        // A link for the network is not a lifeline.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let socket = OwnedFd::from(socket).into_raw_fd().to_string();
+        let err = Inherited::named(None, Some(&socket)).unwrap_err();
+        assert_eq!(err, "enclo-shim vm is started by enclo-shim run or serve");
+    }
+
+    #[test]
+    fn vm_takes_only_descriptors_of_the_kind_the_supervisor_passes() {
+        for bad in ["", "abc", "-1", "0", "2", "3x"] {
+            let err = Inherited::named(Some(bad), None).unwrap_err();
+            assert!(
+                err.contains("is not a descriptor it could have been"),
+                "{err}"
+            );
+            assert!(err.starts_with(NOT_BY_HAND), "{err}");
+        }
+        // A number nothing is open under.
+        let err = Inherited::named(Some("1000000"), None).unwrap_err();
+        assert!(
+            err.contains("ENCLO_VM_LIFELINE_FD is \"1000000\", which is not open"),
+            "{err}"
+        );
+
+        // A socket where the pipe belongs, and a pipe where the socket does.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let socket = OwnedFd::from(socket);
+        let number = socket.as_raw_fd().to_string();
+        let err = Inherited::named(Some(&number), None).unwrap_err();
+        assert!(err.contains("which is not a pipe"), "{err}");
+        let (read, _write) = pipe().unwrap();
+        let lifeline = read.into_raw_fd().to_string();
+        let (other, _other_write) = pipe().unwrap();
+        let wrong = other.as_raw_fd().to_string();
+        let err = Inherited::named(Some(&lifeline), Some(&wrong)).unwrap_err();
+        assert!(
+            err.contains("ENCLO_VM_NET_FD") && err.contains("which is not a socket"),
+            "{err}"
+        );
+
+        // The pair the supervisor does pass. Each number is given away, as
+        // an exec gives it to the child, and `named` owns it from there.
+        let (read, _write) = pipe().unwrap();
+        let lifeline = read.into_raw_fd().to_string();
+        let inherited = Inherited::named(Some(&lifeline), Some(&socket.into_raw_fd().to_string()))
+            .expect("a pipe and a socket were refused");
+        assert!(inherited.net.is_some());
+        let (read, _write) = pipe().unwrap();
+        let alone = Inherited::named(Some(&read.into_raw_fd().to_string()), None).unwrap();
+        assert!(alone.net.is_none());
+    }
+
+    #[test]
+    fn the_lifeline_fires_only_after_the_supervisor_is_gone_and_the_grace_has_passed() {
+        let (read, write) = pipe().unwrap();
+        // The console, with the guest's end kept by the test.
+        let (console, mut guest) = pipe().unwrap();
+        let mut console = File::from(console);
+        let (ended, end) = channel();
+        let grace = Duration::from_millis(300);
+        watch_lifeline(read, move || {
+            drain(&mut console, grace);
+            ended.send(Instant::now()).unwrap();
+        })
+        .unwrap();
+
+        // While the supervisor lives, nothing happens, however long, and
+        // nothing is taken from the console, which is the supervisor's.
+        guest_write(&mut guest, b"for the supervisor");
+        assert!(end.recv_timeout(Duration::from_millis(400)).is_err());
+
+        // The supervisor dies: the kernel closes its end of the pipe. A
+        // guest that prints far more than a pipe holds is not held up.
+        let died = Instant::now();
+        drop(write);
+        let printing = thread::spawn(move || {
+            let chunk = [b'c'; 64 * 1024];
+            for _ in 0..16 {
+                guest_write(&mut guest, &chunk);
+            }
+            Instant::now()
+        });
+        let at = end
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the lifeline never fired");
+        // Not before the guest had its time to stop by itself.
+        assert!(at - died >= grace, "fired after {:?}", at - died);
+        let printed = printing.join().unwrap();
+        assert!(printed < at, "the guest's console was not kept flowing");
+    }
+
+    fn guest_write(guest: &mut OwnedFd, data: &[u8]) {
+        let mut file = File::from(guest.try_clone().unwrap());
+        file.write_all(data).unwrap();
     }
 }

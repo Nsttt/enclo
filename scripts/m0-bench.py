@@ -272,15 +272,18 @@ def net(args):
 # each call counts once.
 SYSCALL_ENTRY = re.compile(r"^\d+\s+(\w+)\(")
 
-# The trace is cut in three at two calls the shim makes exactly once.
+# The trace is cut in three at two calls the VM process makes exactly once.
 #
-# The shim opens /dev/kvm itself just before it hands the process to libkrun.
-# That is the last moment a filter can be installed, so everything earlier is
-# start-up that no filter has to allow. It accepts the agent's connection when
-# the guest has booted, so everything later is a running sandbox, and what
-# lies between is VM setup.
+# It opens /dev/kvm itself just before it hands the process to libkrun. That
+# is the last moment a filter can be installed, so everything earlier is
+# start-up that no filter has to allow. libkrun connects to the agent socket
+# when the guest's agent dials out, which is when the guest has booted, so
+# everything later is a running sandbox, and what lies between is VM setup.
 PHASES = ("start-up", "VM setup", "running")
-PHASE_MARKS = (re.compile(r'^\d+\s+openat\([^,]+, "/dev/kvm"'), re.compile(r"^\d+\s+accept4\("))
+PHASE_MARKS = (
+    re.compile(r'^\d+\s+openat\([^,]+, "/dev/kvm"'),
+    re.compile(r'^\d+\s+connect\(\d+, \{sa_family=AF_UNIX, sun_path="agent\.sock"'),
+)
 
 
 def syscalls(_args):
@@ -297,14 +300,18 @@ def syscalls(_args):
     )
     trace = BENCH / "strace.txt"
     summary = BENCH / "strace-summary.txt"
-    # `vm` is the process that becomes the VMM. `run` is only its supervisor.
+    # `vm` is the process that becomes the VMM, and the one a filter is for.
+    # `run` is its supervisor, which holds the session and the network stack,
+    # so only the VM process is traced: the supervisor puts strace in front
+    # of its command line.
     #
     # This reads the full trace, not the table `strace -c` prints. That table
     # counts a call when it returns, and the calls a filter most needs to
     # know about never do: `exit_group`, which is how libkrun ends the
     # process, and whatever each thread was blocked in at that moment.
     result = subprocess.run(
-        ["strace", "-f", "-qq", "-s", "64", "-o", str(trace), str(SHIM), "vm", str(spec)],
+        [str(SHIM), "run", str(spec)],
+        env={**os.environ, "ENCLO_SHIM_VM_PREFIX": f"strace -f -qq -s 64 -o {trace}"},
         check=False,
     )
     report = BENCH / "run" / "report.json"
@@ -353,24 +360,32 @@ def mem(args):
     clone_upper()
     # The guest sleeps past the sample, so the sample sees it idle.
     spec = write_spec([{"argv": ["sleep", str(args.seconds + 3)]}], memory_mib=args.memory)
-    vm = subprocess.Popen(
-        [str(SHIM), "vm", str(spec)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    # The supervisor starts the VM process as its child, and that child is
+    # the one whose memory is the guest's.
+    run = subprocess.Popen(
+        [str(SHIM), "run", str(spec)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
     try:
         time.sleep(args.seconds)
-        if vm.poll() is not None:
-            die(f"the VM process ended early with status {vm.returncode}")
+        if run.poll() is not None:
+            die(f"the supervisor ended early with status {run.returncode}")
+        children = subprocess.run(
+            ["pgrep", "-P", str(run.pid)], stdout=subprocess.PIPE, text=True, check=False
+        ).stdout.split()
+        if len(children) != 1:
+            die(f"expected one VM process under the supervisor, found {len(children)}")
+        vm_pid = int(children[0])
         mappings = []
-        for line in Path(f"/proc/{vm.pid}/smaps").read_text().splitlines():
+        for line in Path(f"/proc/{vm_pid}/smaps").read_text().splitlines():
             header = re.match(r"^([0-9a-f]+)-([0-9a-f]+) \S+ \S+ \S+ \S+\s*(.*)$", line)
             if header:
                 size = int(header.group(2), 16) - int(header.group(1), 16)
                 mappings.append({"size": size, "name": header.group(3), "rss": 0})
             elif line.startswith("Rss:"):
                 mappings[-1]["rss"] = int(line.split()[1]) * 1024
-        threads = len(list(Path(f"/proc/{vm.pid}/task").iterdir()))
+        threads = len(list(Path(f"/proc/{vm_pid}/task").iterdir()))
     finally:
-        vm.wait()
+        run.wait()
 
     # The guest's memory is anonymous and far larger than anything else the
     # process maps without a name: libkrun reserves the guest's size plus a

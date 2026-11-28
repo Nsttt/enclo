@@ -7,18 +7,20 @@
 #
 # Run `make guest shim` first. Needs network access for the last step.
 #
-# It runs the milestone 0 `enclo-shim vm` three ways and prints what happened:
+# It runs `enclo-shim run`, which starts the VM process as its child, with
+# that one process under the profile, and prints what happened:
 #
-#   1. Under the profile with no rule for IP sockets. The guest must boot and
-#      run commands. Its one network command must fail, because in milestone 0
-#      the VM process still holds the network stack.
-#   2. Under the same profile plus IP sockets. The whole run must pass.
-#   3. A plain `ls` of the home directory under the first profile. It must be
+#   1. Under the profile, which has no rule for IP sockets. The guest must
+#      boot, run commands and reach a public URL. The network stack runs in
+#      the supervisor, outside the profile, and the VM process only passes
+#      frames to it over a socket it was given.
+#   2. A plain `ls` of the home directory under the same profile. It must be
 #      refused.
 #
-# The profile is applied with `sandbox-exec`, which Apple has deprecated. The
-# shipped shim would apply its profile itself, before it loads libkrun. This
-# script only answers whether the boot works under such a profile.
+# The profile is applied with `sandbox-exec`, which Apple has deprecated, and
+# put in front of the VM process's command line through ENCLO_SHIM_VM_PREFIX.
+# The shipped shim would apply its profile itself, before it loads libkrun.
+# This script only answers whether the boot works under such a profile.
 
 set -euo pipefail
 
@@ -84,11 +86,6 @@ cat >"$work/vm.sb" <<EOF
 EOF
 {
     cat "$work/vm.sb"
-    echo '(allow network-bind network-inbound (local ip))'
-    echo '(allow network-outbound (remote ip))'
-} >"$work/vm-with-ip.sb"
-{
-    cat "$work/vm.sb"
     echo '(allow process-exec (literal "/bin/ls"))'
 } >"$work/probe.sb"
 
@@ -110,7 +107,10 @@ boot() {
     mkdir "$work/run"
     cp -c "$out/upper-template.ext4" "$work/upper.ext4" 2>/dev/null ||
         cp "$out/upper-template.ext4" "$work/upper.ext4"
-    sandbox-exec -f "$1" "$shim" vm "$work/spec.json" >"$work/stdout" 2>"$work/stderr" || true
+    # The supervisor stays outside the profile. The prefix is split at white
+    # space, which the temporary directory's path has none of.
+    ENCLO_SHIM_VM_PREFIX="sandbox-exec -f $1" "$shim" run "$work/spec.json" \
+        >"$work/stdout" 2>"$work/stderr" || true
     grep -h 'ms to hello' "$work/stderr" | sed 's/^/  /' || true
 }
 
@@ -120,16 +120,12 @@ echo "==> 1. deny by default, no IP sockets"
 boot "$work/vm.sb"
 check "the guest booted and ran a command" grep -q '^Linux enclo ' "$work/stdout"
 check "the guest wrote to its disk" grep -qx 'written' "$work/stdout"
-check "the guest's network command failed" grep -q 'wget' "$work/stderr"
-check "nothing was fetched" sh -c "! grep -qi 'Example Domain' '$work/stdout'"
-
-echo "==> 2. the same profile plus IP sockets"
-boot "$work/vm-with-ip.sb"
-check "the guest booted and ran a command" grep -q '^Linux enclo ' "$work/stdout"
-check "a public URL was fetched" grep -qi '<title>Example Domain</title>' "$work/stdout"
+check "a public URL was fetched through the supervisor's stack" \
+    grep -qi '<title>Example Domain</title>' "$work/stdout"
 check "the report says every command succeeded" grep -q '"result": "ok"' "$work/run/report.json"
+check "and that the guest shut down cleanly" grep -q '"shutdown": "clean"' "$work/run/report.json"
 
-echo "==> 3. the home directory under the first profile"
+echo "==> 2. the home directory under the same profile"
 check "listing $HOME is refused" sh -c "! sandbox-exec -f '$work/probe.sb' /bin/ls '$HOME'"
 
 if [ "$failed" -ne 0 ]; then

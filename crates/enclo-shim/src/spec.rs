@@ -40,9 +40,9 @@ pub struct Spec {
     /// Commands to run in order once the guest is ready.
     #[serde(default)]
     pub exec: Vec<ExecSpec>,
-    /// How long to wait for the agent to report ready.
-    #[serde(default = "default_boot_timeout_secs")]
-    pub boot_timeout_secs: u64,
+    /// How long to wait for the agent to report ready. Absent means the
+    /// supervisor's own deadline, which is 30 seconds.
+    pub boot_timeout_secs: Option<u64>,
     /// The most bytes kept from each of a command's two output streams.
     /// Past it the shim stops writing and keeps counting, and the report
     /// says the stream was cut. Absent means no limit.
@@ -111,10 +111,6 @@ fn default_run_dir() -> PathBuf {
 
 fn default_hostname() -> String {
     "enclo".to_owned()
-}
-
-fn default_boot_timeout_secs() -> u64 {
-    30
 }
 
 fn default_exec_timeout_secs() -> u64 {
