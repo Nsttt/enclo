@@ -265,6 +265,22 @@ def wait_printed(home, marker, patience):
     return False
 
 
+def exec_printing(home, sandbox, marker, patience):
+    """The number of the exec in a sandbox whose stdout holds this line."""
+    line = marker.encode() + b"\n"
+    deadline = time.monotonic() + patience
+    while time.monotonic() < deadline:
+        for path in glob.glob(os.path.join(home, "sandboxes", sandbox, "execs", "*", "stdout")):
+            try:
+                with open(path, "rb") as handle:
+                    if line in handle.read(65536):
+                        return int(os.path.basename(os.path.dirname(path)))
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.05)
+    return None
+
+
 def vm_pid(home, sandbox):
     """The process id of a sandbox's supervisor, from its vm.json."""
     try:
@@ -484,8 +500,8 @@ def run_checks(tmp, home, enclo, env, start):
     same("ping answers with an empty result", server.request("ping")["result"], {})
 
     tools = server.request("tools/list")["result"]["tools"]
-    same("tools/list names the seven tools", [tool["name"] for tool in tools],
-         ["run", "create", "write_file", "read_file", "list", "remove", "stop"])
+    same("tools/list names the eight tools", [tool["name"] for tool in tools],
+         ["run", "create", "write_file", "read_file", "list", "remove", "stop", "shutdown"])
     sizes = tools[1]["inputSchema"]["properties"]
     check("the create schema states the largest sandbox this machine takes",
           isinstance(sizes["cpus"].get("maximum"), int) and sizes["cpus"]["maximum"] >= 1
@@ -566,7 +582,7 @@ def run_checks(tmp, home, enclo, env, start):
     unsized = start(ENCLO_MEMORY_MIB="lots")
     unsized.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
     check("with a default that is not a number the server still lists its tools",
-          len(unsized.request("tools/list")["result"]["tools"]) == 7)
+          len(unsized.request("tools/list")["result"]["tools"]) == 8)
     for tool, arguments in [("run", {"command": "true"}), ("create", {})]:
         holds(f"and {tool} fails by the name of the variable",
               unsized.refusal(tool, arguments),
@@ -637,6 +653,7 @@ def run_checks(tmp, home, enclo, env, start):
         ("write_file", {"sandbox": "current", "path": "/root/precious.txt", "content": "gone"}),
         ("create", {"from": "current"}),
         ("stop", {"sandbox": "current"}),
+        ("shutdown", {"sandbox": "current"}),
         ("remove", {"sandbox": "current"}),
         ("remove", {"sandbox": "current", "force": True}),
     ]:
@@ -812,8 +829,8 @@ def run_checks(tmp, home, enclo, env, start):
     supervisor = vm_pid(home, session)
     started = time.monotonic()
     text = server.text("stop", {})
-    holds("stop ends it", text, rf"^sandbox {session}: stopped exec \d+\.")
-    holds("and says the sandbox is still running", text, r"The sandbox is still running")
+    holds("stop ends it", text, rf"^Stopped exec \d+ in {session}")
+    holds("and says the sandbox is still running", text, r"; the sandbox is still running\.")
     blocks, is_error = server.finish_call(stuck, timeout=10)
     took = time.monotonic() - started
     check(f"the call that was waiting on it returns {took:.1f}s later and says it was stopped",
@@ -829,6 +846,60 @@ def run_checks(tmp, home, enclo, env, start):
           f"{took:.2f}s, pid {supervisor} then {vm_pid(home, session)}")
     holds("stop with nothing running says so and is not an error",
           server.text("stop", {}), rf"sandbox {session} is not running a command")
+
+    print("==> stop one of two, a server across calls, and shutdown")
+    first_call = server.start_call("run", {"command": "echo first-of-two; sleep 300"})
+    other_call = server.start_call(
+        "run", {"command": "echo second-of-two; sleep 4; echo second-done"})
+    first_exec = exec_printing(home, session, "first-of-two", patience)
+    check("two long runs run at once in the session's sandbox",
+          first_exec is not None and wait_printed(home, "second-of-two", patience)
+          and not server.answered(first_call) and not server.answered(other_call))
+    text = server.text("stop", {"exec_id": first_exec})
+    holds("stop with an exec_id ends that one", text,
+          rf"^Stopped exec {first_exec} in {session}; the sandbox is still running\.")
+    blocks, is_error = server.finish_call(first_call, timeout=15)
+    check("its call says it was stopped", not is_error and "stopped by a stop call" in blocks[0],
+          blocks[0][:300])
+    blocks, is_error = server.finish_call(other_call, timeout=30)
+    check("and the other finishes by itself",
+          not is_error and "exit code 0" in blocks[0] and "second-done\n" in blocks[0],
+          blocks[0][:300])
+
+    text = server.text("run", {"command": "apk add -q busybox-extras >/dev/null 2>&1; "
+                                          "mkdir -p /srv/www && echo served > /srv/www/index.html && "
+                                          "nohup busybox-extras httpd -f -p 8080 -h /srv/www "
+                                          "> /tmp/server.log 2>&1 & echo started"})
+    holds("a server started in the background returns at once", text, r"exit code 0.*started\n")
+    text = server.text("run", {"command": "sleep 1; wget -qO- http://localhost:8080/"})
+    holds("and answers a later call", text, r"exit code 0.*stdout:\nserved\n")
+
+    supervisor = vm_pid(home, session)
+    text = server.text("shutdown", {})
+    same("shutdown powers the sandbox off", text,
+         f"Shut down {session}. Its files are kept, its processes are gone, and the next run "
+         "starts it again.")
+    same("and the sandbox is stopped", vm_pid(home, session), None)
+    holds("shutdown of a stopped sandbox says so", server.text("shutdown", {}),
+          rf"^sandbox {session} is already stopped")
+    text = server.text("run", {"command": "cat /srv/www/index.html; "
+                                          "wget -qO- -T 2 http://localhost:8080/ || echo no-server"})
+    holds("the next run boots it again, with its files and without the server", text,
+          r"stdout:\nserved\n.*no-server\n")
+    check("on a new supervisor", vm_pid(home, session) not in (None, supervisor),
+          f"{supervisor} then {vm_pid(home, session)}")
+
+    print("==> the user's own sandboxes")
+    theirs = cli("new").stdout.strip()
+    text = server.text("list", {})
+    check("list does not show a sandbox made with enclo new", theirs not in text, text)
+    holds("and counts it", text, r"other sandbox(es)? on this machine (was|were) made by the user")
+    holds("remove refuses it", server.refusal("remove", {"sandbox": theirs, "force": True}),
+          rf"sandbox {theirs} was not made by the enclo tools.*`enclo rm`")
+    holds("while run with its id works",
+          server.text("run", {"sandbox": theirs, "command": "echo handed-over"}),
+          rf"^sandbox {theirs}, exec 1: exit code 0.*handed-over\n")
+    same("and it is still there", cli("rm", "--force", theirs).returncode, 0)
 
     print("==> create and list")
     # A copy of a running sandbox comes in a later version. For now the

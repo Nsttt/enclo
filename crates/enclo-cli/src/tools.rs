@@ -1,5 +1,5 @@
 //! The tools the MCP server offers: `run`, `create`, `write_file`,
-//! `read_file`, `list`, `remove` and `stop`.
+//! `read_file`, `list`, `remove`, `stop` and `shutdown`.
 //!
 //! Each tool is a short function over the rest of the crate: `store` for the
 //! sandboxes, `exec` for commands, `transfer` for files. What this file adds
@@ -13,9 +13,14 @@
 //!   after what it has already seen,
 //! - results as text of a bounded size, each naming the sandbox it is about,
 //! - a way out of a command that should not go on, which is `stop`. It ends
-//!   the commands this server started there, and the sandbox stays up with
-//!   everything else in it. Commands run side by side, so one that runs
-//!   long holds up nothing but itself.
+//!   one command, or the commands this server started there, and the
+//!   sandbox stays up with everything else in it. Commands run side by
+//!   side, so one that runs long holds up nothing but itself. `shutdown`
+//!   powers a sandbox off, which ends its background processes too,
+//! - a scope. `list` and `remove` see only the sandboxes this server made,
+//!   labelled `mcp`. A person's own sandboxes, and those of `enclo run`,
+//!   are counted and not named, and cannot be removed from here. Every
+//!   other tool takes the id of any sandbox, so a person can hand one over.
 //!
 //! A sandbox is named by its id and by nothing else. The command line's word
 //! `current` is refused: it means the last sandbox a person made at their
@@ -461,6 +466,7 @@ impl<B: Backend> Tools<B> {
             "list" => self.list(&args),
             "remove" => self.remove(&args),
             "stop" => self.stop(&args),
+            "shutdown" => self.shutdown(&args),
             _ => return None,
         };
         Some(outcome.unwrap_or_else(|err| Reply::error(format!("{name} failed: {err:#}"))))
@@ -596,7 +602,37 @@ impl<B: Backend> Tools<B> {
         request.check()?;
 
         let (id, note) = self.target(args.text("sandbox")?)?;
+        // From what this server tracks, not from the sandbox: a call costs
+        // no request for it, and these are the commands the model knows of.
+        let others: Vec<u64> = self
+            .state()
+            .execs
+            .iter()
+            .filter(|t| t.sandbox == id && !t.finished)
+            .map(|t| t.exec)
+            .collect();
         let exec = self.start(&id, &request, deadline)?;
+        let note = match others.as_slice() {
+            [] => note,
+            others => {
+                let list: Vec<String> = others.iter().map(u64::to_string).collect();
+                let line = format!(
+                    "It runs beside {} this session started in {id} that {} still running: \
+                     exec {}.",
+                    if others.len() == 1 {
+                        "a command"
+                    } else {
+                        "commands"
+                    },
+                    if others.len() == 1 { "is" } else { "are" },
+                    list.join(", exec ")
+                );
+                Some(match note {
+                    Some(note) => format!("{note} {line}"),
+                    None => line,
+                })
+            }
+        };
         // The timeout counts from when the command starts in the guest,
         // which is a boot after now when the sandbox is stopped. Close
         // enough for "about".
@@ -1063,14 +1099,20 @@ impl<B: Backend> Tools<B> {
         })
     }
 
+    /// The sandboxes this server's tools made. A person's own are counted
+    /// and not named: what is in them is theirs.
     fn list(&self, args: &Args) -> Result<Reply> {
         args.allow(&[])?;
-        let all = self.backend.list()?;
+        let (all, others): (Vec<Info>, Vec<Info>) = self
+            .backend
+            .list()?
+            .into_iter()
+            .partition(|info| info.meta.label.as_deref() == Some(LABEL));
         let session = self.state().session.clone();
         let mut text = match all.len() {
-            0 => "There are no sandboxes.".to_owned(),
-            1 => "1 sandbox:".to_owned(),
-            n => format!("{n} sandboxes:"),
+            0 => "There are no sandboxes made by the enclo tools.".to_owned(),
+            1 => "1 sandbox made by the enclo tools:".to_owned(),
+            n => format!("{n} sandboxes made by the enclo tools:"),
         };
         let mut session_listed = false;
         for info in &all {
@@ -1100,6 +1142,15 @@ impl<B: Backend> Tools<B> {
             "\nThis session has no sandbox yet. One is created by the first call that leaves \
              `sandbox` out."
         });
+        match others.len() {
+            0 => {}
+            1 => text.push_str(
+                "\n1 other sandbox on this machine was made by the user, and is not listed.",
+            ),
+            n => text.push_str(&format!(
+                "\n{n} other sandboxes on this machine were made by the user, and are not listed."
+            )),
+        }
         Ok(Reply::text(text))
     }
 
@@ -1109,9 +1160,19 @@ impl<B: Backend> Tools<B> {
         // stands for one: what is deleted is named in full.
         let id = self.named(args.need_text("sandbox")?, "remove")?;
         let force = args.flag("force")?.unwrap_or(false);
+        let made_here =
+            self.backend.list()?.iter().any(|info| {
+                info.meta.id == id.as_str() && info.meta.label.as_deref() == Some(LABEL)
+            });
+        if !made_here {
+            bail!(
+                "sandbox {id} was not made by the enclo tools, so it is not removed from here. \
+                 The user removes it with `enclo rm`"
+            );
+        }
         self.backend.remove(&id, force).map_err(|err| {
             // The store's own message names a command line flag.
-            if force || code_of(&err) != Code::Conflict {
+            if force || code_of(&err) != Code::Conflict || is_retry(&err) {
                 return err;
             }
             anyhow!(
@@ -1133,59 +1194,105 @@ impl<B: Backend> Tools<B> {
         Ok(Reply::text(text))
     }
 
-    /// Ends the commands this server started in a sandbox and has not seen
-    /// end. The sandbox stays up, with its files, its other commands and
-    /// its background processes.
-    fn stop(&self, args: &Args) -> Result<Reply> {
-        args.allow(&["sandbox"])?;
-        let id = match args.text("sandbox")? {
-            Some(text) => self.named(text, "sandbox")?,
+    /// The sandbox a call that may leave `sandbox` out is about, without
+    /// creating one: `what` says what there would be nothing of.
+    fn existing(&self, args: &Args, what: &str) -> Result<SandboxId> {
+        match args.text("sandbox")? {
+            Some(text) => self.named(text, "sandbox"),
             None => self.state().session.clone().ok_or_else(|| {
                 anyhow!(
-                    "this session has no sandbox yet, so it has no command to stop. Pass \
-                     `sandbox` to stop a command in another one"
+                    "this session has no sandbox yet, so it has {what}. Pass `sandbox` to \
+                     name another one"
                 )
-            })?,
-        };
+            }),
+        }
+    }
+
+    /// Ends one command, or the commands this server started in a sandbox
+    /// and has not seen end. The sandbox stays up, with its files, its
+    /// other commands and its background processes.
+    fn stop(&self, args: &Args) -> Result<Reply> {
+        args.allow(&["sandbox", "exec_id"])?;
+        let id = self.existing(args, "no command to stop")?;
+        let named = args.number("exec_id")?;
+        if named == Some(0) {
+            bail!("`exec_id` must be the number an earlier run call returned");
+        }
         // Looked up before the kill, not after it. A call that waits on the
         // same command sees it end as soon as the kill has ended it, and
         // marks it finished on its own thread.
-        let mine: Vec<u64> = self
-            .state()
-            .execs
-            .iter()
-            .filter(|t| t.sandbox == id && !t.finished)
-            .map(|tracked| tracked.exec)
-            .collect();
+        let targets: Vec<u64> = match named {
+            Some(exec) => vec![exec],
+            None => self
+                .state()
+                .execs
+                .iter()
+                .filter(|t| t.sandbox == id && !t.finished)
+                .map(|tracked| tracked.exec)
+                .collect(),
+        };
         let mut ended = Vec::new();
-        for exec in mine {
+        for exec in targets {
             ended.extend(self.backend.kill(&id, Some(exec))?);
         }
         if ended.is_empty() {
-            return Ok(Reply::text(format!(
-                "sandbox {id} is not running a command, so nothing was stopped."
-            )));
+            return Ok(Reply::text(match named {
+                Some(exec) => format!(
+                    "exec {exec} in {id} is not running, so nothing was stopped. Call run \
+                     with sandbox \"{id}\" and exec_id {exec} for how it ended."
+                ),
+                None => format!(
+                    "sandbox {id} is not running a command this session started, so nothing \
+                     was stopped."
+                ),
+            }));
         }
         ended.sort_unstable();
-        let mut text = format!("sandbox {id}: stopped ");
-        match ended.as_slice() {
-            [exec] => text.push_str(&format!(
-                "exec {exec}. Call run with sandbox \"{id}\" and exec_id {exec} for the \
-                 output it wrote before that."
-            )),
+        let text = match ended.as_slice() {
+            [exec] => format!(
+                "Stopped exec {exec} in {id}; the sandbox is still running. Call run with \
+                 sandbox \"{id}\" and exec_id {exec} for the output it wrote before that."
+            ),
             several => {
                 let list: Vec<String> = several.iter().map(u64::to_string).collect();
-                text.push_str(&format!(
-                    "execs {}. Call run with sandbox \"{id}\" and one of them as exec_id for \
-                     the output it wrote before that.",
+                format!(
+                    "Stopped execs {} in {id}; the sandbox is still running. Call run with \
+                     sandbox \"{id}\" and one of them as exec_id for the output it wrote \
+                     before that.",
                     list.join(", ")
-                ));
+                )
             }
+        };
+        Ok(Reply::text(text))
+    }
+
+    /// Powers a sandbox off: its commands and background processes end,
+    /// its disk is unmounted, and its files stay. The next run boots it.
+    fn shutdown(&self, args: &Args) -> Result<Reply> {
+        args.allow(&["sandbox"])?;
+        let id = self.existing(args, "nothing to shut down")?;
+        let stopped = self.backend.shutdown(&id)?;
+        // What it ran has ended, and the calls that wait on it will say how.
+        if !stopped.was_running {
+            return Ok(Reply::text(format!(
+                "sandbox {id} is already stopped. Its files are kept, and the next run starts \
+                 it again."
+            )));
         }
-        text.push_str(
-            " The sandbox is still running, with its files, its other commands and its \
-             background processes.",
+        let mut text = format!(
+            "Shut down {id}. Its files are kept, its processes are gone, and the next run \
+             starts it again."
         );
+        if stopped.forced {
+            text.push_str(&format!(
+                " It did not power off by itself and was ended by force{}.",
+                if stopped.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", stopped.detail)
+                }
+            ));
+        }
         Ok(Reply::text(text))
     }
 }
@@ -1248,11 +1355,13 @@ pub fn definitions(limits: Limits) -> Value {
             "description": format!(
                 "Run a shell command in a sandbox, an Alpine Linux microVM with internet \
                  access and no access to the user's machine. Returns the exit code, stdout \
-                 and stderr. The sandbox stays up between calls: files, installed packages \
-                 and background processes persist, and several commands can run at once. \
-                 A command that takes longer than {wait} seconds comes back as still \
-                 running with an exec_id: call run again with that exec_id to wait for \
-                 more, or call stop to end it."
+                 and stderr. The first call boots the sandbox and later ones start at once. \
+                 It stays up between calls: files and installed packages persist, \
+                 background processes persist until it shuts down after 15 minutes with no \
+                 command running, and several commands can run at once. A command that \
+                 takes longer than {wait} seconds comes back as still running with an \
+                 exec_id: call run again with that exec_id to wait for more, or call stop \
+                 to end it."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1301,8 +1410,9 @@ pub fn definitions(limits: Limits) -> Value {
                 "properties": {
                     "from": {
                         "type": "string",
-                        "description": "The id of a sandbox to copy the disk of. It must \
-                                        be stopped.",
+                        "description": "The id of a sandbox to copy the disk of, any \
+                                        sandbox on this machine. It must be stopped: call \
+                                        shutdown first if it is running.",
                     },
                     "cpus": {
                         "type": "integer",
@@ -1383,9 +1493,10 @@ pub fn definitions(limits: Limits) -> Value {
         {
             "name": "list",
             "title": "List sandboxes",
-            "description": "List the sandboxes on this machine: id, whether it is \
+            "description": "List the sandboxes the enclo tools made: id, whether it is \
                             running and how many commands, when it was created and last \
-                            used, and disk space. This session's own is marked.",
+                            used, and disk space. This session's own is marked. The \
+                            user's own sandboxes are counted and not listed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1396,7 +1507,9 @@ pub fn definitions(limits: Limits) -> Value {
         {
             "name": "remove",
             "title": "Remove a sandbox",
-            "description": "Delete a sandbox and everything on its disk. This cannot be undone.",
+            "description": "Delete a sandbox the enclo tools made, and everything on its \
+                            disk. This cannot be undone. The user's own sandboxes are not \
+                            removed from here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1418,10 +1531,35 @@ pub fn definitions(limits: Limits) -> Value {
         },
         {
             "name": "stop",
-            "title": "Stop the commands this session runs in a sandbox",
-            "description": "End the commands this session started in a sandbox that are \
-                            still running, without waiting for their timeout. The sandbox \
-                            stays up, with its files and its other processes.",
+            "title": "Stop a command in a sandbox",
+            "description": "End a running command without waiting for its timeout: the \
+                            one named by exec_id, or every command this session started \
+                            in the sandbox that is still running. The sandbox stays up, \
+                            with its files and its background processes. To power it \
+                            off, call shutdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox": sandbox_property(),
+                    "exec_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The exec_id of the command to end. Leave it out \
+                                        to end every command this session started there.",
+                    },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true },
+        },
+        {
+            "name": "shutdown",
+            "title": "Shut a sandbox down",
+            "description": "Power a sandbox off. Its commands and background processes \
+                            end, and its files are kept. The next run boots it again. A \
+                            sandbox also shuts down by itself after 15 minutes with no \
+                            command running, so this is for a clean start or to free \
+                            memory now.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1437,7 +1575,7 @@ pub fn definitions(limits: Limits) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake::Fake;
+    use crate::fake::{Fake, LIMITS};
 
     const FIRST: &str = "sb_aaaaaaaa";
     const SECOND: &str = "sb_aaaaaaab";
@@ -1803,8 +1941,12 @@ mod tests {
 
         let started = Instant::now();
         let text = ok(&tools, "run", json!({ "command": "echo beside" }));
+        // The model is told what else of its own runs there.
         assert!(
-            text.starts_with(&format!("sandbox {FIRST}, exec 2: exit code 0")),
+            text.starts_with(&format!(
+                "It runs beside a command this session started in {FIRST} that is still \
+                 running: exec 1.\nsandbox {FIRST}, exec 2: exit code 0"
+            )),
             "{text}"
         );
         let wrote = ok(
@@ -1878,13 +2020,12 @@ mod tests {
         let text = ok(&tools, "stop", json!({}));
         assert_eq!(tools.backend.lock().killed, [(FIRST.to_owned(), 1)]);
         assert!(
-            text.starts_with(&format!("sandbox {FIRST}: stopped exec 1.")),
+            text.starts_with(&format!(
+                "Stopped exec 1 in {FIRST}; the sandbox is still running."
+            )),
             "{text}"
         );
-        assert!(
-            text.contains("exec_id 1") && text.contains("The sandbox is still running"),
-            "{text}"
-        );
+        assert!(text.contains("exec_id 1"), "{text}");
         // Not powered off: that is another tool's.
         assert!(tools.backend.lock().shut.is_empty());
         assert!(tools.backend.lock().up.contains(&FIRST.to_owned()));
@@ -1903,7 +2044,28 @@ mod tests {
         ok(&tools, "run", json!({ "command": "a" }));
         ok(&tools, "run", json!({ "command": "b" }));
         let text = ok(&tools, "stop", json!({}));
-        assert!(text.contains("stopped execs 3, 4."), "{text}");
+        assert!(text.contains("Stopped execs 3, 4 in"), "{text}");
+
+        // One named by exec_id, and the other left running.
+        tools.backend.plan(b"", b"", None);
+        tools.backend.plan(b"", b"", None);
+        ok(&tools, "run", json!({ "command": "c" }));
+        ok(&tools, "run", json!({ "command": "d" }));
+        let text = ok(&tools, "stop", json!({ "exec_id": 6 }));
+        assert!(
+            text.starts_with(&format!("Stopped exec 6 in {FIRST}")),
+            "{text}"
+        );
+        assert_eq!(tools.backend.lock().running(FIRST), [5]);
+        // One that is over already is said to be, and nothing is ended.
+        let text = ok(&tools, "stop", json!({ "exec_id": 6 }));
+        assert!(text.contains("exec 6 in"), "{text}");
+        assert!(
+            text.contains("is not running, so nothing was stopped"),
+            "{text}"
+        );
+        assert_eq!(tools.backend.lock().running(FIRST), [5]);
+        ok(&tools, "stop", json!({ "exec_id": 5 }));
 
         // A call that waits on the command sees it end while the stop is
         // still on its way back, and marks it finished first. The answer
@@ -1918,14 +2080,15 @@ mod tests {
         }));
         let text = ok(&tools, "stop", json!({}));
         assert!(
-            text.starts_with(&format!("sandbox {FIRST}: stopped exec 1.")),
+            text.starts_with(&format!("Stopped exec 1 in {FIRST}")),
             "{text}"
         );
 
         for (arguments, why) in [
             (json!({ "sandbox": "sb_zzzzzzzz" }), "does not exist"),
             (json!({ "sandbox": "current" }), "`current` does not name"),
-            (json!({ "exec_id": 1 }), "no argument `exec_id`"),
+            (json!({ "exec_id": 0 }), "`exec_id` must be"),
+            (json!({ "force": true }), "no argument `force`"),
         ] {
             let text = refused(&tools, "stop", arguments);
             assert!(text.contains(why), "{text}");
@@ -2494,7 +2657,10 @@ mod tests {
     fn the_list_marks_the_sessions_sandbox() {
         let tools = tools();
         let text = ok(&tools, "list", json!({}));
-        assert!(text.starts_with("There are no sandboxes."), "{text}");
+        assert!(
+            text.starts_with("There are no sandboxes made by the enclo tools."),
+            "{text}"
+        );
         assert!(text.contains("This session has no sandbox yet"), "{text}");
 
         ok(&tools, "run", json!({ "command": "true" }));
@@ -2514,7 +2680,7 @@ mod tests {
         );
         let text = ok(&tools, "list", json!({}));
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "2 sandboxes:");
+        assert_eq!(lines[0], "2 sandboxes made by the enclo tools:");
         assert!(
             lines[1].starts_with(&format!("* {FIRST}  stopped  created 2026-")),
             "{text}"
@@ -2537,6 +2703,125 @@ mod tests {
         );
 
         assert!(refused(&tools, "list", json!({ "all": true })).contains("no argument `all`"));
+    }
+
+    /// A sandbox the user made, at the command line or with `enclo run`.
+    fn users(tools: &Tools<Fake>, label: Option<&str>) -> String {
+        let options = CreateOptions {
+            label: label.map(str::to_owned),
+            ..CreateOptions::default()
+        };
+        tools.backend.create(&options).unwrap().id
+    }
+
+    #[test]
+    fn list_and_remove_see_only_the_sandboxes_the_tools_made() {
+        let tools = tools();
+        let theirs = users(&tools, None);
+        let ran = users(&tools, Some("run"));
+        let text = ok(&tools, "list", json!({}));
+        assert!(!text.contains(&theirs) && !text.contains(&ran), "{text}");
+        assert!(
+            text.ends_with(
+                "2 other sandboxes on this machine were made by the user, and are not listed."
+            ),
+            "{text}"
+        );
+
+        // Not removed from here, and still there after the refusal.
+        for id in [&theirs, &ran] {
+            let text = refused(&tools, "remove", json!({ "sandbox": id, "force": true }));
+            assert!(
+                text.contains(&format!(
+                    "sandbox {id} was not made by the enclo tools, so it is not removed from \
+                     here. The user removes it with `enclo rm`"
+                )),
+                "{text}"
+            );
+            assert!(
+                tools
+                    .backend
+                    .exists(&SandboxId::parse(id).unwrap())
+                    .unwrap()
+            );
+        }
+
+        // Every other tool takes it by its id: a user can hand one over.
+        let text = ok(
+            &tools,
+            "run",
+            json!({ "command": "true", "sandbox": theirs }),
+        );
+        assert!(
+            text.starts_with(&format!("sandbox {theirs}, exec 1")),
+            "{text}"
+        );
+        ok(&tools, "stop", json!({ "sandbox": theirs }));
+        ok(&tools, "shutdown", json!({ "sandbox": theirs }));
+
+        // The session's own is listed with the count after it.
+        ok(&tools, "run", json!({ "command": "true" }));
+        let text = ok(&tools, "list", json!({}));
+        assert!(
+            text.starts_with("1 sandbox made by the enclo tools:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn shutdown_powers_off_and_keeps_the_files() {
+        let tools = tools();
+        let text = refused(&tools, "shutdown", json!({}));
+        assert!(text.contains("this session has no sandbox yet"), "{text}");
+
+        tools.backend.plan(b"", b"", None);
+        ok(&tools, "run", json!({ "command": "sleep 500" }));
+        ok(
+            &tools,
+            "write_file",
+            json!({ "path": "/kept", "content": "x" }),
+        );
+        let text = ok(&tools, "shutdown", json!({}));
+        assert_eq!(
+            text,
+            format!(
+                "Shut down {FIRST}. Its files are kept, its processes are gone, and the next \
+                 run starts it again."
+            )
+        );
+        assert_eq!(tools.backend.lock().shut, [FIRST.to_owned()]);
+        // The command that ran is told it ended with the sandbox.
+        let text = ok(&tools, "run", json!({ "exec_id": 1 }));
+        assert!(text.contains("shut down while the command ran"), "{text}");
+
+        // Stopped already: said, and nothing more is shut.
+        let text = ok(&tools, "shutdown", json!({ "sandbox": FIRST }));
+        assert!(text.contains("is already stopped"), "{text}");
+        assert_eq!(tools.backend.lock().shut.len(), 1);
+
+        // The next run boots it again, with its files.
+        let text = ok(&tools, "read_file", json!({ "path": "/kept" }));
+        assert!(text.contains("/kept is 1 bytes of text"), "{text}");
+        for (arguments, why) in [
+            (json!({ "sandbox": "current" }), "`current` does not name"),
+            (json!({ "sandbox": "sb_zzzzzzzz" }), "does not exist"),
+            (json!({ "exec_id": 1 }), "no argument `exec_id`"),
+        ] {
+            let text = refused(&tools, "shutdown", arguments);
+            assert!(text.contains(why), "{text}");
+        }
+    }
+
+    #[test]
+    fn no_description_says_what_a_sandbox_no_longer_does() {
+        let text = definitions(LIMITS).to_string().to_lowercase();
+        for stale in [
+            "one command at a time",
+            "each run call boots",
+            "processes do not",
+        ] {
+            assert!(!text.contains(stale), "{stale:?} is in a description");
+        }
     }
 
     #[test]
@@ -2600,7 +2885,8 @@ mod tests {
                 "read_file",
                 "list",
                 "remove",
-                "stop"
+                "stop",
+                "shutdown"
             ]
         );
         // The schema states the largest sandbox the machine takes.

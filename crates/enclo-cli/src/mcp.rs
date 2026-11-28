@@ -39,7 +39,8 @@
 //! call. A `notifications/cancelled` is ignored like any notification the
 //! server does not know: the call returns when its wait is over, and the
 //! command it started runs on in its sandbox until the `stop` tool or its
-//! timeout ends it.
+//! timeout ends it. The sandbox stays up after the server exits, and powers
+//! off by its idle timeout.
 //!
 //! One limit on ids: a number is echoed exactly when it fits in 64 bits,
 //! signed or unsigned, which covers every id a harness is known to send. A
@@ -97,28 +98,32 @@ It speaks JSON-RPC 2.0 on stdin and stdout, one message per line, and is
 started by the harness, not by hand. `enclo setup` registers it with Claude
 Code and Codex, and `enclo setup --print` shows the entry for any other.
 
-Its tools are run, create, write_file, read_file, list, remove and stop.
-The sandboxes it creates are kept when it exits: `enclo ls` lists them and
-`enclo rm` removes them.
+Its tools are run, create, write_file, read_file, list, remove, stop and
+shutdown. The sandboxes it creates are kept, and left running, when it
+exits: `enclo ls` lists them and `enclo rm` removes them.
 ";
 
 /// What the model is told about this server before it uses a tool.
 const INSTRUCTIONS: &str = "\
 enclo runs commands in sandboxes. A sandbox is an Alpine Linux microVM with its own disk. It \
 has internet access, and no access to the user's machine, its files or private networks, so it \
-is a safe place to run code you do not trust yet. \
-Each run call boots the VM, runs one shell command as root and shuts the VM down. Files and \
-installed packages persist between calls. Processes do not: a server or a background job \
-started in one call is gone by the next, so start a server and use it within one command, and \
-redirect the output of anything left in the background or the call waits for it. \
+is a safe place to run code you do not trust yet. Commands run as root. \
+A sandbox stays up between calls: the first run call boots it, and later ones start at once. \
+Files and installed packages persist. Processes persist while the sandbox is up, and it shuts \
+down after 15 minutes with no command running, so start a server with \
+`nohup CMD > /tmp/server.log 2>&1 &` and use it from later calls. Output a background process \
+prints after its command returned is discarded unless it is redirected. Several commands can \
+run at once. \
 Leave `sandbox` out to use this session's sandbox, which is created on first use and kept \
 afterwards. \
-Install tools with `apk add`, for example `apk add git python3 build-base`. Get code in with \
-`git clone` after `apk add git`, or with write_file. \
+Install tools with `apk add`, for example `apk add git python3 build-base`. The system is musl, \
+so a binary built for glibc does not run as it is. Get code in with `git clone` after \
+`apk add git`, or with write_file. Docker and other container runtimes do not work inside a \
+sandbox: start services directly. \
 A run call waits at most 45 seconds. A longer command comes back as still running with an \
 exec_id, and calling run again with that exec_id waits for more and returns the output since \
-the last call. A sandbox runs one command at a time, so a command that should not go on holds \
-it until its timeout: the stop tool ends it at once.";
+the last call. The stop tool ends a command and leaves the sandbox up. The shutdown tool powers \
+the sandbox off, and the next run boots it again with its files.";
 
 /// The server: the protocol in front of the tools.
 pub struct Server<B> {
@@ -737,8 +742,8 @@ fn serve_lines<B: Backend + 'static>(
 fn private_stdout() -> io::Result<File> {
     // SAFETY: both calls only touch the descriptor table. The new
     // descriptor is checked before it is wrapped, and nothing else owns it.
-    // It is close-on-exec, so the detached runners this server starts do
-    // not hold the client's pipe open after the server is gone.
+    // It is close-on-exec, so the supervisors this server starts, which
+    // outlive it, do not hold the client's pipe open after it is gone.
     unsafe {
         let own = libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3);
         if own < 0 {
@@ -906,13 +911,18 @@ mod tests {
             "internet access",
             "no access to the user's machine",
             "persist",
-            "Processes do not",
+            "stays up between calls",
+            "15 minutes",
+            "nohup",
+            "Several commands can run at once",
             "apk add",
+            "musl",
             "git clone",
             "write_file",
+            "Docker",
             "exec_id",
-            "one command at a time",
-            "the stop tool",
+            "The stop tool",
+            "The shutdown tool",
         ] {
             assert!(
                 instructions.contains(words),
@@ -956,7 +966,8 @@ mod tests {
                 "read_file",
                 "list",
                 "remove",
-                "stop"
+                "stop",
+                "shutdown"
             ]
         );
         assert!(reply["result"]["tools"][0]["inputSchema"]["properties"]["command"].is_object());
