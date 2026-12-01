@@ -15,12 +15,14 @@ enclo-daemon = { path = "crates/enclo-daemon" }
 enclo-mcp = { path = "crates/enclo-mcp" }
 enclo-net = { path = "crates/enclo-net" }
 enclo-proto = { path = "crates/enclo-proto" }
+enclo-store = { path = "crates/enclo-store" }
 enclo-tar = { path = "crates/enclo-tar" }
 enclo-vmm = { path = "crates/enclo-vmm" }
 
 anyhow = "1"
 libc = "0.2"
 prost = "0.14"
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
