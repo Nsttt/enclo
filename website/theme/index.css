@@ -1,0 +1,1202 @@
+/*
+ * The enclo booklet: white paper, one black ink, square corners, 2px rules.
+ * Grey is for secondary lines and muted text only. There is no accent hue.
+ */
+
+:root {
+  --bk-paper: #ffffff;
+  --bk-ink: #161616;
+  --bk-ink-2: #3a3a3a;
+  --bk-muted: #626262;
+  --bk-pencil: #8a8a8a;
+  --bk-rule: #161616;
+  --bk-rule-light: #d4d4d4;
+  --bk-tint: #f3f3f3;
+  --bk-tint-2: #e9e9e9;
+  --bk-rule-w: 2px;
+
+  --rp-font-family-base: 'Archivo Variable', 'Archivo', system-ui, sans-serif;
+  --rp-font-family-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, monospace;
+
+  --rp-radius: 0;
+  --rp-radius-small: 0;
+  --rp-radius-large: 0;
+  --rp-shadow-1: none;
+  --rp-shadow-2: none;
+  --rp-shadow-3: none;
+  --rp-shadow-4: none;
+  --rp-shadow-5: none;
+
+  --rp-nav-height: 64px;
+  --rp-sidebar-width: 280px;
+}
+
+html.rp-dark {
+  --bk-paper: #121212;
+  --bk-ink: #f0f0f0;
+  --bk-ink-2: #cfcfcf;
+  --bk-muted: #a3a3a3;
+  --bk-pencil: #7a7a7a;
+  --bk-rule: #f0f0f0;
+  --bk-rule-light: #383838;
+  --bk-tint: #1d1d1d;
+  --bk-tint-2: #262626;
+}
+
+:root,
+html.rp-dark {
+  --rp-c-brand: var(--bk-ink);
+  --rp-c-brand-light: var(--bk-ink);
+  --rp-c-brand-lighter: var(--bk-tint-2);
+  --rp-c-brand-dark: var(--bk-ink);
+  --rp-c-brand-darker: var(--bk-ink);
+  --rp-c-brand-tint: var(--bk-tint);
+
+  --rp-c-bg: var(--bk-paper);
+  --rp-c-bg-soft: var(--bk-tint);
+  --rp-c-bg-mute: var(--bk-tint-2);
+  --rp-c-bg-alt: var(--bk-paper);
+  --rp-c-divider: var(--bk-rule);
+  --rp-c-divider-light: var(--bk-rule-light);
+  --rp-c-text-0: var(--bk-ink);
+  --rp-c-text-1: var(--bk-ink);
+  --rp-c-text-2: var(--bk-muted);
+  --rp-c-text-3: var(--bk-muted);
+  --rp-c-text-4: var(--bk-rule-light);
+  --rp-c-text-code: var(--bk-ink);
+  --rp-c-text-code-bg: var(--bk-tint);
+  --rp-c-text-code-border: transparent;
+  --rp-c-link: var(--bk-ink);
+
+  --rp-code-title-bg: var(--bk-paper);
+  --rp-code-block-color: var(--bk-ink);
+  --rp-code-block-bg: var(--bk-paper);
+  --rp-code-block-border: var(--bk-rule-w) solid var(--bk-rule);
+  --rp-code-block-shadow: none;
+  --rp-code-font-size: 0.875rem;
+
+  /* One ink for code too: structure by weight of grey, comments recede. */
+  --shiki-foreground: var(--bk-ink);
+  --shiki-token-constant: var(--bk-ink);
+  --shiki-token-string: var(--bk-ink-2);
+  --shiki-token-comment: var(--bk-muted);
+  --shiki-token-keyword: var(--bk-ink);
+  --shiki-token-parameter: var(--bk-ink-2);
+  --shiki-token-function: var(--bk-ink);
+  --shiki-token-string-expression: var(--bk-ink-2);
+  --shiki-token-punctuation: var(--bk-muted);
+  --shiki-token-link: var(--bk-ink);
+  --shiki-token-deleted: var(--bk-ink);
+  --shiki-token-inserted: var(--bk-ink);
+}
+
+/* ---------- Browser surfaces ---------- */
+
+html {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  background: var(--bk-paper);
+  color: var(--bk-ink);
+  font-feature-settings: 'ss01' on;
+}
+
+::selection {
+  background: var(--bk-ink);
+  color: var(--bk-paper);
+}
+
+:focus-visible {
+  outline: 2px solid var(--bk-ink);
+  outline-offset: 2px;
+}
+
+* {
+  scrollbar-color: var(--bk-pencil) transparent;
+}
+
+/* ---------- Nav ---------- */
+
+:root .rp-nav {
+  border-bottom: var(--bk-rule-w) solid var(--bk-rule);
+  background: var(--bk-paper);
+}
+
+:root .rp-nav__title__link {
+  font-size: 1.375rem;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  gap: 0.6rem;
+}
+
+:root .rp-nav__title__link:hover {
+  opacity: 1;
+}
+
+:root .rp-nav__title__link::before {
+  content: '';
+  width: 1.375rem;
+  height: 1.375rem;
+  flex: none;
+  box-sizing: border-box;
+  border: 3px solid currentColor;
+  background:
+    linear-gradient(currentColor, currentColor) center / 0.5rem 0.5rem no-repeat;
+}
+
+:root .rp-nav-menu__item {
+  font-weight: 600;
+  border-radius: 0;
+  text-underline-offset: 0.45em;
+  text-decoration-thickness: 2px;
+}
+
+:root .rp-nav-menu__item:hover {
+  background: none;
+  text-decoration-line: underline;
+}
+
+:root .rp-nav-menu__item--active {
+  color: var(--bk-ink);
+  text-decoration-line: underline;
+}
+
+:root .rp-search-button {
+  border-radius: 0;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  background: var(--bk-paper);
+}
+
+:root .rp-search-button__hotkey {
+  border-radius: 0;
+}
+
+/* ---------- Sidebar ---------- */
+
+:root .rp-doc-layout__sidebar {
+  border-right: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+:root .rp-sidebar-section-header {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--bk-muted);
+}
+
+:root .rp-sidebar-item {
+  word-spacing: 0.1em;
+  border-radius: 0;
+  color: var(--bk-ink);
+  font-size: 0.9375rem;
+  font-weight: 500;
+}
+
+:root .rp-sidebar-item:hover {
+  background: var(--bk-tint);
+}
+
+:root .rp-sidebar-item--active,
+:root .rp-sidebar-item--active:hover {
+  background: var(--bk-ink);
+  color: var(--bk-paper);
+  font-weight: 700;
+}
+
+:root .rp-sidebar-item--group-item.rp-sidebar-item--active .rp-sidebar-item__left::before {
+  display: none;
+}
+
+/* ---------- Outline ---------- */
+
+:root .rp-outline__title {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--bk-muted);
+}
+
+:root .rp-toc-item {
+  color: var(--bk-muted);
+}
+
+:root .rp-toc-item:hover,
+:root .rp-toc-item--active {
+  color: var(--bk-ink);
+}
+
+/* ---------- The reading column ---------- */
+
+:root .rp-doc {
+  font-size: 1.0625rem;
+  line-height: 1.7;
+  max-width: 46rem;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(p):not(:where(li p)) {
+  line-height: 1.7;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(h1, h2, h3, h4) {
+  word-spacing: 0.1em;
+  font-weight: 800;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(h1) {
+  font-size: clamp(2.25rem, 1.6rem + 2vw, 3.25rem);
+  font-weight: 900;
+  line-height: 1.02;
+  letter-spacing: -0.03em;
+  margin-bottom: 1.5rem;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(h2) {
+  font-size: 1.625rem;
+  line-height: 1.15;
+  margin-top: 3.5rem;
+  margin-bottom: 1rem;
+  padding-top: 1rem;
+  border-top: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(h2:first-of-type)::before {
+  display: none;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(h3) {
+  font-size: 1.25rem;
+  margin-top: 2.25rem;
+  margin-bottom: 0.75rem;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(h4) {
+  font-size: 1.0625rem;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(.rp-header-anchor) {
+  color: var(--bk-muted);
+}
+
+/* Booklet steps: "1. Install" puts its numeral in the margin column. */
+:root .rp-doc .bk-step {
+  position: relative;
+}
+
+:root .rp-doc .bk-step__num {
+  font-size: 4.5rem;
+  font-weight: 900;
+  line-height: 0.8;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+  position: absolute;
+  right: calc(100% + 1.5rem);
+  top: 1rem;
+}
+
+@media (width < 1180px) {
+  :root .rp-doc .bk-step__num {
+    position: static;
+    right: auto;
+    top: auto;
+    display: block;
+    font-size: 3.5rem;
+    margin-bottom: 0.5rem;
+  }
+}
+
+/* The outline copies the heading: keep "1. Install" as text there. */
+:root .rp-outline .bk-step__num {
+  display: none;
+}
+
+:root .rp-outline .bk-visually-hidden {
+  position: static;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
+  white-space: normal;
+}
+
+.bk-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Links stay one ink, told apart by their rule. */
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(a.rp-link):not(:where(.rp-header-anchor)) {
+  color: var(--bk-ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  text-decoration-color: var(--bk-pencil);
+  transition: text-decoration-color 0.15s ease-out, text-decoration-thickness 0.15s ease-out;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(a.rp-link):not(:where(.rp-header-anchor)):hover {
+  text-decoration-color: var(--bk-ink);
+  text-decoration-thickness: 2px;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(:not(pre) > code) {
+  font-size: 0.85em;
+  padding: 0.12em 0.35em;
+  background: var(--bk-tint);
+  border: 0;
+  font-weight: 500;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(ul) {
+  list-style: square;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(li)::marker {
+  color: var(--bk-ink);
+}
+
+/* ---------- Tables: the booklet's parts list ---------- */
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(table) {
+  border: 0;
+  border-top: var(--bk-rule-w) solid var(--bk-rule);
+  border-bottom: var(--bk-rule-w) solid var(--bk-rule);
+  border-radius: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(thead) {
+  background: none;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(th) {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  border-bottom: var(--bk-rule-w) solid var(--bk-rule);
+  padding: 0.75rem 1rem 0.6rem 0;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(td) {
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  padding: 0.7rem 1rem 0.7rem 0;
+  border-bottom: 1px solid var(--bk-rule-light);
+  vertical-align: top;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(td:first-child) {
+  font-weight: 600;
+}
+
+:root .rp-doc :not(:where(.rp-not-doc, .rp-not-doc *)):where(tbody tr):hover {
+  background: none;
+}
+
+/* ---------- Code ---------- */
+
+:root .rp-codeblock {
+  border-radius: 0;
+}
+
+:root .rp-codeblock__title {
+  font-family: var(--rp-font-family-base);
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  background: var(--bk-ink);
+  color: var(--bk-paper);
+  border-bottom: 0;
+  padding: 0.5rem 1rem;
+}
+
+:root .rp-codeblock__content :where(code) {
+  line-height: 1.75;
+}
+
+:root .rp-code-button-group__button,
+:root .rp-code-copy-button {
+  border-radius: 0;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  background: var(--bk-paper);
+  box-shadow: none;
+}
+
+/* ---------- Tabs ---------- */
+
+:root .rp-tabs {
+  border-radius: 0;
+}
+
+:root .rp-tabs__label {
+  background: var(--bk-paper);
+  border-bottom: var(--bk-rule-w) solid var(--bk-rule);
+  padding: 0;
+  gap: 0;
+}
+
+:root .rp-tabs__label__item {
+  border-radius: 0;
+  margin: 0;
+  padding: 0.6rem 1rem;
+  font-weight: 700;
+  font-size: 0.875rem;
+  color: var(--bk-ink);
+  border-right: 1px solid var(--bk-rule-light);
+}
+
+:root .rp-tabs__label__item--not-selected:hover {
+  background: var(--bk-tint);
+}
+
+:root .rp-tabs__label__item--selected,
+html.rp-dark .rp-tabs__label__item--selected,
+.dark .rp-tabs__label__item--selected {
+  background: var(--bk-ink);
+  color: var(--bk-paper);
+  box-shadow: none;
+}
+
+:root .rp-tabs__content__item {
+  padding: 0.25rem 1.25rem;
+}
+
+/* ---------- Callouts: a boxed note with a drawn mark ---------- */
+
+/* Every callout type in one ink; the drawn mark tells them apart. */
+:root .rp-callout {
+  --rp-container-note-text: var(--bk-ink);
+  --rp-container-note-bg: var(--bk-paper);
+  --rp-container-note-border: var(--bk-rule);
+  --rp-container-note-code-bg: var(--bk-tint);
+  --rp-container-tip-text: var(--bk-ink);
+  --rp-container-tip-bg: var(--bk-paper);
+  --rp-container-tip-border: var(--bk-rule);
+  --rp-container-tip-code-bg: var(--bk-tint);
+  --rp-container-info-text: var(--bk-ink);
+  --rp-container-info-bg: var(--bk-paper);
+  --rp-container-info-border: var(--bk-rule);
+  --rp-container-info-code-bg: var(--bk-tint);
+  --rp-container-important-text: var(--bk-ink);
+  --rp-container-important-bg: var(--bk-paper);
+  --rp-container-important-border: var(--bk-rule);
+  --rp-container-important-code-bg: var(--bk-tint);
+  --rp-container-warning-text: var(--bk-ink);
+  --rp-container-warning-bg: var(--bk-paper);
+  --rp-container-warning-border: var(--bk-rule);
+  --rp-container-warning-code-bg: var(--bk-tint);
+  --rp-container-danger-text: var(--bk-ink);
+  --rp-container-danger-bg: var(--bk-paper);
+  --rp-container-danger-border: var(--bk-rule);
+  --rp-container-danger-code-bg: var(--bk-tint);
+  --rp-container-details-text: var(--bk-ink);
+  --rp-container-details-bg: var(--bk-paper);
+  --rp-container-details-border: var(--bk-rule);
+  --rp-container-details-code-bg: var(--bk-tint);
+}
+
+:root .rp-callout,
+:root .rp-callout--note,
+:root .rp-callout--tip,
+:root .rp-callout--info,
+:root .rp-callout--important,
+:root .rp-callout--warning,
+:root .rp-callout--danger,
+:root .rp-callout--details {
+  border-radius: 0;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  background: var(--bk-paper);
+  color: var(--bk-ink);
+  padding: 1rem 1.25rem 0.5rem 3.5rem;
+  position: relative;
+}
+
+:root .rp-callout__title {
+  font-size: 0.8125rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--bk-ink);
+  position: static;
+}
+
+:root .rp-callout__title::before {
+  content: '';
+  position: absolute;
+  left: 1.1rem;
+  top: 1rem;
+  width: 1.4rem;
+  height: 1.4rem;
+  border-radius: 0;
+  background: var(--bk-ink);
+  -webkit-mask: var(--bk-mark) center / contain no-repeat;
+  mask: var(--bk-mark) center / contain no-repeat;
+}
+
+:root .rp-callout {
+  --bk-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 11v6M12 7v.5' stroke-linecap='square'/%3E%3C/svg%3E");
+}
+
+:root .rp-callout--warning,
+:root .rp-callout--danger {
+  --bk-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linejoin='miter'%3E%3Cpath d='M12 2.5 22.5 21h-21z'/%3E%3Cpath d='M12 9.5v5M12 17v.5' stroke-linecap='square'/%3E%3C/svg%3E");
+}
+
+:root .rp-callout__content {
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+
+:root .rp-callout__content code {
+  background: var(--bk-tint) !important;
+}
+
+/* ---------- Page turns ---------- */
+
+:root .rp-prev-next-page__item {
+  border-radius: 0;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  transition: background-color 0.15s ease-out, color 0.15s ease-out;
+}
+
+:root .rp-prev-next-page__item:hover {
+  background: var(--bk-ink);
+  color: var(--bk-paper);
+  border-color: var(--bk-ink);
+}
+
+:root .rp-prev-next-page__item:hover * {
+  color: inherit;
+}
+
+:root .rp-prev-next-page__item__desc {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+:root .rp-prev-next-page__item__title {
+  font-size: 1.125rem;
+  font-weight: 800;
+  color: var(--bk-ink);
+}
+
+:root .rp-doc-footer__divider {
+  background: var(--bk-rule);
+  height: var(--bk-rule-w);
+}
+
+/* ---------- Page-load bar: a plain ink rule, no glow ---------- */
+
+html #nprogress .bar {
+  background: var(--bk-ink);
+  height: 3px;
+}
+
+html #nprogress .peg {
+  box-shadow: none;
+}
+
+html #nprogress .spinner-icon {
+  border-top-color: var(--bk-ink);
+  border-left-color: var(--bk-ink);
+}
+
+/* ---------- Mobile sidebar bar ---------- */
+
+:root .rp-sidebar-menu {
+  border-bottom: var(--bk-rule-w) solid var(--bk-rule);
+  padding: 0.5rem 20px;
+}
+
+/* ---------- Generic controls ---------- */
+
+:root .rp-llms-button,
+:root .rp-llms-copy-button,
+:root .rp-llms-view-options__trigger {
+  border-radius: 0 !important;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  font-weight: 700;
+  color: var(--bk-ink);
+}
+
+/* Floating surfaces: a ruled box, no shadow. */
+:root .rp-search-panel__modal,
+:root .rp-llms-view-options__menu,
+:root .rp-hover-group {
+  border-radius: 0;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  box-shadow: none;
+}
+
+/* ====================================================================
+ * Home: page one of the booklet
+ * ==================================================================== */
+
+/* Archivo's heavy weights close up word spaces; open them again. */
+.bk-title,
+.bk-h2,
+.bk-mini__title,
+.bk-part__name,
+.bk-contents__title,
+:root .rp-nav__title__link,
+:root .rp-prev-next-page__item__title {
+  word-spacing: 0.1em;
+}
+
+.bk-home {
+  --bk-gutter: clamp(1.25rem, 4vw, 3.5rem);
+  background: var(--bk-paper);
+  color: var(--bk-ink);
+}
+
+.bk-spread {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+.bk-spread--first {
+  min-height: calc(100svh - var(--rp-nav-height));
+}
+
+.bk-page {
+  padding: clamp(2rem, 3.2vw, 2.75rem) var(--bk-gutter);
+  min-width: 0;
+}
+
+.bk-page + .bk-page {
+  border-left: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+/* Left page: step 1 at booklet scale */
+.bk-step1 {
+  display: grid;
+  grid-template-rows: auto auto auto;
+  align-content: start;
+  gap: 2rem;
+}
+
+.bk-numeral {
+  font-size: clamp(9rem, 4rem + 13vw, 17rem);
+  font-weight: 900;
+  line-height: 0.74;
+  letter-spacing: -0.04em;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.bk-figure {
+  display: grid;
+  place-items: start;
+  align-content: start;
+  margin: 0;
+  min-height: 0;
+}
+
+.bk-figure svg {
+  width: min(100%, 34rem);
+  height: auto;
+  overflow: visible;
+}
+
+.bk-figure figcaption {
+  font-size: 0.875rem;
+  color: var(--bk-muted);
+  margin-top: 0.75rem;
+  justify-self: start;
+}
+
+.bk-draw {
+  fill: none;
+  stroke: var(--bk-ink);
+  stroke-width: 3;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.bk-draw--pencil {
+  stroke: var(--bk-pencil);
+  stroke-width: 2;
+}
+
+.bk-draw--fill {
+  fill: var(--bk-ink);
+  stroke: none;
+}
+
+.bk-transfer {
+  stroke-dasharray: 9 9;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bk-transfer {
+    animation: bk-travel 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.3s both;
+  }
+
+  .bk-transfer-head {
+    animation: bk-arrive 0.5s cubic-bezier(0.16, 1, 0.3, 1) 1.3s both;
+  }
+
+  .bk-lid {
+    animation: bk-close 0.6s cubic-bezier(0.16, 1, 0.3, 1) 1.7s both;
+    transform-box: fill-box;
+    transform-origin: 0% 100%;
+  }
+}
+
+@keyframes bk-travel {
+  from {
+    stroke-dashoffset: 180;
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes bk-arrive {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes bk-close {
+  from {
+    transform: rotate(-28deg);
+  }
+  to {
+    transform: none;
+  }
+}
+
+/* The command a reader copies */
+.bk-cmd {
+  display: flex;
+  align-items: stretch;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+  font-family: var(--rp-font-family-mono);
+  font-size: clamp(0.95rem, 0.8rem + 0.5vw, 1.25rem);
+  min-width: 0;
+}
+
+.bk-cmd code {
+  flex: 1;
+  padding: 0.9rem 1.1rem;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-family: inherit;
+  font-weight: 500;
+}
+
+.bk-cmd code::before {
+  content: '$ ';
+  color: var(--bk-muted);
+}
+
+.bk-copy {
+  flex: none;
+  font: 800 0.75rem/1 var(--rp-font-family-base);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0 1.1rem;
+  background: var(--bk-ink);
+  color: var(--bk-paper);
+  border: 0;
+  cursor: pointer;
+  min-width: 6.5rem;
+  transition: background-color 0.15s ease-out;
+}
+
+.bk-copy:hover {
+  background: var(--bk-ink-2);
+}
+
+.bk-copy:active {
+  transform: translateY(1px);
+}
+
+.bk-copy:focus-visible {
+  outline-offset: -5px;
+  outline-color: var(--bk-paper);
+}
+
+.bk-note {
+  font-size: 0.9375rem;
+  color: var(--bk-muted);
+  margin: 0.6rem 0 0;
+}
+
+.bk-note a,
+.bk-link {
+  color: var(--bk-ink);
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+.bk-note a:hover,
+.bk-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+/* Right page */
+.bk-intro {
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  gap: 0;
+}
+
+.bk-title {
+  font-size: clamp(2.5rem, 1.5rem + 2.6vw, 4rem);
+  font-weight: 900;
+  line-height: 0.98;
+  letter-spacing: -0.035em;
+  margin: 0;
+  max-width: 16ch;
+  text-wrap: balance;
+}
+
+.bk-lede {
+  font-size: clamp(1.0625rem, 0.95rem + 0.35vw, 1.3125rem);
+  line-height: 1.5;
+  margin: 1rem 0 0;
+  max-width: 44ch;
+  color: var(--bk-ink-2);
+}
+
+.bk-parts {
+  margin: 1.75rem 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: var(--bk-rule-w) solid var(--bk-rule);
+  align-self: start;
+}
+
+.bk-parts__head {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0.5rem 0 0.4rem;
+  border-bottom: 1px solid var(--bk-rule-light);
+}
+
+.bk-part {
+  display: grid;
+  grid-template-columns: 2.75rem 2.75rem 1fr;
+  gap: 1rem;
+  align-items: center;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--bk-rule-light);
+}
+
+.bk-part svg {
+  width: 2.75rem;
+  height: 2.75rem;
+}
+
+.bk-part__qty {
+  font-size: 1.5rem;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.bk-part__name {
+  font-weight: 800;
+  font-size: 1rem;
+  display: block;
+}
+
+.bk-part__what {
+  font-size: 0.9375rem;
+  color: var(--bk-muted);
+  line-height: 1.45;
+  display: block;
+}
+
+.bk-next {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0;
+  margin-top: 1.75rem;
+  border: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+.bk-mini {
+  padding: 0.9rem 1.1rem 1rem;
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: 0.5rem;
+}
+
+.bk-mini + .bk-mini {
+  border-left: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+.bk-mini__num {
+  font-size: 2.5rem;
+  font-weight: 900;
+  line-height: 0.8;
+  letter-spacing: -0.04em;
+}
+
+.bk-mini__title {
+  font-size: 1.0625rem;
+  font-weight: 800;
+  margin: 0.25rem 0 0;
+}
+
+.bk-mini p {
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--bk-ink-2);
+  margin: 0;
+}
+
+.bk-mini .bk-cmd {
+  font-size: 0.95rem;
+}
+
+.bk-mini .bk-cmd code {
+  padding: 0.6rem 0.75rem;
+}
+
+.bk-mini .bk-copy {
+  min-width: 4.75rem;
+  padding: 0 0.75rem;
+}
+
+/* Second spread: ask, and the contents */
+.bk-spread--second .bk-page {
+  padding-top: clamp(2.5rem, 5vw, 4rem);
+  padding-bottom: clamp(2.5rem, 5vw, 4rem);
+}
+
+.bk-h2 {
+  font-size: clamp(1.75rem, 1.2rem + 1.4vw, 2.5rem);
+  font-weight: 900;
+  letter-spacing: -0.03em;
+  line-height: 1.02;
+  margin: 0 0 1.5rem;
+}
+
+.bk-asks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+.bk-ask {
+  display: grid;
+  grid-template-columns: 3rem 1fr;
+  gap: 1.25rem;
+  align-items: start;
+  padding: 1.25rem 0;
+  border-bottom: 1px solid var(--bk-rule-light);
+}
+
+.bk-ask svg {
+  width: 3rem;
+  height: 3rem;
+}
+
+.bk-ask p {
+  margin: 0;
+  font-size: clamp(1.125rem, 0.95rem + 0.6vw, 1.375rem);
+  line-height: 1.4;
+  overflow-wrap: break-word;
+  hyphens: none;
+}
+
+.bk-ask small {
+  display: block;
+  color: var(--bk-muted);
+  font-size: 0.9375rem;
+  margin-top: 0.2rem;
+}
+
+.bk-contents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: var(--bk-rule-w) solid var(--bk-rule);
+}
+
+.bk-contents a {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1rem;
+  align-items: baseline;
+  padding: 0.8rem 0;
+  border-bottom: 1px solid var(--bk-rule-light);
+  color: var(--bk-ink);
+  text-decoration: none;
+  transition: padding 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.bk-contents a:hover {
+  padding-left: 0.5rem;
+}
+
+.bk-contents a:hover .bk-contents__title {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.2em;
+}
+
+.bk-contents__title {
+  font-weight: 800;
+  font-size: 1.0625rem;
+}
+
+.bk-contents__what {
+  display: block;
+  font-size: 0.9375rem;
+  color: var(--bk-muted);
+  margin-top: 0.15rem;
+}
+
+.bk-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.5rem;
+  justify-content: space-between;
+  padding: 1.25rem var(--bk-gutter);
+  font-size: 0.875rem;
+  color: var(--bk-muted);
+}
+
+.bk-foot a {
+  color: var(--bk-ink);
+  font-weight: 700;
+}
+
+@media (width < 960px) {
+  .bk-spread {
+    grid-template-columns: 1fr;
+  }
+
+  .bk-spread--first {
+    min-height: 0;
+  }
+
+  .bk-page + .bk-page {
+    border-left: 0;
+    border-top: var(--bk-rule-w) solid var(--bk-rule);
+  }
+
+  /* One column: title, then step 1 with its command, then the rest. */
+  .bk-intro {
+    display: contents;
+  }
+
+  .bk-intro > * {
+    margin-inline: var(--bk-gutter);
+  }
+
+  .bk-title {
+    order: 1;
+    margin-top: 2rem;
+  }
+
+  .bk-lede {
+    order: 2;
+  }
+
+  .bk-spread--first .bk-step1 {
+    order: 3;
+    margin-top: 2rem;
+    border-top: var(--bk-rule-w) solid var(--bk-rule);
+  }
+
+  .bk-next {
+    order: 4;
+    margin-top: 0;
+  }
+
+  .bk-parts {
+    order: 5;
+    margin-top: 2rem;
+    margin-bottom: 2.5rem;
+  }
+
+  .bk-step1 {
+    grid-template-columns: auto 1fr;
+    grid-template-rows: auto auto;
+    align-items: end;
+    column-gap: 1.5rem;
+  }
+
+  .bk-step1 .bk-numeral {
+    font-size: clamp(6rem, 3rem + 14vw, 10rem);
+  }
+
+  .bk-step1 .bk-install {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (width < 560px) {
+  .bk-next {
+    grid-template-columns: 1fr;
+  }
+
+  .bk-mini + .bk-mini {
+    border-left: 0;
+    border-top: var(--bk-rule-w) solid var(--bk-rule);
+  }
+
+  .bk-part {
+    grid-template-columns: 2.75rem 2.5rem 1fr;
+    gap: 0.75rem;
+  }
+
+  .bk-part svg {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .bk-cmd {
+    font-size: 0.8125rem;
+  }
+
+  .bk-cmd code {
+    padding: 0.75rem 0.7rem;
+  }
+
+  .bk-cmd code::before {
+    content: none;
+  }
+
+  .bk-copy {
+    min-width: 0;
+    padding: 0 0.75rem;
+  }
+}

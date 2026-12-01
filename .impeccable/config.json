@@ -1,0 +1,89 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "em-dash-overuse",
+        "value": "*",
+        "files": [
+          "website/doc_build/reference/cli.html"
+        ],
+        "createdAt": "2026-11-29T11:34:50.382Z",
+        "reason": "agent decided: the 43 matches are CLI flags such as --json and --cpus in the reference page, not em-dashes in prose"
+      },
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "website/doc_build/static/css/*.css"
+        ],
+        "createdAt": "2026-11-29T11:42:31.826Z",
+        "reason": "agent decided: Rspress's own bundled theme CSS, read statically from the build output; the site's theme overrides or never renders these rules (no HomeHero on the custom home page)"
+      },
+      {
+        "rule": "gradient-text",
+        "value": "*",
+        "files": [
+          "website/doc_build/static/css/*.css"
+        ],
+        "createdAt": "2026-11-29T11:42:31.842Z",
+        "reason": "agent decided: Rspress's own bundled theme CSS, read statically from the build output; the site's theme overrides or never renders these rules (no HomeHero on the custom home page)"
+      },
+      {
+        "rule": "bounce-easing",
+        "value": "*",
+        "files": [
+          "website/doc_build/static/css/*.css"
+        ],
+        "createdAt": "2026-11-29T11:42:31.858Z",
+        "reason": "agent decided: Rspress's own bundled theme CSS, read statically from the build output; the site's theme overrides or never renders these rules (no HomeHero on the custom home page)"
+      },
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "website/doc_build/**/*.html"
+        ],
+        "createdAt": "2026-11-29T11:42:31.873Z",
+        "reason": "agent decided: the nprogress dependency's bundled #nprogress .peg glow, overridden in website/theme/index.css with html #nprogress .peg { box-shadow: none }"
+      },
+      {
+        "rule": "overused-font",
+        "value": "inter",
+        "files": [
+          ".impeccable/mocks/decision/canon.html"
+        ],
+        "createdAt": "2026-11-29T11:42:31.888Z",
+        "reason": "agent decided: decision-round sketch, a throwaway fixture; canon.html deliberately shows the category standard the user declined"
+      },
+      {
+        "rule": "skipped-heading",
+        "value": "*",
+        "files": [
+          ".impeccable/mocks/decision/*.html"
+        ],
+        "createdAt": "2026-11-29T11:42:31.905Z",
+        "reason": "agent decided: decision-round sketches are throwaway first-viewport fixtures, not shipped pages"
+      },
+      {
+        "rule": "icon-tile-stack",
+        "value": "*",
+        "files": [
+          ".impeccable/mocks/decision/*.html"
+        ],
+        "createdAt": "2026-11-29T11:42:31.921Z",
+        "reason": "agent decided: decision-round sketches are throwaway first-viewport fixtures, not shipped pages"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "*",
+        "files": [
+          ".impeccable/mocks/decision/*.html"
+        ],
+        "createdAt": "2026-11-29T11:48:35.383Z",
+        "reason": "agent decided: decision-round sketches of directions the user did not choose; their fonts are not part of the shipped system"
+      }
+    ]
+  }
+}

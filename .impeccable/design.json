@@ -1,0 +1,512 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T11:47:42+00:00",
+  "title": "Design System: Enclo",
+  "extensions": {
+    "colorMeta": {
+      "ink": {
+        "role": "primary",
+        "displayName": "Booklet Ink",
+        "canonical": "#161616",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "ink-2": {
+        "role": "primary",
+        "displayName": "Soft Ink",
+        "canonical": "#3a3a3a",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Booklet Paper",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#ffffff"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted Grey",
+        "canonical": "#626262",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "pencil": {
+        "role": "neutral",
+        "displayName": "Pencil Grey",
+        "canonical": "#8a8a8a",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "rule-light": {
+        "role": "neutral",
+        "displayName": "Light Rule",
+        "canonical": "#d4d4d4",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "tint": {
+        "role": "neutral",
+        "displayName": "Tint",
+        "canonical": "#f3f3f3",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "tint-2": {
+        "role": "neutral",
+        "displayName": "Tint 2",
+        "canonical": "#e9e9e9",
+        "tonalRamp": [
+          "#161616",
+          "#2a2a2a",
+          "#3a3a3a",
+          "#626262",
+          "#8a8a8a",
+          "#b4b4b4",
+          "#d4d4d4",
+          "#f3f3f3"
+        ]
+      },
+      "ink-dark": {
+        "role": "primary",
+        "displayName": "Booklet Ink (dark mode)",
+        "canonical": "#f0f0f0",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "ink-2-dark": {
+        "role": "primary",
+        "displayName": "Soft Ink (dark mode)",
+        "canonical": "#cfcfcf",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "paper-dark": {
+        "role": "neutral",
+        "displayName": "Booklet Paper (dark mode)",
+        "canonical": "#121212",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "muted-dark": {
+        "role": "neutral",
+        "displayName": "Muted Grey (dark mode)",
+        "canonical": "#a3a3a3",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "pencil-dark": {
+        "role": "neutral",
+        "displayName": "Pencil Grey (dark mode)",
+        "canonical": "#7a7a7a",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "rule-light-dark": {
+        "role": "neutral",
+        "displayName": "Light Rule (dark mode)",
+        "canonical": "#383838",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "tint-dark": {
+        "role": "neutral",
+        "displayName": "Tint (dark mode)",
+        "canonical": "#1d1d1d",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      },
+      "tint-2-dark": {
+        "role": "neutral",
+        "displayName": "Tint 2 (dark mode)",
+        "canonical": "#262626",
+        "tonalRamp": [
+          "#121212",
+          "#1d1d1d",
+          "#262626",
+          "#383838",
+          "#7a7a7a",
+          "#a3a3a3",
+          "#cfcfcf",
+          "#f0f0f0"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "numeral": {
+        "displayName": "Numeral",
+        "purpose": "Home step 1 at booklet scale."
+      },
+      "numeral-margin": {
+        "displayName": "Margin Numeral",
+        "purpose": "Numeral of a numbered doc h2, hung in the margin at 1180px and up; 3.5rem stacked below."
+      },
+      "numeral-mini": {
+        "displayName": "Mini Numeral",
+        "purpose": "Steps 2 and 3 in the home step panels."
+      },
+      "display": {
+        "displayName": "Display",
+        "purpose": "The home headline only."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Doc page h1."
+      },
+      "section": {
+        "displayName": "Section",
+        "purpose": "Doc h2, always under a 2px ink rule."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Doc h3."
+      },
+      "item": {
+        "displayName": "Item",
+        "purpose": "Names in lists: parts, contents, step-panel titles, page-turn titles."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "The reading column, max 46rem."
+      },
+      "body-small": {
+        "displayName": "Body Small",
+        "purpose": "Table cells, callout content, notes, descriptions."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Uppercase section labels, table headers, code titles, callout titles, copy buttons. 0.07em to 0.08em tracking."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Commands and code only."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "ease-out-expo",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Easing for every reveal and the contents-row slide."
+      },
+      {
+        "name": "state",
+        "value": "0.15s ease-out",
+        "purpose": "Colour, fill and underline changes on hover: links, copy button, page turns."
+      },
+      {
+        "name": "contents-slide",
+        "value": "padding 0.2s cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "A contents row slides 0.5rem right on hover."
+      },
+      {
+        "name": "transfer-travel",
+        "value": "bk-travel 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.3s both",
+        "purpose": "Signature: the dashed transfer line travels from laptop to box once on load."
+      },
+      {
+        "name": "transfer-arrive",
+        "value": "bk-arrive 0.5s cubic-bezier(0.16, 1, 0.3, 1) 1.3s both",
+        "purpose": "The arrowhead fades in and settles 8px."
+      },
+      {
+        "name": "lid-close",
+        "value": "bk-close 0.6s cubic-bezier(0.16, 1, 0.3, 1) 1.7s both",
+        "purpose": "The box lid rotates from -28deg to closed. All three are off under prefers-reduced-motion; the drawing is static and complete."
+      },
+      {
+        "name": "copied",
+        "value": "1600ms",
+        "purpose": "How long the copy button reads Copied."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow",
+        "value": "560px",
+        "purpose": "Below: step panels stack, command fields shrink and drop the prompt."
+      },
+      {
+        "name": "spread",
+        "value": "960px",
+        "purpose": "Below: the home spread becomes one column in reading order."
+      },
+      {
+        "name": "margin-numeral",
+        "value": "1180px",
+        "purpose": "At and above: step numerals hang in the margin column; below, they stack above the heading."
+      }
+    ],
+    "rules": {
+      "rule-width": "2px",
+      "rule-light-width": "1px",
+      "focus": "2px solid ink, offset 2px",
+      "selection": "ink background, paper text",
+      "load-bar": "3px ink, no glow"
+    }
+  },
+  "components": [
+    {
+      "name": "Command Field with Copy",
+      "kind": "custom",
+      "refersTo": "command-field",
+      "description": "The command a reader copies: a 2px ink box, mono command with a muted prompt, ink copy button flush right.",
+      "html": "<div class=\"ds-cmd\"><code class=\"ds-cmd__code\">brew install nsttt/enclo/enclo</code><button type=\"button\" class=\"ds-copy\">Copy</button></div>",
+      "css": ".ds-cmd { display: flex; align-items: stretch; border: 2px solid var(--bk-ink, #161616); background: var(--bk-paper, #ffffff); color: var(--bk-ink, #161616); font-family: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, monospace; font-size: 1.125rem; max-width: 34rem; } .ds-cmd__code { flex: 1; padding: 0.9rem 1.1rem; white-space: nowrap; overflow-x: auto; font-family: inherit; font-weight: 500; } .ds-cmd__code::before { content: '$ '; color: var(--bk-muted, #626262); } .ds-copy { flex: none; min-width: 6.5rem; padding: 0 1.1rem; font: 800 0.75rem/1 'Archivo Variable', 'Archivo', system-ui, sans-serif; letter-spacing: 0.08em; text-transform: uppercase; background: var(--bk-ink, #161616); color: var(--bk-paper, #ffffff); border: 0; border-radius: 0; cursor: pointer; transition: background-color 0.15s ease-out; } .ds-copy:hover { background: var(--bk-ink-2, #3a3a3a); } .ds-copy:active { transform: translateY(1px); } .ds-copy:focus-visible { outline: 2px solid var(--bk-paper, #ffffff); outline-offset: -5px; }"
+    },
+    {
+      "name": "Outlined Control",
+      "kind": "button",
+      "refersTo": "page-turn",
+      "description": "Secondary controls such as Copy Markdown and search: paper with a 2px ink border, square.",
+      "html": "<button type=\"button\" class=\"ds-btn-outline\">Copy Markdown</button>",
+      "css": ".ds-btn-outline { font: 700 0.875rem/1 'Archivo Variable', 'Archivo', system-ui, sans-serif; padding: 0.6rem 0.9rem; background: var(--bk-paper, #ffffff); color: var(--bk-ink, #161616); border: 2px solid var(--bk-ink, #161616); border-radius: 0; cursor: pointer; transition: background-color 0.15s ease-out, color 0.15s ease-out; } .ds-btn-outline:hover { background: var(--bk-ink, #161616); color: var(--bk-paper, #ffffff); } .ds-btn-outline:focus-visible { outline: 2px solid var(--bk-ink, #161616); outline-offset: 2px; }"
+    },
+    {
+      "name": "Sidebar Navigation",
+      "kind": "nav",
+      "refersTo": "sidebar-item-active",
+      "description": "Section label in muted grey; items in ink; hover fills with tint; the active item inverts to ink.",
+      "html": "<nav class=\"ds-side\"><div class=\"ds-side__label\">Get started</div><a class=\"ds-side__item ds-side__item--active\" href=\"#\">Quickstart</a><a class=\"ds-side__item\" href=\"#\">Connect your harness</a><div class=\"ds-side__label\">Use it</div><a class=\"ds-side__item\" href=\"#\">Sandboxes</a></nav>",
+      "css": ".ds-side { width: 16rem; border-right: 2px solid var(--bk-ink, #161616); padding: 1rem 1.25rem 1rem 0; background: var(--bk-paper, #ffffff); font-family: 'Archivo Variable', 'Archivo', system-ui, sans-serif; } .ds-side__label { font-size: 0.75rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--bk-muted, #626262); margin: 1rem 0.75rem 0.5rem; } .ds-side__item { display: block; padding: 0.55rem 0.75rem; font-size: 0.9375rem; font-weight: 500; word-spacing: 0.1em; color: var(--bk-ink, #161616); text-decoration: none; border-radius: 0; } .ds-side__item:hover { background: var(--bk-tint, #f3f3f3); } .ds-side__item--active, .ds-side__item--active:hover { background: var(--bk-ink, #161616); color: var(--bk-paper, #ffffff); font-weight: 700; } .ds-side__item:focus-visible { outline: 2px solid var(--bk-ink, #161616); outline-offset: 2px; }"
+    },
+    {
+      "name": "Tabs",
+      "kind": "nav",
+      "refersTo": "tab-selected",
+      "description": "Labels over a 2px ink rule, 1px light rules between; the selected tab inverts to ink.",
+      "html": "<div class=\"ds-tabs\"><button class=\"ds-tab ds-tab--on\">macOS</button><button class=\"ds-tab\">Linux</button></div>",
+      "css": ".ds-tabs { display: flex; border: 2px solid var(--bk-ink, #161616); border-bottom-width: 2px; background: var(--bk-paper, #ffffff); max-width: 30rem; } .ds-tab { font: 700 0.875rem/1 'Archivo Variable', 'Archivo', system-ui, sans-serif; padding: 0.6rem 1rem; background: var(--bk-paper, #ffffff); color: var(--bk-ink, #161616); border: 0; border-right: 1px solid var(--bk-rule-light, #d4d4d4); border-radius: 0; cursor: pointer; } .ds-tab:hover { background: var(--bk-tint, #f3f3f3); } .ds-tab--on, .ds-tab--on:hover { background: var(--bk-ink, #161616); color: var(--bk-paper, #ffffff); } .ds-tab:focus-visible { outline: 2px solid var(--bk-ink, #161616); outline-offset: -4px; }"
+    },
+    {
+      "name": "Callout",
+      "kind": "card",
+      "refersTo": "callout",
+      "description": "Every callout type is the same ink box; a drawn mark (circled i, or a triangle for warning and danger) tells them apart.",
+      "html": "<aside class=\"ds-callout\"><svg class=\"ds-callout__mark\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linejoin=\"miter\"><path d=\"M12 2.5 22.5 21h-21z\"/><path d=\"M12 9.5v5M12 17v.5\" stroke-linecap=\"square\"/></svg><div class=\"ds-callout__title\">Warning</div><p class=\"ds-callout__body\">Start a new harness session after <code>enclo setup</code>.</p></aside>",
+      "css": ".ds-callout { position: relative; max-width: 34rem; border: 2px solid var(--bk-ink, #161616); border-radius: 0; background: var(--bk-paper, #ffffff); color: var(--bk-ink, #161616); padding: 1rem 1.25rem 0.75rem 3.5rem; font-family: 'Archivo Variable', 'Archivo', system-ui, sans-serif; } .ds-callout__mark { position: absolute; left: 1.1rem; top: 1rem; width: 1.4rem; height: 1.4rem; color: var(--bk-ink, #161616); } .ds-callout__title { font-size: 0.8125rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; } .ds-callout__body { font-size: 0.9375rem; line-height: 1.6; margin: 0.4rem 0 0; } .ds-callout__body code { font-family: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, monospace; font-size: 0.85em; background: var(--bk-tint, #f3f3f3); padding: 0.12em 0.35em; }"
+    },
+    {
+      "name": "Parts List",
+      "kind": "custom",
+      "refersTo": "parts-list",
+      "description": "In the box: a label over a 2px ink rule, rows of drawn icon, heavy quantity, name and muted description over 1px light rules.",
+      "html": "<ul class=\"ds-parts\"><li class=\"ds-parts__head\">In the box</li><li class=\"ds-part\"><svg viewBox=\"0 0 56 56\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"3\" stroke-linejoin=\"round\"><path d=\"M10 22h28v26H10Z\"/><path d=\"M38 22l9-8v26l-9 8\"/><path d=\"M10 22l9-8h28l-9 8\"/></svg><span class=\"ds-part__qty\">1×</span><span><span class=\"ds-part__name\">microVM per sandbox</span><span class=\"ds-part__what\">Alpine Linux as root, with internet access.</span></span></li></ul>",
+      "css": ".ds-parts { list-style: none; margin: 0; padding: 0; max-width: 34rem; border-top: 2px solid var(--bk-ink, #161616); color: var(--bk-ink, #161616); font-family: 'Archivo Variable', 'Archivo', system-ui, sans-serif; } .ds-parts__head { font-size: 0.75rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; padding: 0.5rem 0 0.4rem; border-bottom: 1px solid var(--bk-rule-light, #d4d4d4); } .ds-part { display: grid; grid-template-columns: 2.75rem 2.75rem 1fr; gap: 1rem; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid var(--bk-rule-light, #d4d4d4); } .ds-part svg { width: 2.75rem; height: 2.75rem; } .ds-part__qty { font-size: 1.5rem; font-weight: 900; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; } .ds-part__name { display: block; font-weight: 800; word-spacing: 0.1em; } .ds-part__what { display: block; font-size: 0.9375rem; line-height: 1.45; color: var(--bk-muted, #626262); }"
+    },
+    {
+      "name": "Step Heading",
+      "kind": "custom",
+      "refersTo": "numeral-margin",
+      "description": "A numbered doc h2: 2px ink rule above, numeral hung in the margin at 1180px and up.",
+      "html": "<div class=\"ds-stepwrap\"><h2 class=\"ds-step\"><span class=\"ds-step__num\" aria-hidden=\"true\">1</span>Install</h2></div>",
+      "css": ".ds-stepwrap { padding-left: 6rem; font-family: 'Archivo Variable', 'Archivo', system-ui, sans-serif; color: var(--bk-ink, #161616); } .ds-step { position: relative; font-size: 1.625rem; font-weight: 800; line-height: 1.15; letter-spacing: -0.015em; word-spacing: 0.1em; padding-top: 1rem; border-top: 2px solid var(--bk-ink, #161616); margin: 0; } .ds-step__num { position: absolute; right: calc(100% + 1.5rem); top: 1rem; font-size: 4.5rem; font-weight: 900; line-height: 0.8; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "Page Turn",
+      "kind": "button",
+      "refersTo": "page-turn-hover",
+      "description": "Previous and next: a 2px ink box that inverts to ink on hover.",
+      "html": "<a class=\"ds-turn\" href=\"#\"><span class=\"ds-turn__desc\">Next page</span><span class=\"ds-turn__title\">Connect your harness</span></a>",
+      "css": ".ds-turn { display: grid; gap: 0.35rem; max-width: 20rem; padding: 0.9rem 1.1rem; border: 2px solid var(--bk-ink, #161616); border-radius: 0; background: var(--bk-paper, #ffffff); color: var(--bk-ink, #161616); text-decoration: none; font-family: 'Archivo Variable', 'Archivo', system-ui, sans-serif; transition: background-color 0.15s ease-out, color 0.15s ease-out; } .ds-turn:hover { background: var(--bk-ink, #161616); color: var(--bk-paper, #ffffff); } .ds-turn:focus-visible { outline: 2px solid var(--bk-ink, #161616); outline-offset: 2px; } .ds-turn__desc { font-size: 0.75rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; } .ds-turn__title { font-size: 1.125rem; font-weight: 800; word-spacing: 0.1em; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Assembly Booklet",
+    "overview": "Enclo's docs read like the booklet in a flat-pack box: white paper, one black ink, a giant numeral for each step, a parts list with quantities, and technical line drawings of what you are doing. Setup is three steps, and the page shows them at the size a booklet would, so a reader copies `brew install` and `enclo setup` before reading anything else. Reference pages are the booklet's parts and specification pages: ruled tables, plain headings, no decoration.\n\nEverything structural is drawn with rules. A 2px ink rule frames the nav, the sidebar, each page of the home spread, every command, code block, callout and page turn. A 1px light rule separates rows inside a list or table. There is no colour, no shadow and no rounded corner; emphasis comes from weight (Archivo 800 and 900), from scale, and from inverting a surface to ink with paper text. Dark mode is the same booklet printed in reverse, not a second palette.\n\nThe world refuses the dark-terminal hero with three feature cards that developer docs default to, and refuses the hacker register (green on black, glitch, neon) that a sandbox product invites. \"Enclo\" is a working name, so nothing in the system depends on the word.",
+    "keyCharacteristics": [
+      "One ink on paper; grey only for secondary lines, muted text and quiet fills.",
+      "Archivo at 900 and 800 for numerals and headings, 400 for reading; JetBrains Mono for code only.",
+      "2px ink rules for structure, 1px light rules between rows, square corners everywhere, no shadows.",
+      "Step numerals at booklet scale, in a margin column on wide screens.",
+      "Authored SVG line drawings at one stroke weight, in the same ink.",
+      "Selection is inversion: the active item becomes an ink block with paper text."
+    ],
+    "rules": [
+      {
+        "name": "The One Ink Rule",
+        "body": "There is no accent hue. Links, buttons, selection, callouts of every type, syntax highlighting and the page-load bar are all the ink. If something needs to stand out, make it heavier, bigger, or inverted.",
+        "section": "colors"
+      },
+      {
+        "name": "The Pencil Is Not Text Rule",
+        "body": "Pencil grey draws lines; muted grey sets text. Do not set readable text in pencil grey.",
+        "section": "colors"
+      },
+      {
+        "name": "The Inverted Booklet Rule",
+        "body": "Dark mode is the same booklet in reverse: swap paper and ink, keep every rule, weight and layout. No dark-only colour.",
+        "section": "colors"
+      },
+      {
+        "name": "The Open Word Rule",
+        "body": "Archivo's heavy weights close up word spaces. Every heading, title, item name, sidebar item and nav title at 800 or 900 gets `word-spacing: 0.1em`.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tracking Floor Rule",
+        "body": "Negative tracking grows with size but stops at -0.04em, the numerals' value. Nothing is tracked tighter.",
+        "section": "typography"
+      },
+      {
+        "name": "The Mono Is For Code Rule",
+        "body": "JetBrains Mono sets commands, code blocks, inline code and sandbox identifiers in drawings, nothing else. Labels and buttons are Archivo.",
+        "section": "typography"
+      },
+      {
+        "name": "The Margin Numeral Rule",
+        "body": "A step numeral lives in the margin when there is a margin (1180px and up) and stacks above its heading when there is not. It never sits inline in the heading text.",
+        "section": "layout"
+      },
+      {
+        "name": "The Ruled Box Rule",
+        "body": "A surface that sits above the page gets a 2px ink border, not a shadow. The page-load bar is a plain 3px ink rule with no glow.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Two Rules Rule",
+        "body": "2px ink frames and divides; 1px light rule separates rows. Boxes and dividers take no other border weight and no dashed or dotted border. Drawings are exempt: the SVG strokes, the 3px nav mark and the dashed transfer line are drawn, not borders.",
+        "section": "shapes"
+      },
+      {
+        "name": "The Drawn Mark Rule",
+        "body": "Every callout type (note, tip, info, important, warning, danger, details) is the same ink box. A drawn mark tells them apart: a circled \"i\" for note, tip, info, important and details; a triangle with an exclamation for warning and danger. No colour per type.",
+        "section": "components"
+      }
+    ],
+    "dos": [
+      "**Do** draw every colour from the ink, paper and grey tokens; express emphasis through weight, scale or inversion to an ink block.",
+      "**Do** frame and divide with a 2px ink rule and separate rows with a 1px light rule.",
+      "**Do** keep every box square-cornered (0) and every surface shadowless; give floating surfaces a 2px ink border.",
+      "**Do** set numerals and headings in Archivo 900 or 800 with `word-spacing: 0.1em`, and stop negative tracking at -0.04em.",
+      "**Do** write numbered steps as \"1. Install\" headings so the numeral moves into the margin column at 1180px and up.",
+      "**Do** set every command a reader copies in a command field or code block in JetBrains Mono, one command per step.",
+      "**Do** make new illustrations as authored SVG line drawings: 3-unit ink strokes, 2-unit pencil strokes for secondary lines, round joins, no fills except small ink details.",
+      "**Do** keep motion to one-time, purposeful reveals on cubic-bezier(0.16, 1, 0.3, 1), and leave the final state static under reduced motion.",
+      "**Do** tell callout types apart with the drawn mark only."
+    ],
+    "donts": [
+      "**Don't** introduce an accent hue, including for links, callout types, syntax tokens or focus rings.",
+      "**Don't** add a dark-terminal hero, green-on-black, glitch or neon treatment.",
+      "**Don't** use box shadows, glows or blurred backdrops.",
+      "**Don't** round the corners of boxes, buttons, tabs, inputs or callouts.",
+      "**Don't** set readable text in pencil grey (#8a8a8a); use muted grey.",
+      "**Don't** use JetBrains Mono for labels, buttons or headings.",
+      "**Don't** give a box or divider any border other than 2px ink or 1px light rule, and never a dashed one.",
+      "**Don't** hang identity on the word \"Enclo\"; it is a working name."
+    ]
+  }
+}

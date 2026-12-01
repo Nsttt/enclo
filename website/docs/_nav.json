@@ -1,0 +1,12 @@
+[
+  {
+    "text": "Guide",
+    "link": "/guide/quickstart",
+    "activeMatch": "^/guide/"
+  },
+  {
+    "text": "Reference",
+    "link": "/reference/mcp-tools",
+    "activeMatch": "^/reference/"
+  }
+]

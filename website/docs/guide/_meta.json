@@ -1,0 +1,12 @@
+[
+  { "type": "section-header", "label": "Get started" },
+  "quickstart",
+  "harnesses",
+  { "type": "section-header", "label": "Use it" },
+  "sandboxes",
+  "terminal",
+  { "type": "section-header", "label": "Background" },
+  "limitations",
+  "how-it-works",
+  "building"
+]
