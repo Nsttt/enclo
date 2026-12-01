@@ -72,19 +72,19 @@ Every command but mcp and help takes --json: one JSON document on stdout, and
 on failure a last line {\"error\": MESSAGE, \"error_code\": CODE}; exec --json
 --stream prints JSON lines. ID is a sandbox id, a name, or `current`.
 COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
-  enclo exec current \"apk add git && git --version\"
+  enclo exec current \"apk add python3 && python3 --version\"
   enclo exec current -- ls -la /root
 exec and run exit with the command's status, 124 if it timed out, and 125 if
 enclo failed or the sandbox went down. kill ends a command; stop shuts the
 sandbox down and keeps its disk. run makes a sandbox, runs COMMAND and removes
 it; --push copies DIR in first. push copies DIR's contents to DEST,
 /root/<name of DIR> by default, less what .gitignore leaves out; pull copies
-PATH to DEST, the current directory by default. DUR is seconds or a number
-with s, m, h or d; 0 means never. POLICY is public, none (or --no-network), or
-open where network.open allows it. A sandbox gets 2 vCPUs and 2048 MiB unless
-`enclo config`, ENCLO_CPUS or ENCLO_MEMORY_MIB say otherwise;
-ENCLO_IDLE_TIMEOUT_SECS sets the idle timeout. Sandboxes live in $ENCLO_HOME,
-~/.enclo. --context NAME or ENCLO_CONTEXT sends a command to a deployed host.
+PATH to DEST, the current directory by default. DUR is seconds or a number with
+s, m, h or d; 0 means never. POLICY is public, none (or --no-network), or open
+where network.open allows it. REF is an OCI image, wolfi by default. A sandbox
+gets 2 vCPUs and 2048 MiB unless `enclo config`, ENCLO_CPUS or ENCLO_MEMORY_MIB
+say otherwise; ENCLO_IDLE_TIMEOUT_SECS sets the idle timeout. Sandboxes live in
+$ENCLO_HOME, ~/.enclo. --context NAME or ENCLO_CONTEXT targets a deployed host.
 ";
 
 /// The longest grace `stop` takes: what its processes get before SIGKILL.
@@ -125,7 +125,7 @@ pub enum Invocation {
         /// `--network`, or `none` for `--no-network`. `None` keeps what a
         /// copy's source has, or `public`.
         network: Option<Policy>,
-        /// `--image`: an OCI reference, or `alpine`.
+        /// `--image`: an OCI reference, or `wolfi`.
         image: Option<String>,
         json: bool,
         /// A name for it, checked against the grammar.
@@ -150,7 +150,7 @@ pub enum Invocation {
         /// `--network`, or `none` for `--no-network`. `None` keeps what a
         /// copy's source has, or `public`.
         network: Option<Policy>,
-        /// `--image`: an OCI reference, or `alpine`.
+        /// `--image`: an OCI reference, or `wolfi`.
         image: Option<String>,
         timeout_secs: Option<u64>,
         command: CommandLine,

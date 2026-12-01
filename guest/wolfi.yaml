@@ -1,0 +1,34 @@
+# The packages of the root image every sandbox boots, from Wolfi.
+#
+# This is the file to edit to change what a new sandbox comes with. After
+# editing it, run `guest/mkimage.sh lock` to resolve the packages again and
+# commit both this file and guest/wolfi.lock. The build refuses a lock made
+# from another version of this file.
+#
+# apko reads it: https://github.com/chainguard-dev/apko. The repository is
+# Wolfi's own, so a sandbox's `apk add` installs from the same place.
+contents:
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  repositories:
+    - https://packages.wolfi.dev/os
+  packages:
+    # busybox, apk-tools, glibc, CA certificates and Wolfi's base layout.
+    - wolfi-base
+    # Networking. Wolfi's busybox has no wget, ip, nc or nslookup, so these
+    # bring them back, and curl with them.
+    - wget
+    - curl
+    - iproute2
+    - bind-tools
+    - netcat-openbsd
+    # What an agent reaches for first in a repository.
+    - git
+    - bash
+    - coreutils
+    - openssh-client
+    - make
+    - jq
+archs:
+  - aarch64
+  - x86_64

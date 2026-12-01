@@ -13,8 +13,8 @@ pub const AGENT_GUIDE: &str = "\
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is an Alpine Linux microVM and you are root. Install tools with
-  `apk add`. It uses musl, so binaries built for glibc do not run as they are.
+- A sandbox is a Wolfi Linux microVM and you are root. Install tools with
+  `apk add`. It uses glibc, so most prebuilt Linux binaries run as they are.
 - It has internet access and no access to this computer: no directory of it
   is shared. Copy a project in with `push`, which leaves out what .gitignore
   does, and read files back with `read_file`, with `encoding: \"base64\"` for

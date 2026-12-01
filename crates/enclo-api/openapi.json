@@ -1259,7 +1259,7 @@
               "string",
               "null"
             ],
-            "description": "The image: an OCI reference such as `python:3.12`, pulled and built\nwhen it is not built already, or `alpine`, the image that comes with\nenclo. Absent means a copy's source's image, or `alpine`."
+            "description": "The image: an OCI reference such as `python:3.12`, pulled and built\nwhen it is not built already, or `wolfi`, the image that comes with\nenclo. Absent means a copy's source's image, or `wolfi`."
           },
           "labels": {
             "type": "object",
@@ -1748,7 +1748,7 @@
           },
           "bundled": {
             "type": "boolean",
-            "description": "Whether it is the Alpine image that comes with enclo."
+            "description": "Whether it is the Wolfi image that comes with enclo."
           },
           "created_at": {
             "type": [

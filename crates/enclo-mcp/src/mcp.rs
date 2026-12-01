@@ -106,7 +106,7 @@ exits: `enclo ls` lists them and `enclo rm` removes them.
 
 /// What the model is told about this server before it uses a tool.
 pub const INSTRUCTIONS: &str = "\
-enclo runs commands in sandboxes. A sandbox is an Alpine Linux microVM with its own disk. It \
+enclo runs commands in sandboxes. A sandbox is a Wolfi Linux microVM with its own disk. It \
 has internet access, and no access to the user's machine, its files or private networks, so it \
 is a safe place to run code you do not trust yet. Commands run as root. A sandbox stays up \
 between calls: the first run call boots it, and later ones start at once. Files and installed \
@@ -115,10 +115,11 @@ down after 15 minutes with no command running, even if a server in it is still s
 start a server with `nohup CMD > /tmp/server.log 2>&1 &` and use it from later calls. What a \
 background process prints after its command returned is discarded unless it is redirected. \
 Several commands can run at once. Leave `sandbox` out to use this session's sandbox, which is \
-created on first use and kept afterwards. Install tools with `apk add`, for example `apk add \
-git python3 build-base`. The system is musl, so a binary built for glibc does not run as it \
-is. Get code in with `git clone` after `apk add git`, with write_file, or with push, which \
-copies a directory from the user's machine and leaves out what .gitignore does. read_file with \
+created on first use and kept afterwards. git, curl, wget, bash, make and jq are installed. \
+Install other tools with `apk add`, for example `apk add python3 nodejs build-base`. The \
+system uses glibc, so most prebuilt Linux binaries run as they are. Get code in with `git \
+clone`, with write_file, or with push, which copies a directory from the user's machine and \
+leaves out what .gitignore does. read_file with \
 `encoding: \"base64\"` reads a binary file. Docker and other container runtimes do not work \
 inside a sandbox: start services directly. A run call waits at most 45 seconds. A longer \
 command comes back as still running with an exec_id, and calling run again with that exec_id \
@@ -980,7 +981,7 @@ mod tests {
         assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
         let instructions = result["instructions"].as_str().unwrap();
         for words in [
-            "Alpine Linux microVM",
+            "Wolfi Linux microVM",
             "internet access",
             "no access to the user's machine",
             "persist",
@@ -989,7 +990,7 @@ mod tests {
             "nohup",
             "Several commands can run at once",
             "apk add",
-            "musl",
+            "glibc",
             "git clone",
             "write_file",
             "Docker",

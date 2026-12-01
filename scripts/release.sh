@@ -18,7 +18,7 @@
 #                                           lib/libkrun.so.1 and lib/libkrunfw.so.5
 #                                           at $ORIGIN/../lib
 #     share/enclo/system.erofs              the guest agent
-#     share/enclo/rootfs.erofs              Alpine, the image sandboxes boot
+#     share/enclo/rootfs.erofs              Wolfi, the image sandboxes boot
 #     share/enclo/sandbox-template.ext4.sparse
 #     share/enclo/files.sha256              every file in the tree, signed
 #     share/enclo/files.sha256.sig
@@ -230,9 +230,9 @@ install -m 0644 guest/out/rootfs.erofs "$stage/share/enclo/rootfs.erofs"
 
 # What the tarball bundles, and under which licence: libkrun is
 # Apache-2.0, libkrunfw is LGPL-2.1 and holds a GPL-2.0 Linux kernel, whose
-# source a binary has to come with, and Alpine is a collection of its own.
+# source a binary has to come with, and Wolfi is a collection of its own.
 licenses=$stage/share/licenses
-mkdir -p "$licenses/libkrun" "$licenses/libkrunfw" "$licenses/alpine"
+mkdir -p "$licenses/libkrun" "$licenses/libkrunfw" "$licenses/wolfi"
 tar -xzOf "guest/out/cache/libkrun-$(sed -n 's/^libkrun //p' "$vmm/VERSIONS").tar.gz" \
     "libkrun-$(sed -n 's/^libkrun //p' "$vmm/VERSIONS")/LICENSE" >"$licenses/libkrun/LICENSE"
 cp "$vmm/LICENSE-LGPL-2.1-only" "$vmm/LICENSE-GPL-2.0-only" "$licenses/libkrunfw/"
@@ -248,11 +248,21 @@ and the libkrunfw source of the same version:
 
   https://github.com/libkrun/libkrunfw/archive/refs/tags/v$(sed -n 's/^libkrunfw //p' "$vmm/VERSIONS").tar.gz
 EOF
-cat >"$licenses/alpine/SOURCE" <<'EOF'
-share/enclo/rootfs.erofs is the Alpine Linux minirootfs, unchanged. Each
-package in it is under its own licence; /lib/apk/db/installed in the image
-lists them. Alpine's sources are at https://gitlab.alpinelinux.org/alpine.
+cat >"$licenses/wolfi/SOURCE" <<'EOF'
+share/enclo/rootfs.erofs is Wolfi, built with apko from the packages that
+guest/wolfi.yaml in enclo's source lists, at the versions guest/wolfi.lock
+pins, and holds nothing else. Each package is under its own licence:
+PACKAGES beside this file lists every package with its version and licence,
+as /usr/lib/apk/db/installed in the image does. Wolfi builds each package
+from the recipe of the same name at https://github.com/wolfi-dev/os, which
+names the upstream source it is built from.
 EOF
+# The image's own package database is the list, so it cannot drift from
+# what the image holds.
+tar -xOf "guest/out/cache/wolfi-rootfs-${vmm_dir#*-}.tar" usr/lib/apk/db/installed |
+    awk '/^P:/ { p = substr($0, 3) } /^V:/ { v = substr($0, 3) } /^L:/ { print p, v, substr($0, 3) }' \
+        >"$licenses/wolfi/PACKAGES"
+[ -s "$licenses/wolfi/PACKAGES" ] || die "could not list the packages of the Wolfi image"
 
 echo "==> the manifest"
 "$tool" manifest "$stage" "$stage/share/enclo/files.sha256"

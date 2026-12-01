@@ -125,7 +125,7 @@ fn the_node_says_its_version_and_what_it_has() {
     assert_eq!(node.version, service::VERSION);
     assert_eq!(node.api, "v1");
     assert_eq!(node.disk.sandbox_disk_mib, 64);
-    assert_eq!(node.images, ["alpine"]);
+    assert_eq!(node.images, ["wolfi"]);
     assert_eq!(node.policies, ["public", "none"]);
     assert!(node.health.ok, "{:?}", node.health);
     assert_eq!(node.capacity.running_sandboxes, 0);

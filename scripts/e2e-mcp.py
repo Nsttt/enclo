@@ -535,7 +535,7 @@ def run_checks(tmp, home, enclo, env, start):
     holds("and has a version", result["serverInfo"]["version"], r"^\d+\.\d+\.\d+$")
     check("it offers tools", isinstance(result["capabilities"].get("tools"), dict))
     holds("its instructions say what a sandbox is", result["instructions"],
-          r"Alpine Linux microVM.*apk add.*git clone")
+          r"Wolfi Linux microVM.*apk add.*git clone")
     required = ["Background processes", "15 minutes", "Several commands can run at once",
                 "stop", "shutdown", "push", "base64", "Docker", "apk add", "exec_id"]
     missing_words = [w for w in required if w.lower() not in result["instructions"].lower()]
@@ -654,8 +654,8 @@ def run_checks(tmp, home, enclo, env, start):
     holds("and carries stdout", text, r"\nstdout:\nhello\n")
     holds("and stderr", text, r"\nstderr:\noops\n")
     check(f"it took {took:.2f}s, sandbox creation and boot included", took < 10 + 2 * one)
-    text = server.text("run", {"command": "uname -sr && cat /etc/alpine-release"})
-    holds("a sandbox is Linux, and Alpine", text, r"stdout:\nLinux \d+\.\d+.*\n\d+\.\d+")
+    text = server.text("run", {"command": "uname -sr && . /etc/os-release && echo $ID"})
+    holds("a sandbox is Linux, and Wolfi", text, r"stdout:\nLinux \d+\.\d+.*\nwolfi\n")
     server.text("run", {"command": "mkdir -p /srv/data && echo kept > /srv/data/note"})
     text = server.text("run", {"command": "cat note; pwd", "cwd": "/srv/data"})
     holds("a file written by one run is there in the next, and cwd is honoured", text,
@@ -913,9 +913,11 @@ def run_checks(tmp, home, enclo, env, start):
           not is_error and "exit code 0" in blocks[0] and "second-done\n" in blocks[0],
           blocks[0][:300])
 
-    text = server.text("run", {"command": "apk add -q busybox-extras >/dev/null 2>&1; "
-                                          "mkdir -p /srv/www && echo served > /srv/www/index.html && "
-                                          "nohup busybox-extras httpd -f -p 8080 -h /srv/www "
+    # Wolfi's busybox has no httpd, so the server is nc from the image, one
+    # response per connection.
+    text = server.text("run", {"command": "mkdir -p /srv/www && echo served > /srv/www/index.html && "
+                                          "nohup sh -c 'while :; do { printf \"HTTP/1.0 200 OK\\r\\n\\r\\n\"; "
+                                          "cat /srv/www/index.html; } | nc -N -l 8080; done' "
                                           "> /tmp/server.log 2>&1 & echo started"})
     holds("a server started in the background returns at once", text, r"exit code 0.*started\n")
     text = server.text("run", {"command": "sleep 1; wget -qO- http://localhost:8080/"})

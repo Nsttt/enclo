@@ -121,7 +121,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add aarch64-unknown-linux-musl
       - name: Tools for the guest images
-        run: brew install erofs-utils e2fsprogs
+        run: brew install erofs-utils e2fsprogs apko
       - uses: actions/cache@v4
         with:
           path: |
