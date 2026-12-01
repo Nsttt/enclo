@@ -2494,12 +2494,14 @@ pub(crate) mod tests {
         assert_eq!(bench.stdout_of(quick.exec), "second\n");
         assert_eq!(bench.stdout_of(slow.exec), "");
         assert_eq!(bench.result_of(quick.exec), quick_record);
-        // Each command had its own stream.
-        let starts: Vec<u32> = lock(&bench.log.frames)
+        // Each command had its own stream. Each job's thread sends its own
+        // start, so on a slow host the second can reach the agent first.
+        let mut starts: Vec<u32> = lock(&bench.log.frames)
             .iter()
             .filter(|f| matches!(f.body, Some(Body::ExecStart(_))))
             .map(|f| f.stream)
             .collect();
+        starts.sort_unstable();
         assert_eq!(starts, [1, 2]);
     }
 
