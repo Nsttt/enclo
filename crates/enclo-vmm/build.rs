@@ -84,6 +84,12 @@ fn main() {
         Some(dir) => {
             println!("cargo:rustc-link-search=native={dir}");
             println!("cargo:libdir={dir}");
+            // This crate's own test binary links libkrun too, and no binary
+            // crate's build script reaches it. The project's builds of
+            // libkrun, which CI and the release use, are named
+            // @rpath/libkrun.1.dylib, so without this the tests cannot load
+            // it. Homebrew's records a full path, and the rpath does no harm.
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
         }
         None => {
             // Cargo keeps a build script's answer until one of its inputs
