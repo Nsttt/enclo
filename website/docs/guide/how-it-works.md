@@ -26,7 +26,7 @@ supervisor process, and stopped sandboxes leave no host processes running.
 
 ```text
 harness ── stdio ──▶ enclo mcp ──▶ supervisor (per sandbox) ──▶ microVM
-                                    run/ctl.sock                  Alpine guest, agent as init
+                                    run/ctl.sock                  Wolfi guest, agent as init
 ```
 
 ## Where this is going

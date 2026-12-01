@@ -14,11 +14,12 @@ enclo-<version>-darwin-arm64/
   lib/libkrun.1.dylib                   our builds, @rpath install names
   lib/libkrunfw.5.dylib
   share/enclo/system.erofs              the guest agent
-  share/enclo/rootfs.erofs              Alpine
+  share/enclo/rootfs.erofs              Wolfi, the packages guest/wolfi.lock pins
   share/enclo/sandbox-template.ext4.sparse
   share/enclo/files.sha256              every file above, and its signature
   share/enclo/files.sha256.sig
-  share/licenses/                       libkrun, libkrunfw and its kernel source, Alpine
+  share/licenses/                       libkrun, libkrunfw and its kernel source,
+                                        and Wolfi's packages with their licences
 ```
 
 Nothing is downloaded or built at install time. On first use `enclo` copies
@@ -31,8 +32,13 @@ removes a file a running sandbox uses. D29 in the
 libkrun from its release tarball, and libkrunfw from the prebuilt kernel
 bundle its project publishes for macOS builders. It needs Rust and the
 Command Line Tools, and nothing from Homebrew. `guest/build.sh` builds the
-images, and needs Homebrew's `erofs-utils` and `e2fsprogs` on the machine
-that builds a release, not on the machines that install one.
+images, and needs Homebrew's `erofs-utils`, `e2fsprogs` and `apko` on the
+machine that builds a release, not on the machines that install one. The
+Wolfi image is built from the packages `guest/wolfi.lock` pins, so a release
+holds the versions that were committed. `share/licenses/wolfi/PACKAGES`
+lists each of them with its licence, taken from the image's own package
+database. To ship newer Wolfi packages, run `guest/mkimage.sh lock` and
+commit the lock before building the release.
 
 ## The Linux release
 
@@ -50,7 +56,8 @@ later. `scripts/release.sh` builds `enclo` and the shim with
 `cargo zigbuild --target x86_64-unknown-linux-gnu.2.34`, so the machine
 that builds it can be newer, and refuses a binary that asks for a newer
 glibc. That machine needs `cargo-zigbuild`, `zig`, `patchelf`, and
-`erofs-utils` and `e2fsprogs` for the guest images.
+`erofs-utils`, `e2fsprogs` and apko for the guest images.
+`scripts/install-apko.sh` installs that apko.
 
 ## Making a release
 

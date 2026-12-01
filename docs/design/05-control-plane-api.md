@@ -540,7 +540,7 @@ talk to the same sandboxes.
 The `enclo` command keeps the terminal commands of the interim one, D32
 and D34 in the decision log, and they now go through the daemon. `enclo
 new` and `enclo exec` are names this design does not have, and `enclo run`
-takes a command and no image, because the guest is always Alpine. The MCP
+takes a command, and an image with `--image`, Wolfi when it has none. The MCP
 server keeps its nine tools. [What is built](#what-is-built) lists the
 rest.
 
@@ -780,8 +780,9 @@ Where they differ from the sections above:
 - **Create.** It boots and waits as described, unless `?start=false`, which
   `enclo new` and the MCP `create` tool send: their sandboxes boot on the
   first command, as the interim command's did. `image` takes an OCI
-  reference, pulled and built on first use by D37, or `alpine`, the bundled
-  root. A copy keeps its source's image unless the request names one.
+  reference, pulled and built on first use by D37, or `wolfi` or `default`,
+  the bundled root, which is also what no `image` means (D40). `alpine` is
+  Docker Hub's, pulled like any other. A copy keeps its source's image unless the request names one.
   `network.policy` takes `public`, `none` and `open`, and `disk_mib` only
   the one size, 64 GiB. `open` needs `network.open` in the config and is
   refused with `policy_denied` otherwise, and always for a sandbox labelled

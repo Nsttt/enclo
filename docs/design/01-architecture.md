@@ -542,8 +542,8 @@ symbolic links.
 
 `packaging/` describes a release, and a release is self-contained. It holds
 `enclo`, `enclo-shim`, the project's own builds of the VMM and the guest
-kernel library, the system image, a small Alpine root image that
-`enclo doctor` and the smoke tests boot, a pinned `mkfs.erofs`, and one
+kernel library, the system image, the Wolfi root image that every new
+sandbox boots unless it names another (D40), a pinned `mkfs.erofs`, and one
 writable-disk template. The shim finds its two libraries by a path
 relative to itself, so no install step writes an absolute path into it. D29
 records that, and it supersedes D21. The CLI checks a release tarball
