@@ -20,9 +20,11 @@
 //! sends them in its requests, so the daemon started by one client does
 //! not apply them to every other.
 //!
-//! What this file leaves out: the system socket, contexts and SSH, which
-//! arrive in milestone 2. A client never falls back from one daemon to
-//! another.
+//! [`resolve`] is what a command calls. It reads the context: a deployed
+//! host is reached over SSH, and `local` is this machine, where a host that
+//! `enclo deploy` installed has a system daemon on [`SYSTEM_SOCKET`], which
+//! is used and never joined by a per-user one. A client never falls back
+//! from one daemon to another.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -64,6 +66,75 @@ pub fn log_dir(home: &Path) -> PathBuf {
 /// The client's own version.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Where the system daemon of a deployed host listens. `ENCLO_SYSTEM_SOCKET`
+/// moves it, for tests.
+pub const SYSTEM_SOCKET: &str = "/run/enclo/enclod.sock";
+
+pub fn system_socket() -> PathBuf {
+    std::env::var_os("ENCLO_SYSTEM_SOCKET")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(SYSTEM_SOCKET), PathBuf::from)
+}
+
+/// A client of the daemon the context of this command names, with the
+/// context's name: `local`, or a deployed host over SSH. `asked` is a
+/// `--context` from the command line.
+pub fn resolve(home: &Path, program: &Path, asked: Option<&str>) -> Result<(Client, String)> {
+    let resolved = crate::context::Contexts::load(home)?.resolve(asked)?;
+    let client = match &resolved.remote {
+        None => this_machine(home, program)?,
+        Some(remote) => Client::ssh(crate::transport::Ssh {
+            destination: remote.ssh.clone(),
+            port: remote.port,
+            key: remote.key.clone(),
+            control_dir: crate::transport::control_dir(home),
+            remote_command: remote
+                .remote_command
+                .clone()
+                .unwrap_or_else(|| crate::transport::DIAL_COMMAND.to_owned()),
+        }),
+    };
+    Ok((client, resolved.name))
+}
+
+/// This machine's daemon: the system one when this host has one, else the
+/// user's own, started when it is not running. Never a user's own beside a
+/// system one: that would be a second set of sandboxes nobody asked for.
+pub fn this_machine(home: &Path, program: &Path) -> Result<Client> {
+    let system = system_socket();
+    if fs::symlink_metadata(&system).is_err() {
+        return local(home, program);
+    }
+    let dir = system.parent().unwrap_or(Path::new("/"));
+    let name = system
+        .file_name()
+        .map_or_else(|| SOCKET.into(), |n| n.to_string_lossy().into_owned());
+    match crate::unix::connect(dir, &name, Duration::from_secs(5)) {
+        Ok(Some(_)) => Ok(Client::at(dir, &name)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let user = std::env::var("USER").unwrap_or_else(|_| "<user>".to_owned());
+            Err(coded(
+                Code::PolicyDenied,
+                format!(
+                    "this host's enclo daemon listens on {}, and {user} may not use it. Add \
+                     {user} to the enclo group, with `enclo deploy --grant {user}` from the \
+                     machine that deployed or `sudo usermod -aG enclo {user}` here, and log in \
+                     again",
+                    system.display()
+                ),
+            ))
+        }
+        Ok(None) | Err(_) => Err(crate::error::coded_retry(
+            Code::Unavailable,
+            format!(
+                "this host's enclo daemon is not answering on {}. `systemctl status enclod` \
+                 says why",
+                system.display()
+            ),
+        )),
+    }
 }
 
 /// A client of the local daemon of `home`, started from `program` when it is

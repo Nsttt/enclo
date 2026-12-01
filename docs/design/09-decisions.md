@@ -1421,3 +1421,42 @@ recorded and not applied. Nothing collects images nobody uses but
 **Revisit if.** An image fails to build or to boot because of a layer quirk
 the unit tests do not cover. Or a pinned `mkfs.erofs` ships, which removes
 the host dependency.
+
+## D38. Contexts reach a host with one `ssh` per request over a shared connection
+
+**Decision.** A context is `local` or a deployed host, named in
+`~/.enclo/contexts.json` with its SSH destination, port, key and, where
+needed, the command to run there. The command a request uses is the first
+of `--context`, `ENCLO_CONTEXT`, the file's `current`, and `local`, and
+`enclo mcp` resolves it once and keeps it for its session. A remote context
+sends each HTTP request through a new `ssh -T <destination> enclo
+dial-stdio`, and every one of those shares one connection through
+OpenSSH's ControlMaster, with its control socket in `~/.enclo/run/ssh/`
+and kept for a minute after the last request. `dial-stdio` on the host
+copies its standard input and output to this machine's daemon: the system
+daemon's `/run/enclo/enclod.sock` when the host has one, else the user's
+own, started as a local client would. A client never starts a per-user
+daemon beside a system one, and someone who may not open the system socket
+is told to join the `enclo` group. A context that does not answer is an
+error with what `ssh` said, and nothing falls back to `local`.
+
+**Considered.** One long-lived `ssh` per client carrying many requests,
+which needs a multiplexing protocol of our own on top of HTTP/1.1. The
+contexts in `~/.enclo/config.toml`, as 05-control-plane-api says, which
+does not exist yet; `config.json` validates its keys strictly and holds
+settings, not a list of hosts.
+
+**Why.** A request per `ssh` keeps the client's HTTP code the same for a
+socket and a host, and HTTP/1.1 closes after one exchange anyway.
+ControlMaster makes the per-request cost an SSH channel, not a login. The
+first call to a host through a jump host took 1.8 s from this Mac, and
+later ones well under that.
+
+**Cost.** Every request starts an `ssh` process. A host that is reached
+only through a jump host needs it in `~/.ssh/config`, since a context has
+no field for SSH options; the tests used `ENCLO_SSH` with a wrapper. The
+control socket's path has to fit the 104 bytes of a Unix socket path on
+macOS, which a deep `ENCLO_HOME` can exceed.
+
+**Revisit if.** The per-request cost shows in a harness session, or
+contexts need SSH options of their own.

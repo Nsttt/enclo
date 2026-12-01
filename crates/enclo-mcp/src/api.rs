@@ -52,6 +52,9 @@ struct Inner {
     program: PathBuf,
     client: Mutex<Option<Client>>,
     pruned: AtomicBool,
+    /// The context, resolved at the first call and kept for the session:
+    /// a server does not move to another host under its harness.
+    context: std::sync::OnceLock<String>,
 }
 
 impl Api {
@@ -62,6 +65,7 @@ impl Api {
                 program,
                 client: Mutex::new(None),
                 pruned: AtomicBool::new(false),
+                context: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -75,14 +79,25 @@ impl Api {
     /// the error names the fix.
     fn client(&self) -> Result<Client> {
         let mut held = self.inner.client.lock().unwrap_or_else(|p| p.into_inner());
+        // A deployed host is not asked whether it answers before each
+        // call: over SSH that would be a login for nothing, and the call
+        // says so itself when it does not.
         if let Some(client) = held.as_ref()
-            && client.open()?.is_some()
+            && (matches!(client.endpoint(), enclo_api::transport::Endpoint::Ssh(_))
+                || client.open()?.is_some())
         {
             return Ok(client.clone());
         }
         let home = Api::home()?;
-        crate::home::Dist::find(&home)?;
-        let client = enclo_api::connect::local(home.root(), &self.inner.program)?;
+        let asked = self.inner.context.get().cloned();
+        let resolved =
+            enclo_api::context::Contexts::load(home.root())?.resolve(asked.as_deref())?;
+        if resolved.remote.is_none() {
+            crate::home::Dist::find(&home)?;
+        }
+        let (client, name) =
+            enclo_api::connect::resolve(home.root(), &self.inner.program, Some(&resolved.name))?;
+        let _ = self.inner.context.set(name);
         *held = Some(client.clone());
         drop(held);
         if !self.inner.pruned.swap(true, Ordering::SeqCst) {

@@ -14,7 +14,6 @@
 //! and 3, which carry the same requests.
 
 use std::io::{BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +24,7 @@ use serde::de::DeserializeOwned;
 use crate::error::{Code, coded, coded_retry};
 use crate::http::{ChunkedWriter, Response, encode, write_head};
 use crate::query::OutputQuery;
+use crate::transport::{Conn, Endpoint, Ssh};
 use crate::types::*;
 
 /// How long a connect may take.
@@ -36,13 +36,12 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_JSON: usize = 64 * 1024 * 1024;
 
 /// A response whose body is a stream, such as a tar archive.
-pub type Stream = Response<BufReader<UnixStream>>;
+pub type Stream = Response<BufReader<Conn>>;
 
-/// The daemon at one socket.
+/// One daemon, on this machine or reached over SSH.
 #[derive(Clone, Debug)]
 pub struct Client {
-    dir: PathBuf,
-    name: String,
+    endpoint: Endpoint,
 }
 
 /// A request body.
@@ -56,35 +55,79 @@ impl Client {
     /// The daemon listening on the socket `name` in `dir`.
     pub fn at(dir: &Path, name: &str) -> Client {
         Client {
-            dir: dir.to_owned(),
-            name: name.to_owned(),
+            endpoint: Endpoint::Unix {
+                dir: dir.to_owned(),
+                name: name.to_owned(),
+            },
         }
     }
 
+    /// The daemon a host's `enclo dial-stdio` reaches, over SSH.
+    pub fn ssh(target: Ssh) -> Client {
+        Client {
+            endpoint: Endpoint::Ssh(target),
+        }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The socket of a local daemon. For a daemon over SSH, the
+    /// destination, for messages.
     pub fn socket(&self) -> PathBuf {
-        self.dir.join(&self.name)
-    }
-
-    /// A connection, or `None` when nothing listens.
-    pub fn open(&self) -> Result<Option<UnixStream>> {
-        let stream = crate::unix::connect(&self.dir, &self.name, CONNECT_TIMEOUT)
-            .with_context(|| format!("connecting to {}", self.socket().display()))?;
-        if let Some(stream) = &stream {
-            stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        match &self.endpoint {
+            Endpoint::Unix { dir, name } => dir.join(name),
+            Endpoint::Ssh(ssh) => PathBuf::from(format!("ssh://{}", ssh.destination)),
         }
-        Ok(stream)
     }
 
-    fn connected(&self) -> Result<UnixStream> {
+    /// A connection, or `None` when nothing listens. Over SSH there is
+    /// always one, and a daemon that is not there shows in the reply.
+    pub fn open(&self) -> Result<Option<Conn>> {
+        match &self.endpoint {
+            Endpoint::Unix { dir, name } => {
+                let stream = crate::unix::connect(dir, name, CONNECT_TIMEOUT)
+                    .with_context(|| format!("connecting to {}", self.endpoint.describe()))?;
+                stream
+                    .map(|stream| Conn::unix(stream, REPLY_TIMEOUT))
+                    .transpose()
+                    .map_err(anyhow::Error::from)
+            }
+            Endpoint::Ssh(ssh) => Conn::ssh(ssh).map(Some),
+        }
+    }
+
+    fn connected(&self) -> Result<Conn> {
         self.open()?.ok_or_else(|| {
             coded_retry(
                 Code::Unavailable,
                 format!(
                     "the enclo daemon is not running at {}",
-                    self.socket().display()
+                    self.endpoint.describe()
                 ),
             )
         })
+    }
+
+    /// A reply that did not come over SSH says what `ssh` said.
+    fn read_reply(&self, conn: Conn, method: &str, target: &str) -> Result<Stream> {
+        let said = conn.said();
+        match Response::read(BufReader::new(conn)) {
+            Ok(response) => Ok(response),
+            Err(err) => {
+                let said = said.and_then(|said| said.text());
+                let err = anyhow::Error::from(err).context(format!("{method} {target}"));
+                Err(match said {
+                    Some(said) => coded_retry(
+                        Code::Unavailable,
+                        format!("{} did not answer: {said}", self.endpoint.describe()),
+                    )
+                    .context(format!("{err:#}")),
+                    None => err,
+                })
+            }
+        }
     }
 
     /// Sends one request and reads the head of its response.
@@ -102,7 +145,7 @@ impl Client {
         write_head(&mut stream, method, target, &headers)?;
         stream.write_all(bytes)?;
         stream.flush()?;
-        Response::read(BufReader::new(stream)).with_context(|| format!("{method} {target}"))
+        self.read_reply(stream, method, target)
     }
 
     /// Sends a request whose body `write` makes as it goes, in chunks.
@@ -123,26 +166,26 @@ impl Client {
                 ("Content-Type", content_type.to_owned()),
             ],
         )?;
-        let mut chunked = ChunkedWriter::new(std::io::BufWriter::with_capacity(
-            256 * 1024,
-            stream.try_clone()?,
-        ));
-        let wrote = write(&mut chunked)
-            .and_then(|()| chunked.finish().map(drop).map_err(anyhow::Error::from));
+        let wrote = {
+            let mut chunked =
+                ChunkedWriter::new(std::io::BufWriter::with_capacity(256 * 1024, &mut stream));
+            write(&mut chunked)
+                .and_then(|()| chunked.finish().map(drop).map_err(anyhow::Error::from))
+        };
         if let Err(err) = wrote {
             if !is_peer_gone(&err) {
                 // This side failed. The daemon must not take a cut stream
                 // for a whole one, so the connection is closed without the
                 // last chunk.
-                let _ = stream.shutdown(std::net::Shutdown::Write);
+                stream.shutdown_write();
                 return Err(err);
             }
             // The daemon closed its end while this wrote, which it does
             // when it refused the request or the sandbox's side failed. Its
             // answer says why.
-            return Response::read(BufReader::new(stream)).map_err(|_| err);
+            return self.read_reply(stream, method, target).map_err(|_| err);
         }
-        Response::read(BufReader::new(stream)).with_context(|| format!("{method} {target}"))
+        self.read_reply(stream, method, target)
     }
 
     /// Sends a request and reads its JSON reply, or the error in it.

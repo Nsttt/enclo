@@ -15,10 +15,12 @@
 
 pub mod client;
 pub mod connect;
+pub mod context;
 pub mod error;
 pub mod http;
 pub mod openapi;
 pub mod query;
+pub mod transport;
 pub mod types;
 pub mod unix;
 

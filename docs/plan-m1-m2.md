@@ -161,3 +161,9 @@ Each step names the design sections it implements.
   non-root user in the kvm group: install, doctor, a sandbox. The
   per-user daemon on Linux is the same code as on macOS. enclo-dev has a
   `tester` user, zig and cargo-zigbuild for this; remove them with it.
+- 2026-12-01: steps reordered: 9, 10 and 11 (the system daemon, contexts
+  and deploy) before 8 and 12, since deploy is what the owner asked for.
+  Step 10's client side built, D38: contexts, `enclo use`, `--context`,
+  `dial-stdio`, the system socket rule. A context from this Mac drove
+  enclo-dev's per-user daemon: run, new, exec, ls, push and pull. The
+  forced-command key comes with deploy.

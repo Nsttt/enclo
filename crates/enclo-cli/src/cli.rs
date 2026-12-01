@@ -20,7 +20,7 @@
 //! their own files untouched.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ usage:
   enclo prune [--older-than DAYS] [--dry-run]
   enclo config [get KEY | set KEY VALUE | unset KEY]
   enclo stop ID... | --all [--grace SECS]
-  enclo ls
+  enclo ls | use CONTEXT | context [ls | add NAME USER@HOST | rm NAME]
   enclo rm ID... | --all [--force]
   enclo doctor | status | node
   enclo setup [claude-code|codex] [--print] [--remove] | uninstall [--yes]
@@ -75,16 +75,16 @@ COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
   enclo exec current \"apk add git && git --version\"
   enclo exec current -- ls -la /root
 exec and run exit with the command's status, 124 if it timed out, and 125 if
-enclo failed or the sandbox went down. kill ends a command and leaves the
-sandbox up; stop shuts it down and keeps its disk. run makes a sandbox, runs
-COMMAND and removes it; --push copies DIR in first and runs COMMAND there.
-push copies DIR's contents to DEST, /root/<name of DIR> by default, leaving
-out what .gitignore does. pull copies PATH to DEST, the current directory by
-default. DUR is seconds or a number with s, m, h or d; 0 means never. POLICY
-is public, none (also --no-network), or open where network.open allows it.
-2 vCPUs and 2048 MiB unless `enclo config`, ENCLO_CPUS or ENCLO_MEMORY_MIB
-say otherwise; ENCLO_IDLE_TIMEOUT_SECS sets the idle timeout. Sandboxes live
-under $ENCLO_HOME, by default ~/.enclo.
+enclo failed or the sandbox went down. kill ends a command; stop shuts the
+sandbox down and keeps its disk. run makes a sandbox, runs COMMAND and removes
+it; --push copies DIR in first. push copies DIR's contents to DEST,
+/root/<name of DIR> by default, less what .gitignore leaves out; pull copies
+PATH to DEST, the current directory by default. DUR is seconds or a number
+with s, m, h or d; 0 means never. POLICY is public, none (or --no-network), or
+open where network.open allows it. A sandbox gets 2 vCPUs and 2048 MiB unless
+`enclo config`, ENCLO_CPUS or ENCLO_MEMORY_MIB say otherwise;
+ENCLO_IDLE_TIMEOUT_SECS sets the idle timeout. Sandboxes live in $ENCLO_HOME,
+~/.enclo. --context NAME or ENCLO_CONTEXT sends a command to a deployed host.
 ";
 
 /// The longest grace `stop` takes: what its processes get before SIGKILL.
@@ -205,6 +205,13 @@ pub enum Invocation {
     Image {
         action: ImageAction,
     },
+    /// `enclo context` and `enclo use`.
+    Context {
+        action: ContextAction,
+    },
+    /// Copies standard input and output to this machine's daemon, for a
+    /// client on another machine that ran it over SSH. Not in the usage.
+    DialStdio,
     Doctor,
     /// The daemon role. Clients start it; people do not.
     Daemon {
@@ -641,6 +648,46 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             };
             Ok(Invocation::Image { action })
         }
+        "dial-stdio" => {
+            no_arguments("dial-stdio", &scan("dial-stdio", rest, &[], &[])?)?;
+            Ok(Invocation::DialStdio)
+        }
+        "use" => {
+            let scan = scan("use", rest, &[], &[])?;
+            match scan.positional.as_slice() {
+                [name] => Ok(Invocation::Context {
+                    action: ContextAction::Use(name.clone()),
+                }),
+                _ => Err("`enclo use` takes the name of a context, or `local`".to_owned()),
+            }
+        }
+        "context" => {
+            let scan = scan("context", rest, &["port", "key", "remote-command"], &[])?;
+            let words = scan.positional.clone();
+            let action = match words.as_slice() {
+                [] => ContextAction::List,
+                [ls] if ls == "ls" => ContextAction::List,
+                [add, name, ssh] if add == "add" => ContextAction::Add {
+                    name: name.clone(),
+                    remote: enclo_api::context::Remote {
+                        ssh: ssh.clone(),
+                        port: scan.number("port", "a port number")?,
+                        key: scan.value("key").map(PathBuf::from),
+                        remote_command: scan.value("remote-command").map(str::to_owned),
+                        arch: None,
+                    },
+                },
+                [rm, name] if rm == "rm" => ContextAction::Remove(name.clone()),
+                _ => {
+                    return Err(
+                        "`enclo context` takes `ls`, `add NAME USER@HOST [--port N] [--key PATH]` \
+                         or `rm NAME`"
+                            .to_owned(),
+                    );
+                }
+            };
+            Ok(Invocation::Context { action })
+        }
         "doctor" => {
             no_arguments("doctor", &scan("doctor", rest, &[], &[])?)?;
             Ok(Invocation::Doctor)
@@ -732,6 +779,13 @@ pub fn main(args: &[String]) -> ExitCode {
     };
     let (args, json) = take_json(args);
     JSON.store(json, Ordering::Relaxed);
+    let args = match take_context(&args) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("enclo: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
     let args = &args[..];
 
     let invocation = match parse(args) {
@@ -767,6 +821,8 @@ pub fn main(args: &[String]) -> ExitCode {
             Ok(0)
         }
         Invocation::Setup(rest) => return setup::run(&rest),
+        Invocation::DialStdio => dial_stdio(),
+        Invocation::Context { action } => context_command(action),
         Invocation::Mcp(rest) => return mcp::run(&rest),
         Invocation::New {
             cpus,
@@ -1347,6 +1403,85 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
     } else {
         EXIT_FAILURE
     })
+}
+
+/// What `enclo context` or `enclo use` was asked to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextAction {
+    List,
+    Add {
+        name: String,
+        remote: enclo_api::context::Remote,
+    },
+    Remove(String),
+    Use(String),
+}
+
+fn context_command(action: ContextAction) -> Result<u8> {
+    use enclo_api::context::{Contexts, LOCAL};
+    let home = Home::from_env()?;
+    let mut contexts = Contexts::load(home.root())?;
+    match action {
+        ContextAction::List => {
+            let current = contexts.resolve(CONTEXT.get().map(String::as_str))?.name;
+            if json_mode() {
+                print_doc(&json!({
+                    "current": current,
+                    "contexts": contexts.contexts,
+                }));
+                return Ok(0);
+            }
+            let mark = |name: &str| if name == current { "*" } else { " " };
+            println!("{} {:<16} this machine", mark(LOCAL), LOCAL);
+            for (name, remote) in &contexts.contexts {
+                let port = remote
+                    .port
+                    .map(|p| format!(" port {p}"))
+                    .unwrap_or_default();
+                let arch = remote
+                    .arch
+                    .as_deref()
+                    .map(|a| format!(", {a}"))
+                    .unwrap_or_default();
+                println!("{} {:<16} ssh {}{port}{arch}", mark(name), name, remote.ssh);
+            }
+        }
+        ContextAction::Add { name, remote } => {
+            contexts.add(&name, remote)?;
+            contexts.save(home.root())?;
+            if !json_mode() {
+                println!("added context {name}. `enclo use {name}` makes it current");
+            }
+        }
+        ContextAction::Remove(name) => {
+            contexts.remove(&name)?;
+            contexts.save(home.root())?;
+            if !json_mode() {
+                println!("removed context {name}");
+            }
+        }
+        ContextAction::Use(name) => {
+            contexts.use_context(&name)?;
+            contexts.save(home.root())?;
+            if !json_mode() {
+                println!("new commands and new harness sessions use {name}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// `enclo dial-stdio`: this machine's daemon, on standard input and
+/// output. A forced command in `authorized_keys` runs it for a client on
+/// another machine.
+fn dial_stdio() -> Result<u8> {
+    let home = Home::from_env()?;
+    let program = std::env::current_exe().context("finding this program, to start the daemon")?;
+    let client = enclo_api::connect::this_machine(home.root(), &program)?;
+    let stream = std::os::unix::net::UnixStream::connect(client.socket())
+        .with_context(|| format!("connecting to {}", client.socket().display()))?;
+    enclo_api::transport::pump(stream)?;
+    Ok(0)
 }
 
 /// What `enclo image` was asked to do.
@@ -1947,11 +2082,44 @@ fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
 }
 
 /// A client of this home's daemon, which is started when none answers.
+/// The `--context` of this command, if it named one.
+static CONTEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A client of the daemon of this command's context, started when it is
+/// this machine's and not running.
 fn connect() -> Result<(Home, Client)> {
     let home = Home::from_env()?;
     let program = std::env::current_exe().context("finding this program, to start the daemon")?;
-    let client = enclo_api::connect::local(home.root(), &program)?;
+    let (client, _) =
+        enclo_api::connect::resolve(home.root(), &program, CONTEXT.get().map(String::as_str))?;
     Ok((home, client))
+}
+
+/// Takes `--context NAME` from anywhere before a `--`.
+fn take_context(args: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        let name = if arg == "--context" {
+            Some(iter.next().ok_or("--context needs a name")?.clone())
+        } else {
+            arg.strip_prefix("--context=").map(str::to_owned)
+        };
+        match name {
+            Some(name) => {
+                if CONTEXT.set(name).is_err() {
+                    return Err("--context is given twice".to_owned());
+                }
+            }
+            None => out.push(arg.clone()),
+        }
+    }
+    Ok(out)
 }
 
 /// The id of a sandbox that exists, from what was typed: `current`, which

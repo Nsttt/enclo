@@ -804,9 +804,12 @@ Where they differ from the sections above:
   than the daemon uses it as it is, which answers the question the
   [roadmap](08-roadmap.md#open-questions) had listed.
 - **Clients.** `enclo status`, `enclo node` and `enclo uninstall` exist.
-  Contexts, `enclo use`, `enclo deploy` and `enclo dial-stdio` do not, so
-  the endpoint is always the per-user socket. `enclo setup` does not pull
-  an image, since there is one, bundled. `enclo uninstall` takes the
+  Contexts, `enclo use`, `enclo context` and the hidden `enclo dial-stdio`
+  exist, D38: a context is `local` or a host reached over SSH, kept in
+  `~/.enclo/contexts.json`, and `local` is the system daemon's socket when
+  the host has one and the per-user daemon otherwise. `enclo deploy` does
+  not exist yet. `enclo setup` does not pull an image: the default is the
+  bundled one. `enclo uninstall` takes the
   harness entries out only for the default home, and refuses a home that
   holds anything enclo did not make.
 - **Not run.** The peer check against a second user, the `host_restarted`
