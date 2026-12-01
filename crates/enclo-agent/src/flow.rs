@@ -729,9 +729,13 @@ mod tests {
         let printer = {
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
+                // A line every millisecond. Every 10 ms was not enough on a
+                // busy macOS runner, where one late wakeup left a gap of
+                // QUIET and settle rightly let go before DRAIN_MAX. Now it
+                // takes fifty missed wakeups in a row.
                 while !stop.load(Ordering::SeqCst) {
                     noisy.write_all(b"tick\n").unwrap();
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(1));
                 }
             })
         };
