@@ -84,6 +84,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "enclo-ctl",
+ "enclo-net",
  "enclo-proto",
  "enclo-tar",
  "libc",
