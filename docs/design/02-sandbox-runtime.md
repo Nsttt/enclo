@@ -84,7 +84,7 @@ differs by platform and by process.
 | Platform | Supervisor | VM process |
 | --- | --- | --- |
 | Linux | `no_new_privs`. Landlock limits it to the sandbox directory and read-only access to the image store. Once it has started the VM process, a seccomp filter denies `execve`, `ptrace`, `mount` and new namespaces. It keeps IP sockets, because it dials out for the guest | `no_new_privs`. Landlock limits it to the sandbox directory, read-only access to the image store, and `/dev/kvm`. A seccomp filter denies the same calls and the IP socket families |
-| macOS | Nothing | A deny-default Seatbelt profile if the rest of the spike below passes. Otherwise nothing |
+| macOS | Nothing | A deny-default Seatbelt profile it applies to itself before the VMM creates the VM. No files but its own, no IP, no new processes. It does not boot if the profile fails to apply |
 
 On Linux the filter that denies those calls is enforced from the start. A
 tighter allow-list, built from the system calls milestone 0 recorded, runs in
@@ -108,23 +108,17 @@ this layer.
 
 On macOS none of seccomp, Landlock, cgroups or the fence exists, and both
 processes run as the logged-in user, beside that user's files and keys.
-Milestone 1 opens with a time-boxed spike that boots the VMM in the VM
-process under a deny-default Seatbelt profile and records every denial. Its
-first run passed on macOS 27.0.1 with the milestone 0 shim, and
-[security](07-security.md#the-first-run-of-the-seatbelt-spike) says what
-that run does and does not show. When the rest passes, the profile ships, and
-a sandbox whose profile fails to apply does not boot. Seatbelt is an
-unsupported private interface that an OS update can break. Until a profile
-ships, a guest escape on macOS lands in the user's account. The escaped
-process can open sockets of its own and read and write whatever the user
-can, and the split into two processes contains nothing there. What the split
-still gives on macOS is a process that survives the VMM's `_exit`, reports
-how the guest ended, and enforces the time to live.
-
-These documents assume macOS ships even if the spike fails, with the gap
-stated by `enclo doctor` and in the security document. That call is the
-owner's and is in the roadmap's
-[open questions](08-roadmap.md#open-questions).
+The VM process applies a deny-default Seatbelt profile to itself once it
+has loaded the VMM and the guest kernel library, and before the VMM creates
+the VM. A sandbox whose profile fails to apply does not boot.
+[Security](07-security.md#on-macos) says what the profile allows, and
+[the second run](07-security.md#the-second-run-the-profile-the-shim-applies-itself)
+what was tested, on macOS 27.0.1 only. With it, the split contains the
+network on macOS too: the VM process cannot connect to an IP address, and
+the supervisor holds the sockets. The supervisor itself is unconfined.
+Seatbelt is an unsupported private interface that an OS update can break,
+and when one does, sandboxes stop booting until a release fixes the
+profile. D35 in the [decision log](09-decisions.md) records the choice.
 
 On a system install on Linux the daemon places both processes of a sandbox in
 one cgroup before they execute. The cgroup carries the CPU, memory, process,

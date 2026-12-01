@@ -26,9 +26,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use enclo_ctl::files;
 use enclo_proto::AGENT_PORT;
 use enclo_vmm::{Disk, Init, LogLevel, NetDevice, RootDisk, VmConfig, VsockPort};
 
+use crate::seatbelt;
 use crate::spec::Spec;
 use crate::{AGENT_SOCKET, CONSOLE_PIPE, ENTER_MARK};
 
@@ -242,6 +244,15 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
         (Some(_), None) => bail!("the spec has a network and {NET_ENV} names no link for it"),
         (None, Some(_)) => bail!("{NET_ENV} names a link and the spec has no network"),
     };
+
+    // From here on the process is held to its profile on macOS, and does
+    // not boot when the profile does not apply. See `seatbelt.rs`.
+    let confined = seatbelt::confine(&spec)?;
+    // For `enclo doctor`. A record that cannot be written costs the report
+    // one line and is no reason not to boot.
+    if let Ok(record) = serde_json::to_vec(&confined) {
+        let _ = fs::write(files::CONFINEMENT, record);
+    }
 
     let config = VmConfig {
         vcpus: spec.vcpus,

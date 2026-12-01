@@ -1,12 +1,17 @@
 //! `enclo doctor`: can this machine run a sandbox, and if not, what to do.
 //!
-//! Four checks, in the order they depend on each other:
+//! Five checks, in the order they depend on each other:
 //!
 //! 1. the shim and the guest images are where the dist says they are,
 //! 2. the hypervisor will let the shim create a VM: on macOS the shim must
 //!    carry the hypervisor entitlement, on Linux `/dev/kvm` must open,
 //! 3. a throwaway sandbox boots and runs `echo ok`,
-//! 4. it shuts down cleanly, with its disk unmounted.
+//! 4. it shuts down cleanly, with its disk unmounted,
+//! 5. what confined its VM process, and whether that process ran the
+//!    libraries bundled with a release. The VM process writes this down in
+//!    its run directory. Nothing confining it is reported as a fact and is
+//!    no failure, since the user can do nothing about it. A release shim
+//!    that ran a libkrun from elsewhere is a failure.
 //!
 //! Each check is one line, and a failure names the fix. `enclo setup` runs
 //! the same checks before it registers anything, which is why they are a
@@ -22,6 +27,7 @@
 //! internet still boots, and whether one is wanted is not for this to say.
 
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -122,7 +128,7 @@ pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
         return false;
     }
 
-    let (booted, stopped) = boot(home, &dist);
+    let (booted, stopped, confined) = boot(home, &dist);
     let note = booted.as_ref().ok().and_then(Booted::slow_note);
     let mut boot = Check::new("boot", booted.map(|booted| booted.detail()));
     boot.note = note;
@@ -132,7 +138,65 @@ pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
     };
     let shutdown = Check::new("shutdown", stopped.and_then(shutdown_detail));
     report(&shutdown);
-    boot.ok && shutdown.ok
+    let confinement = Check::new(
+        "confinement",
+        confinement_detail(confined.as_deref(), &dist),
+    );
+    report(&confinement);
+    boot.ok && shutdown.ok && confinement.ok
+}
+
+/// What `confinement.json` from a sandbox that booted says, in one line.
+fn confinement_detail(record: Option<&[u8]>, dist: &Dist) -> Result<String> {
+    let Some(record) = record else {
+        return Ok(
+            "the shim did not say what confines its VM process, so it predates the \
+                   Seatbelt profile and nothing does. A guest that escapes the VM lands in \
+                   this user's account"
+                .to_owned(),
+        );
+    };
+    let record: serde_json::Value = serde_json::from_slice(record)
+        .map_err(|err| anyhow::anyhow!("the shim's confinement record does not parse: {err}"))?;
+    // A release keeps its own libkrun in `lib` beside `libexec`, and the
+    // shim must have run that one.
+    let bundled = dist
+        .shim
+        .parent()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "libexec"))
+        .and_then(Path::parent)
+        .map(|root| root.join("lib"))
+        .filter(|lib| lib.join("libkrun.1.dylib").is_file())
+        .and_then(|lib| lib.canonicalize().ok());
+    let libkrun = record["libkrun"].as_str().map(Path::new);
+    if let (Some(lib), Some(libkrun)) = (&bundled, libkrun) {
+        if !libkrun.starts_with(lib) {
+            bail!(
+                "the shim ran {} and not the libkrun bundled in {}. Install enclo again",
+                libkrun.display(),
+                lib.display()
+            );
+        }
+    }
+    let libraries = match (&bundled, libkrun) {
+        (Some(_), _) => " It ran the libkrun and libkrunfw bundled with this release.".to_owned(),
+        (None, Some(libkrun)) => format!(" It ran libkrun from {}.", libkrun.display()),
+        (None, None) => String::new(),
+    };
+    match record["confinement"].as_str() {
+        Some("seatbelt") => Ok(format!(
+            "the VM process ran under its Seatbelt profile: it could not open files outside \
+             its sandbox's, connect to any IP address, or start a process. The supervisor, \
+             which holds the network, is not confined, and nothing limits CPU or I/O.{libraries}"
+        )),
+        Some("none") => Ok(format!(
+            "nothing confines the VM process in this version. A guest that escapes the VM \
+             lands in this user's account.{libraries}"
+        )),
+        other => {
+            bail!("the shim's confinement record names {other:?}, which this enclo does not know")
+        }
+    }
 }
 
 /// What the shutdown check says of the sandbox's shutdown.
@@ -255,19 +319,20 @@ fn hypervisor(_dist: &Dist) -> Result<String> {
 }
 
 /// Boots a sandbox made for the purpose, runs one command, shuts it down
-/// and removes it. The shutdown's outcome is there when the boot passed.
-fn boot(home: &Home, dist: &Dist) -> (Result<Booted>, Option<Result<Stopped>>) {
+/// and removes it. The shutdown's outcome is there when the boot passed,
+/// and so is the VM process's confinement record, if it wrote one.
+fn boot(home: &Home, dist: &Dist) -> (Result<Booted>, Option<Result<Stopped>>, Option<Vec<u8>>) {
     let options = CreateOptions {
         label: Some("doctor".to_owned()),
         ..CreateOptions::default()
     };
     let meta = match store::create(home, dist, &options) {
         Ok(meta) => meta,
-        Err(err) => return (Err(err), None),
+        Err(err) => return (Err(err), None, None),
     };
     let id = match SandboxId::parse(&meta.id) {
         Ok(id) => id,
-        Err(err) => return (Err(err), None),
+        Err(err) => return (Err(err), None, None),
     };
 
     let outcome = run_probe(home, dist, &id).map(|(boot_ms, total_ms)| Booted {
@@ -282,11 +347,17 @@ fn boot(home: &Home, dist: &Dist) -> (Result<Booted>, Option<Result<Stopped>>) {
     if outcome.is_err() || !stopped.as_ref().is_ok_and(|s| s.clean) {
         let _ = fs::copy(home.sandbox(&id).shim_log(), home.root().join("doctor.log"));
     }
+    let confined = fs::read(
+        home.sandbox(&id)
+            .run_dir()
+            .join(enclo_ctl::files::CONFINEMENT),
+    )
+    .ok();
     let removed = store::remove(home, &id, true);
     let outcome = outcome.and_then(|booted| removed.map(|()| booted));
     match outcome {
-        Ok(booted) => (Ok(booted), Some(stopped)),
-        Err(err) => (Err(err), None),
+        Ok(booted) => (Ok(booted), Some(stopped), confined),
+        Err(err) => (Err(err), None, None),
     }
 }
 
@@ -422,6 +493,51 @@ mod tests {
         );
         assert!(shutdown_detail(stopped(true, true, true)).is_err());
         assert!(shutdown_detail(stopped(false, true, false)).is_err());
+    }
+
+    #[test]
+    fn the_confinement_check_says_what_held_the_vm_and_which_libkrun_it_ran() {
+        let tmp = TempDir::new("doctor-confinement");
+        let dev = Dist::in_dir(tmp.path());
+        let seatbelt =
+            br#"{"confinement":"seatbelt","libkrun":"/opt/homebrew/lib/libkrun.1.dylib"}"#;
+        let detail = confinement_detail(Some(seatbelt), &dev).unwrap();
+        assert!(
+            detail.starts_with("the VM process ran under its Seatbelt profile"),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with("It ran libkrun from /opt/homebrew/lib/libkrun.1.dylib."),
+            "{detail}"
+        );
+        let none = confinement_detail(Some(br#"{"confinement":"none"}"#), &dev).unwrap();
+        assert!(none.contains("lands in this user's account"), "{none}");
+        // An older shim writes nothing. That is said, and is no failure.
+        let old = confinement_detail(None, &dev).unwrap();
+        assert!(old.contains("predates the Seatbelt profile"), "{old}");
+        assert!(confinement_detail(Some(b"{"), &dev).is_err());
+
+        // A release layout: the shim in libexec, its libkrun in lib.
+        let root = tmp.path().join("release");
+        fs::create_dir_all(root.join("libexec")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("lib/libkrun.1.dylib"), "").unwrap();
+        let release = Dist {
+            shim: root.join("libexec/enclo-shim"),
+            ..dev.clone()
+        };
+        let err = format!(
+            "{:#}",
+            confinement_detail(Some(seatbelt), &release).unwrap_err()
+        );
+        assert!(err.contains("not the libkrun bundled in"), "{err}");
+        let lib = root.join("lib").canonicalize().unwrap();
+        let ours = format!(
+            r#"{{"confinement":"seatbelt","libkrun":"{}/libkrun.1.dylib"}}"#,
+            lib.display()
+        );
+        let detail = confinement_detail(Some(ours.as_bytes()), &release).unwrap();
+        assert!(detail.ends_with("bundled with this release."), "{detail}");
     }
 
     #[test]

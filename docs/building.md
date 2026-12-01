@@ -314,7 +314,7 @@ measurements:
 | `make bench` | The boot time and throughput measurements quoted in the design documents |
 | `scripts/m0-bench.py syscalls` | Linux only, needs `strace`. The system calls one sandbox makes, for the seccomp filter |
 | `scripts/m0-bench.py mem` | Linux only. The host memory an idle guest holds |
-| `scripts/seatbelt-spike.sh` | macOS only. Boots the guest with the VM process under a sandbox profile that denies by default |
+| `scripts/seatbelt-spike.sh` | macOS only. Boots a guest under the Seatbelt profile the VM process applies to itself, prints every denial the system logged, and runs the shim's own test of what the profile refuses |
 
 Set `ENCLO_KRUN_LOG=debug` to see the VMM's own log.
 

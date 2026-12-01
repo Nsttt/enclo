@@ -285,9 +285,16 @@ check "the usage fits on one screen" test "$(printf '%s\n' "$out" | wc -l)" -le 
 echo "==> doctor"
 run "$enclo" doctor
 same "doctor passes" "$status" 0
-same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 4
+same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 5
 holds "doctor booted a sandbox" "$out" '^ok +boot: a sandbox booted'
 holds "and shut it down cleanly" "$out" '^ok +shutdown: clean$'
+if [ "$(uname -s)" = Darwin ]; then
+    holds "and says the VM process ran under its Seatbelt profile" "$out" \
+        '^ok +confinement: the VM process ran under its Seatbelt profile'
+else
+    holds "and says nothing confines the VM process yet" "$out" \
+        '^ok +confinement: nothing confines the VM process'
+fi
 booted=$(printf '%s\n' "$out" | sed -n 's/^ok  *boot: a sandbox booted in \([0-9]*\) ms.*/\1/p')
 if [ "${booted:-0}" -gt 2000 ]; then
     holds "that took $booted ms, so doctor says the host boots slowly and why" "$out" \

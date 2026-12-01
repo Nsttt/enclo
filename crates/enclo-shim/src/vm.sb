@@ -1,0 +1,44 @@
+;; The Seatbelt profile of the VM process on macOS. `seatbelt.rs` applies
+;; it to the process itself, after the process has read its spec and loaded
+;; both libraries and before libkrun creates the VM. Each parameter is a
+;; real path, with every symlink resolved, because Seatbelt matches those.
+;;
+;; What the VM process does after this point, and so all it may do:
+;;
+;; - libkrun opens the three disk images by path, the system and root images
+;;   for reading and the writable disk for reading and writing.
+;; - It opens the console pipe and connects to the agent socket, both in the
+;;   run directory, which is also where the process writes its marks.
+;; - It runs the guest through Hypervisor.framework, which needs no rule
+;;   here: the entitlement on the binary is what it checks.
+;; - The network link is a socket pair the supervisor handed over before
+;;   exec. Reading and writing a descriptor the process already holds needs
+;;   no rule either, so the profile has none for IP at all.
+;;
+;; Everything else is denied: other files, IP connections and listeners,
+;; starting processes, and Unix sockets outside the run directory. A denial
+;; is logged by the system, under the sender `Sandbox`.
+
+(version 1)
+(deny default)
+
+;; Apple's baseline for any sandboxed process: the dynamic loader's cache,
+;; a few system services, read-only system settings.
+(import "system.sb")
+
+;; Looking a path up. This tells the process whether a file exists and how
+;; big it is, and nothing of what is in it.
+(allow file-read-metadata)
+
+(allow file-read*
+    (literal (param "SYSTEM_IMAGE"))
+    (literal (param "ROOT_IMAGE"))
+    (literal (param "LIBKRUN"))
+    (literal (param "LIBKRUNFW")))
+
+(allow file-read* file-write*
+    (literal (param "WRITABLE_DISK"))
+    (subpath (param "RUN_DIR")))
+
+(allow network-outbound
+    (remote unix-socket (subpath (param "RUN_DIR"))))
