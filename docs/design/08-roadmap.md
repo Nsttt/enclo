@@ -837,7 +837,7 @@ The documents assume an answer to each of these. None is a decision yet.
 
 ## Project practices
 
-- **License.** Apache-2.0. Contributions under the Developer Certificate of
+- **License.** MIT. Contributions under the Developer Certificate of
   Origin, with no contributor license agreement. A release also carries the
   VMM, the guest kernel library and `mkfs.erofs` under their own licences.
   The guest kernel library contains a Linux kernel, and its README requires

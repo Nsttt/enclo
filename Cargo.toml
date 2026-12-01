@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-license = "Apache-2.0"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]

@@ -258,4 +258,4 @@ running `enclo-shim` by hand, the other commands and the repository layout.
 
 ## License
 
-Apache-2.0.
+MIT.

@@ -14,8 +14,5 @@ export default defineConfig({
     editLink: {
       docRepoBaseUrl: `${repo}/tree/main/website/docs`,
     },
-    footer: {
-      message: 'Apache-2.0. "Enclo" is a working name.',
-    },
   },
 });

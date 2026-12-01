@@ -321,7 +321,6 @@ export function Home() {
       </section>
 
       <footer className="bk-foot">
-        <span>Apache-2.0. “Enclo” is a working name.</span>
         <a href="https://github.com/Nsttt/enclo">Source on GitHub</a>
       </footer>
     </main>
