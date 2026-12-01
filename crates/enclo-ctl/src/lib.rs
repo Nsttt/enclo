@@ -230,9 +230,11 @@ pub enum Code {
     /// An archive member was refused.
     UnsafePath,
     Internal,
-    /// Reserved.
+    /// The host has no room for the sandbox: too few vCPUs or too little
+    /// memory left.
     HostFull,
-    /// Reserved.
+    /// A network policy this caller may not give a sandbox, such as `open`
+    /// when the config does not enable it.
     PolicyDenied,
 }
 
@@ -710,6 +712,12 @@ pub struct NetCounters {
     pub dns_queries: u64,
     pub dns_answers: u64,
     pub dns_dropped: u64,
+    /// Answers that pointed into a refused range and became `NXDOMAIN`.
+    #[serde(default)]
+    pub dns_refused: u64,
+    /// Answers that came from the system's resolvers, the fallback.
+    #[serde(default)]
+    pub dns_system: u64,
 }
 
 /// `last.json`: how the last VM ended.

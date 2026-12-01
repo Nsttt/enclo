@@ -17,9 +17,10 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 
+use crate::dns::tests::{answer, query};
 use crate::link::VmLink;
 use crate::stack::{Stack, Stats};
-use crate::{Egress, Handle, StackConfig, spawn, vm_socket_pair};
+use crate::{Egress, Floor, Handle, StackConfig, spawn, vm_socket_pair};
 
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 60, 0, 1);
 const GUEST: Ipv4Addr = Ipv4Addr::new(10, 60, 0, 2);
@@ -100,19 +101,27 @@ impl Guest {
     }
 }
 
+/// A stack whose destinations are servers on loopback, which the default
+/// floor refuses: the tests that relay use an empty one.
 fn config(egress: Egress, dns_upstream: Vec<SocketAddrV4>) -> StackConfig {
     StackConfig {
         gateway: GATEWAY,
         prefix_len: PREFIX_LEN,
         gateway_mac: [0x02, 0, 0, 0, 0, 0x01],
         dns_upstream,
+        dns_fallback: false,
         egress,
+        floor: Floor::empty(),
     }
 }
 
 fn start(egress: Egress, dns_upstream: Vec<SocketAddrV4>) -> (Guest, Handle) {
+    start_with(config(egress, dns_upstream))
+}
+
+fn start_with(config: StackConfig) -> (Guest, Handle) {
     let (vmm_end, stack_end) = vm_socket_pair().unwrap();
-    let handle = spawn(config(egress, dns_upstream), stack_end).unwrap();
+    let handle = spawn(config, stack_end).unwrap();
     (Guest::new(UnixStream::from(vmm_end)), handle)
 }
 
@@ -303,16 +312,8 @@ fn a_failed_dial_resets_the_guest() {
 
 #[test]
 fn dns_goes_to_the_gateway_and_nowhere_else() {
-    let upstream = UdpSocket::bind(loopback(0)).unwrap();
-    let upstream_addr = loopback(upstream.local_addr().unwrap().port());
-    thread::spawn(move || {
-        let mut buf = [0u8; 512];
-        while let Ok((len, from)) = upstream.recv_from(&mut buf) {
-            let mut answer = b"answer:".to_vec();
-            answer.extend_from_slice(&buf[..len]);
-            upstream.send_to(&answer, from).unwrap();
-        }
-    });
+    let public = vec![Ipv4Addr::new(93, 184, 216, 34)];
+    let upstream_addr = resolver(public.clone());
 
     let (mut guest, stack) = start(Egress::Public, vec![upstream_addr]);
     let mut socket = udp::Socket::new(
@@ -326,13 +327,14 @@ fn dns_goes_to_the_gateway_and_nowhere_else() {
     // time the real answer is back this one has certainly been processed.
     let elsewhere = IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::new(9, 9, 9, 9)), 53);
     let gateway = IpEndpoint::new(IpAddress::Ipv4(GATEWAY), 53);
+    let question = query(7, "example.org");
     let mut sent = 0;
     let mut answers = Vec::new();
     guest.until("the forwarded answer", |guest| {
         let socket = guest.sockets.get_mut::<udp::Socket>(handle);
-        if sent == 0 && socket.send_slice(b"elsewhere", elsewhere).is_ok() {
+        if sent == 0 && socket.send_slice(&question, elsewhere).is_ok() {
             sent = 1;
-        } else if sent == 1 && socket.send_slice(b"question", gateway).is_ok() {
+        } else if sent == 1 && socket.send_slice(&question, gateway).is_ok() {
             sent = 2;
         }
         while let Ok((data, meta)) = socket.recv() {
@@ -341,7 +343,7 @@ fn dns_goes_to_the_gateway_and_nowhere_else() {
         !answers.is_empty()
     });
 
-    assert_eq!(answers, vec![(b"answer:question".to_vec(), gateway)]);
+    assert_eq!(answers, vec![(answer(&question, &public), gateway)]);
     let stats = stack.stats();
     assert_eq!(stats.dns_queries, 1);
     assert_eq!(stats.dns_answers, 1);
@@ -358,37 +360,213 @@ fn dns_falls_back_to_the_next_resolver() {
             .unwrap()
             .port(),
     );
-    let live = UdpSocket::bind(loopback(0)).unwrap();
-    let live_addr = loopback(live.local_addr().unwrap().port());
+    let public = vec![Ipv4Addr::new(93, 184, 216, 34)];
+    let live = resolver(public.clone());
+    let (mut guest, stack) = start(Egress::Public, vec![dead, live]);
+    let reply = resolve(&mut guest, "example.org", 5354);
+    assert_eq!(reply, answer(&query(0x1234, "example.org"), &public));
+    assert_eq!(stack.stats().dns_answers, 1);
+    assert_eq!(stack.stats().dns_system, 0);
+}
+
+#[test]
+fn an_answer_to_some_other_query_is_ignored() {
+    // A resolver that first answers with the wrong ID, then with the right
+    // one. Only the second reaches the guest.
+    let socket = UdpSocket::bind(loopback(0)).unwrap();
+    let addr = loopback(socket.local_addr().unwrap().port());
     thread::spawn(move || {
         let mut buf = [0u8; 512];
-        while let Ok((len, from)) = live.recv_from(&mut buf) {
-            live.send_to(&buf[..len], from).unwrap();
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let mut wrong = answer(&buf[..len], &[Ipv4Addr::new(127, 0, 0, 1)]);
+            wrong[0] ^= 0xff;
+            let _ = socket.send_to(&wrong, from);
+            let _ = socket.send_to(&answer(&buf[..len], &[Ipv4Addr::new(1, 2, 3, 4)]), from);
         }
     });
+    let (mut guest, stack) = start(Egress::Public, vec![addr]);
+    let reply = resolve(&mut guest, "example.org", 5355);
+    assert_eq!(
+        crate::dns::a_records(&reply),
+        Some(vec![Ipv4Addr::new(1, 2, 3, 4)])
+    );
+    assert_eq!(stack.stats().dns_refused, 0);
+}
 
-    let (mut guest, stack) = start(Egress::Public, vec![dead, live_addr]);
+/// Whether a connection from the guest to `to` is refused at the SYN, with
+/// no handshake and nothing dialed.
+fn refused_at_the_syn(config: StackConfig, to: SocketAddrV4) -> bool {
+    let (mut guest, stack) = start_with(config);
+    let handle = guest.tcp_connect(to, 40_010);
+    let mut was_established = false;
+    guest.until("the connection to end", |guest| {
+        let state = guest.tcp(handle).state();
+        was_established |= state == tcp::State::Established;
+        state == tcp::State::Closed
+    });
+    let stats = stack.stats();
+    !was_established && stats.tcp_denied == 1 && stats.tcp_accepted == 0
+}
+
+#[test]
+fn the_default_floor_refuses_the_host_even_when_open() {
+    // A listener on loopback that would accept, so a refusal is the floor's.
+    let listener = TcpListener::bind(loopback(0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let floor = StackConfig {
+        floor: Floor::default(),
+        ..config(Egress::Open, Vec::new())
+    };
+    assert!(refused_at_the_syn(floor.clone(), loopback(port)));
+    assert!(refused_at_the_syn(
+        floor.clone(),
+        SocketAddrV4::new(Ipv4Addr::new(169, 254, 169, 254), 80)
+    ));
+    // Every address this host has is refused, whatever range it is in.
+    for (address, prefix_len) in crate::host_networks().unwrap() {
+        if prefix_len == 32 {
+            assert!(
+                refused_at_the_syn(floor.clone(), SocketAddrV4::new(address, port)),
+                "{address}"
+            );
+        }
+    }
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn dns_and_dns_over_tls_to_anywhere_are_refused() {
+    let open = config(Egress::Open, Vec::new());
+    for port in [53, 853] {
+        let to = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), port);
+        assert!(refused_at_the_syn(open.clone(), to), "port {port}");
+    }
+}
+
+/// A resolver on loopback that answers every A query with `addresses`.
+fn resolver(addresses: Vec<Ipv4Addr>) -> SocketAddrV4 {
+    let socket = UdpSocket::bind(loopback(0)).unwrap();
+    let addr = loopback(socket.local_addr().unwrap().port());
+    thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let _ = socket.send_to(&answer(&buf[..len], &addresses), from);
+        }
+    });
+    addr
+}
+
+/// Sends one query for `name` to the gateway and returns the answer.
+fn resolve(guest: &mut Guest, name: &str, local_port: u16) -> Vec<u8> {
     let mut socket = udp::Socket::new(
         udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
         udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
     );
-    socket.bind(5354).unwrap();
+    socket.bind(local_port).unwrap();
     let handle = guest.sockets.add(socket);
-
     let gateway = IpEndpoint::new(IpAddress::Ipv4(GATEWAY), 53);
+    let question = query(0x1234, name);
     let mut sent = false;
-    let mut answer = None;
-    guest.until("an answer from the second resolver", |guest| {
+    let mut reply = None;
+    guest.until("an answer", |guest| {
         let socket = guest.sockets.get_mut::<udp::Socket>(handle);
         if !sent {
-            sent = socket.send_slice(b"question", gateway).is_ok();
+            sent = socket.send_slice(&question, gateway).is_ok();
         }
         if let Ok((data, _)) = socket.recv() {
-            answer = Some(data.to_vec());
+            reply = Some(data.to_vec());
         }
-        answer.is_some()
+        reply.is_some()
     });
+    guest.sockets.remove(handle);
+    reply.unwrap()
+}
 
-    assert_eq!(answer.as_deref(), Some(&b"question"[..]));
-    assert_eq!(stack.stats().dns_answers, 1);
+fn rcode(reply: &[u8]) -> u8 {
+    reply[3] & 0x0f
+}
+
+#[test]
+fn an_answer_that_points_into_a_refused_range_becomes_nxdomain() {
+    for (egress, address) in [
+        (Egress::Public, "127.0.0.1"),
+        (Egress::Public, "192.168.1.10"),
+        (Egress::Public, "169.254.169.254"),
+        (Egress::Open, "169.254.169.254"),
+        (Egress::Open, "127.0.0.1"),
+        // The guest's own range, which would be the gateway itself.
+        (Egress::Open, "10.60.0.1"),
+    ] {
+        let rebinding = resolver(vec![
+            Ipv4Addr::new(93, 184, 216, 34),
+            address.parse().unwrap(),
+        ]);
+        let (mut guest, stack) = start_with(StackConfig {
+            floor: Floor::default(),
+            ..config(egress, vec![rebinding])
+        });
+        let reply = resolve(&mut guest, "rebind.example", 5360);
+        assert_eq!(rcode(&reply), 3, "{egress:?} {address}");
+        assert_eq!(crate::dns::a_records(&reply), Some(vec![]));
+        assert_eq!(stack.stats().dns_refused, 1);
+    }
+}
+
+#[test]
+fn a_public_answer_passes_unchanged() {
+    let public = vec![Ipv4Addr::new(93, 184, 216, 34)];
+    let upstream = resolver(public.clone());
+    let (mut guest, stack) = start_with(StackConfig {
+        floor: Floor::default(),
+        ..config(Egress::Public, vec![upstream])
+    });
+    let reply = resolve(&mut guest, "example.org", 5361);
+    assert_eq!(reply, answer(&query(0x1234, "example.org"), &public));
+    assert_eq!(stack.stats().dns_refused, 0);
+    // Open allows a private range the host is not attached to.
+    let vpn = vec![Ipv4Addr::new(10, 50, 0, 15)];
+    let upstream = resolver(vpn.clone());
+    let (mut guest, _stack) = start_with(StackConfig {
+        floor: Floor::default(),
+        ..config(Egress::Open, vec![upstream])
+    });
+    let host_is_on_it = crate::host_networks()
+        .unwrap()
+        .iter()
+        .any(|&(n, p)| crate::egress::in_network(vpn[0], n, p));
+    let reply = resolve(&mut guest, "db.internal", 5362);
+    if !host_is_on_it {
+        assert_eq!(crate::dns::a_records(&reply), Some(vpn));
+    }
+}
+
+#[test]
+fn when_no_upstream_answers_the_system_resolvers_are_asked() {
+    // The system's resolvers are whatever this machine has, so the check
+    // is that one of them was asked and its answer judged, not what it said.
+    // A machine whose resolvers do not answer has nothing to check this with.
+    let system = crate::dns::resolver_in_use(&[], Duration::from_secs(2));
+    if !matches!(system, crate::dns::Resolver::System(_)) {
+        eprintln!("skipped: no system resolver answers here ({system})");
+        return;
+    }
+    let dead = loopback(
+        UdpSocket::bind(loopback(0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(),
+    );
+    let (mut guest, stack) = start_with(StackConfig {
+        dns_fallback: true,
+        floor: Floor::default(),
+        ..config(Egress::Public, vec![dead])
+    });
+    let reply = resolve(&mut guest, "example.com", 5363);
+    assert_eq!(reply[2] & 0x80, 0x80, "not an answer");
+    assert_eq!(stack.stats().dns_system, 1);
+    // The next query goes to the system's resolvers first.
+    resolve(&mut guest, "example.org", 5364);
+    assert_eq!(stack.stats().dns_system, 2);
 }

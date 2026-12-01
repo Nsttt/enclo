@@ -48,7 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use enclo_ctl::{LastShutdown, NetCounters, Reason, ShutdownReply, VmPhase, VmState, files};
-use enclo_net::{Egress, StackConfig, StatsSnapshot};
+use enclo_net::{StackConfig, StatsSnapshot};
 use enclo_proto::{Bye, ExecStart};
 use serde_json::json;
 
@@ -60,7 +60,7 @@ use crate::jobs::{
 };
 use crate::mux::{Mux, Out};
 use crate::session::{self, Boot, ExecResult, Flag, Outcome, Session, Sink, Target};
-use crate::spec::{EgressSpec, ServeSpec, Spec};
+use crate::spec::{ServeSpec, Spec};
 use crate::state;
 use crate::timers::{self, Timer};
 use crate::vm::{LIFELINE_ENV, NET_ENV};
@@ -536,10 +536,10 @@ fn network(spec: &Spec) -> Result<Option<(enclo_net::Handle, OwnedFd)>> {
             .iter()
             .map(|&ip| SocketAddrV4::new(ip, DNS_PORT))
             .collect(),
-        egress: match net.egress {
-            EgressSpec::Public => Egress::Public,
-            EgressSpec::Open => Egress::Open,
-        },
+        dns_fallback: net.dns_fallback,
+        // `none` never gets here: a spec with it has no network.
+        egress: net.policy.egress().unwrap_or_default(),
+        floor: net.floor()?,
     };
     let stack = enclo_net::spawn(config, stack_end).context("starting the network stack")?;
     Ok(Some((stack, vmm_end)))
@@ -929,6 +929,8 @@ impl Run<'_> {
                 "dns_queries": n.dns_queries,
                 "dns_answers": n.dns_answers,
                 "dns_dropped": n.dns_dropped,
+                "dns_refused": n.dns_refused,
+                "dns_system": n.dns_system,
             })),
         })
     }
@@ -1181,6 +1183,8 @@ fn net_counters(stats: StatsSnapshot) -> NetCounters {
         dns_queries: stats.dns_queries,
         dns_answers: stats.dns_answers,
         dns_dropped: stats.dns_dropped,
+        dns_refused: stats.dns_refused,
+        dns_system: stats.dns_system,
     }
 }
 

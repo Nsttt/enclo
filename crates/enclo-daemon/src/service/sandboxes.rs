@@ -47,6 +47,9 @@ pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 /// The label that says which tool made a sandbox: `mcp`, `run` or `doctor`.
 /// It is fixed at creation, since prune goes by it.
 pub const MADE_BY: &str = "made-by";
+/// The `made-by` of a sandbox the MCP server makes, which never gets the
+/// network policy `open`.
+pub const MCP: &str = "mcp";
 
 /// A sandbox by id or name, with the store's words for one that is not
 /// there. `current` is the client's, and means nothing here.
@@ -101,7 +104,7 @@ pub fn adopted_row(meta: &Meta, state: &str, now: i64) -> SandboxRow {
         reason: None,
         spec: spec(&labels, ttl, images::BUNDLED_NAME),
         image_id: images::BUNDLED_ID.to_owned(),
-        policy_id: policy::of_network(meta.network).id.to_owned(),
+        policy_id: policy::id_of(meta.policy()).to_owned(),
         shim_version: None,
         expires_at: ttl.map(|ttl| now + ttl as i64),
         created_at,
@@ -176,7 +179,7 @@ pub fn view(d: &Daemon, info: &Info, row: Option<&SandboxRow>) -> Sandbox {
             .unwrap_or(images::BUNDLED_NAME)
             .to_owned(),
         network: NetworkInfo {
-            policy: policy::of_network(meta.network).name.to_owned(),
+            policy: meta.policy().as_str().to_owned(),
         },
         resources: ResourcesInfo {
             cpus: meta.cpus,
@@ -270,8 +273,12 @@ pub fn create(d: &Daemon, request: &CreateSandbox, start: bool) -> Result<Sandbo
     let dist = Dist::find(&d.home)?;
     refuse_unsupported(request, &dist)?;
     let image = images::resolve(request.image.as_deref())?;
-    let named_policy = request.network.as_ref().and_then(|n| n.policy.as_deref());
-    let policy = policy::resolve(named_policy)?;
+    let named_policy = request
+        .network
+        .as_ref()
+        .and_then(|n| n.policy.as_deref())
+        .map(policy::parse)
+        .transpose()?;
     let resources = request.resources.clone().unwrap_or_default();
     let ttl = request
         .ttl
@@ -290,11 +297,25 @@ pub fn create(d: &Daemon, request: &CreateSandbox, start: bool) -> Result<Sandbo
         .transpose()
         .map_err(|e| coded(Code::InvalidArgument, format!("{e:#}")))?;
     let from = request.from.as_deref().map(|t| resolve(d, t)).transpose()?;
+    // A copy keeps its source's policy unless the request names one, and
+    // either way the policy is checked, so a copy of an `open` sandbox is
+    // refused where `open` is.
+    let wanted = match (named_policy, &from) {
+        (Some(policy), _) => Some(policy),
+        (None, Some(from)) => Some(store::load(&d.home, from)?.policy()),
+        (None, None) => None,
+    };
+    let requester = if request.labels.get(MADE_BY).map(String::as_str) == Some(MCP) {
+        policy::Requester::Mcp
+    } else {
+        policy::Requester::Client
+    };
+    let open_enabled = crate::config::load(&d.home)?.open_enabled();
+    let policy = policy::admit(wanted, open_enabled, requester)?;
     let options = CreateOptions {
         cpus: resources.cpus,
         memory_mib: resources.memory_mib,
-        // Only a policy that was named overrides what a copy inherits.
-        network: named_policy.map(|_| policy.network),
+        policy: Some(policy),
         from,
         label: request.labels.get(MADE_BY).cloned(),
         idle_timeout_secs: idle,
@@ -320,7 +341,7 @@ pub fn create(d: &Daemon, request: &CreateSandbox, start: bool) -> Result<Sandbo
             reason: None,
             spec: spec(&request.labels, ttl_secs, image.name),
             image_id: image.id.to_owned(),
-            policy_id: policy::of_network(meta.network).id.to_owned(),
+            policy_id: policy::id_of(meta.policy()).to_owned(),
             shim_version: None,
             expires_at,
             created_at: now,

@@ -37,9 +37,12 @@ pub const MEMORY: &str = "sandbox.defaults.memory";
 pub const IDLE_TIMEOUT: &str = "sandbox.defaults.idle_timeout";
 pub const BASE: &str = "session.base";
 pub const PRUNE: &str = "prune.older_than";
+/// Whether a sandbox may have the network policy `open`. Only this file
+/// enables it: no API call can, and the MCP server never asks for it.
+pub const OPEN: &str = "network.open";
 
 /// Every key, in the order `enclo config` lists them.
-pub const KEYS: [&str; 5] = [CPUS, MEMORY, IDLE_TIMEOUT, BASE, PRUNE];
+pub const KEYS: [&str; 6] = [CPUS, MEMORY, IDLE_TIMEOUT, BASE, PRUNE, OPEN];
 
 /// How old an unnamed session sandbox has to be for prune to remove it,
 /// when nothing says otherwise.
@@ -53,6 +56,15 @@ pub struct Config {
     pub idle_timeout_secs: Option<u64>,
     pub base: Option<String>,
     pub prune_days: Option<u64>,
+    pub open: Option<bool>,
+}
+
+impl Config {
+    /// Whether the network policy `open` is enabled. Off unless the file
+    /// says otherwise.
+    pub fn open_enabled(&self) -> bool {
+        self.open.unwrap_or(false)
+    }
 }
 
 /// One line of `enclo config`.
@@ -113,7 +125,7 @@ pub fn load(home: &Home) -> Result<Config> {
     let mut config = Config::default();
     for (table, value) in &raw {
         let Some(entries) = value.as_object() else {
-            if matches!(table.as_str(), "sandbox" | "session" | "prune") {
+            if matches!(table.as_str(), "sandbox" | "session" | "prune" | "network") {
                 return Err(bad(table, "it is not a table".to_owned()));
             }
             continue;
@@ -180,6 +192,17 @@ pub fn load(home: &Home) -> Result<Config> {
                     }
                 }
             }
+            "network" => {
+                for (key, value) in entries {
+                    match key.as_str() {
+                        "open" => {
+                            config.open =
+                                Some(parse_bool(&text_of(value)).map_err(|why| bad(OPEN, why))?)
+                        }
+                        _ => return Err(unknown(format!("network.{key}"))),
+                    }
+                }
+            }
             // A table of a newer enclo, or of a person's own: not ours.
             _ => {}
         }
@@ -192,6 +215,14 @@ fn text_of(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => other.to_string(),
+    }
+}
+
+fn parse_bool(text: &str) -> Result<bool, String> {
+    match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("{text:?} is not true or false")),
     }
 }
 
@@ -210,6 +241,7 @@ fn path_of(key: &str) -> Option<&'static [&'static str]> {
         IDLE_TIMEOUT => &["sandbox", "defaults", "idle_timeout"],
         BASE => &["session", "base"],
         PRUNE => &["prune", "older_than"],
+        OPEN => &["network", "open"],
         _ => return None,
     })
 }
@@ -248,6 +280,7 @@ pub fn normalise(key: &str, value: &str, max_cpus: u8, max_memory_mib: u32) -> R
             units::parse_duration_secs(value).map_err(invalid)?
         )),
         PRUNE => json!(format!("{}d", units::parse_days(value).map_err(invalid)?)),
+        OPEN => json!(parse_bool(value).map_err(invalid)?),
         _ => json!(value),
     })
 }
@@ -324,6 +357,7 @@ pub fn get(config: &Config, key: &str) -> Result<Option<String>> {
         MEMORY => config.memory_mib.map(units::show_memory_mib),
         IDLE_TIMEOUT => config.idle_timeout_secs.map(units::show_duration_secs),
         BASE => config.base.clone(),
+        OPEN => config.open.map(|open| open.to_string()),
         _ => config.prune_days.map(|days| format!("{days}d")),
     })
 }
@@ -362,6 +396,7 @@ pub fn effective(config: Option<&Config>) -> Vec<Setting> {
                 )),
                 IDLE_TIMEOUT => Some(units::show_duration_secs(vm::DEFAULT_IDLE_TIMEOUT_SECS)),
                 PRUNE => Some(format!("{DEFAULT_PRUNE_DAYS}d")),
+                OPEN => Some("false".to_owned()),
                 _ => None,
             };
             Setting {
@@ -398,6 +433,7 @@ mod tests {
         .unwrap();
         set(&home, BASE, json!("dev")).unwrap();
         set(&home, PRUNE, normalise(PRUNE, "7", 8, 8192).unwrap()).unwrap();
+        set(&home, OPEN, normalise(OPEN, "true", 8, 8192).unwrap()).unwrap();
         let config = load(&home).unwrap();
         assert_eq!(
             config,
@@ -407,8 +443,10 @@ mod tests {
                 idle_timeout_secs: Some(3600),
                 base: Some("dev".into()),
                 prune_days: Some(7),
+                open: Some(true),
             }
         );
+        assert!(config.open_enabled() && !Config::default().open_enabled());
         let text = fs::read_to_string(home.config_file()).unwrap();
         assert!(text.contains("\"memory\": \"1024MiB\""), "{text}");
         assert!(text.contains("\"idle_timeout\": \"1h\""), "{text}");
@@ -462,6 +500,8 @@ mod tests {
         assert!(normalise(MEMORY, "64", 8, 8192).is_err());
         assert!(normalise(IDLE_TIMEOUT, "soon", 8, 8192).is_err());
         assert!(normalise(PRUNE, "2w", 8, 8192).is_err());
+        assert!(normalise(OPEN, "yes", 8, 8192).is_err());
+        assert_eq!(normalise(OPEN, "false", 8, 8192).unwrap(), json!(false));
         assert_eq!(normalise(IDLE_TIMEOUT, "0", 8, 8192).unwrap(), json!("0"));
         assert_eq!(normalise(PRUNE, "0", 8, 8192).unwrap(), json!("0d"));
     }

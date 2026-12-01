@@ -89,7 +89,7 @@ impl Daemon {
             now,
         )?;
         for p in policy::ALL {
-            store.ensure_policy(p.id, p.name, p.default_action)?;
+            store.ensure_policy(policy::id_of(p), p.as_str(), policy::default_action_of(p))?;
         }
         store.ensure_image(
             images::BUNDLED_ID,

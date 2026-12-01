@@ -179,7 +179,10 @@ pub struct Resources {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkRequest {
-    /// `public`, the default, or `none`.
+    /// `public`, the default, `none`, or `open` where the host's config
+    /// enables it. `open` is refused with `policy_denied` otherwise, and
+    /// always for a sandbox labelled `made-by: mcp`. A copy keeps its
+    /// source's policy unless this names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
 }

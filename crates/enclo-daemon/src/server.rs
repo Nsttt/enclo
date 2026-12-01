@@ -283,7 +283,12 @@ pub fn node_report(d: &Daemon) -> anyhow::Result<Node> {
             checks,
         },
         images: images::names(),
-        policies: policy::ALL.iter().map(|p| p.name.to_owned()).collect(),
+        policies: policy::available(
+            crate::config::load(&d.home).is_ok_and(|config| config.open_enabled()),
+        )
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect(),
     })
 }
 

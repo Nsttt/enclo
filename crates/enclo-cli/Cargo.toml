@@ -21,6 +21,7 @@ enclo-api.workspace = true
 enclo-ctl.workspace = true
 enclo-daemon.workspace = true
 enclo-mcp.workspace = true
+enclo-net.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true

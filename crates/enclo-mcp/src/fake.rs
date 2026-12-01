@@ -30,6 +30,7 @@ use crate::store::{self, CreateOptions, Info, Meta, State};
 use crate::tools::{Backend, Limits, PushJob};
 use crate::transfer;
 use crate::vm::Stopped;
+use enclo_daemon::policy::Policy;
 
 pub struct FakeExec {
     pub sandbox: String,
@@ -209,7 +210,8 @@ impl Backend for Fake {
             created: "2026-11-27T16:40:02Z".to_owned(),
             cpus: options.cpus.unwrap_or(store::DEFAULT_CPUS),
             memory_mib: options.memory_mib.unwrap_or(store::DEFAULT_MEMORY_MIB),
-            network: options.network.unwrap_or(true),
+            network: options.policy != Some(Policy::None),
+            policy: options.policy.map(|policy| policy.as_str().to_owned()),
             forked_from: options.from.as_ref().map(SandboxId::to_string),
             label: options.label.clone(),
             idle_timeout_secs: options.idle_timeout_secs,

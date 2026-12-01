@@ -40,6 +40,7 @@ pub fn meta_of(sandbox: &Sandbox) -> Meta {
         cpus: sandbox.resources.cpus,
         memory_mib: sandbox.resources.memory_mib,
         network: sandbox.network.policy != "none",
+        policy: Some(sandbox.network.policy.clone()),
         forked_from: sandbox.forked_from.clone(),
         label: sandbox.labels.get(MADE_BY).cloned(),
         idle_timeout_secs: Some(sandbox.idle_timeout_secs),

@@ -36,6 +36,7 @@ use enclo_ctl::{
     Failure, LastShutdown, Reason, Request, ShutdownReply, ShutdownRequest, StatusReply, VmPhase,
     VmState, parse_reply,
 };
+use enclo_net::Policy;
 use serde_json::{Value, json};
 
 use crate::clock;
@@ -514,16 +515,23 @@ pub fn freeze(home: &Home, id: &SandboxId, timeout_ms: u64) -> Result<Option<Fre
     )
 }
 
-/// The guest's network: a private range that exists only inside the shim,
-/// which is the gateway and the resolver. The same block as
-/// `examples/m0/spec.json`, with the egress policy spelled out.
-fn network_block() -> Value {
+/// The guest's network under `policy`: a private range that exists only
+/// inside the shim, which is the gateway and the resolver, and the default
+/// floor. `null` for `none`, which gives the guest no network device.
+///
+/// `policy` must have been through [`Policy::admit`], which is where `open`
+/// is refused unless the config enables it, and always for the MCP server.
+/// The shim enforces whatever the spec says.
+pub fn network_block(policy: Policy) -> Value {
+    if policy == Policy::None {
+        return Value::Null;
+    }
     json!({
         "address": "10.60.0.2",
         "prefix_len": 24,
         "gateway": "10.60.0.1",
-        "dns_upstream": ["1.1.1.1", "9.9.9.9"],
-        "egress": "public",
+        "dns_upstream": enclo_net::dns::DEFAULT_UPSTREAMS,
+        "policy": policy.as_str(),
     })
 }
 
@@ -536,7 +544,7 @@ pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs
         "root_image": dist.root_image,
         "writable_disk": paths.disk(),
         "run_dir": paths.run_dir(),
-        "network": if meta.network { network_block() } else { Value::Null },
+        "network": network_block(meta.policy()),
         "boot_timeout_secs": 30,
         "serve": {
             "sandbox": meta.id,
@@ -1570,6 +1578,7 @@ mod tests {
             cpus: 4,
             memory_mib: 512,
             network: true,
+            policy: None,
             forked_from: None,
             label: None,
             idle_timeout_secs: Some(3),
@@ -1587,7 +1596,12 @@ mod tests {
         assert_eq!(spec["root_image"], "/d/rootfs.erofs");
         assert_eq!(spec["writable_disk"], "/h/sandboxes/sb_abcdefgh/disk.ext4");
         assert_eq!(spec["run_dir"], "/h/sandboxes/sb_abcdefgh/run");
-        assert_eq!(spec["network"]["egress"], "public");
+        assert_eq!(spec["network"]["policy"], "public");
+        assert_eq!(
+            spec["network"]["dns_upstream"],
+            json!(["1.1.1.1", "9.9.9.9"])
+        );
+        assert!(spec["network"].get("floor").is_none());
         assert!(spec.get("exec").is_none());
         let serve = &spec["serve"];
         assert_eq!(serve["sandbox"], "sb_abcdefgh");
@@ -1598,7 +1612,21 @@ mod tests {
         assert_eq!(serve["keep_execs"], 20);
         assert_eq!(serve["min_free_bytes"], 64 << 20);
 
+        meta.network = true;
+        meta.policy = Some("open".to_owned());
+        let spec = spec_of(&dist, &paths, &meta, 3);
+        assert_eq!(spec["network"]["policy"], "open");
+
+        // A policy that disagrees with `network`, as a hand-edited or a
+        // future meta.json might have, is never wider than `public`.
+        meta.network = true;
+        meta.policy = Some("none".to_owned());
+        assert_eq!(meta.policy(), Policy::Public);
+        meta.policy = Some("lan".to_owned());
+        assert_eq!(meta.policy(), Policy::Public);
+
         meta.network = false;
+        meta.policy = None;
         meta.idle_timeout_secs = Some(0);
         let spec = spec_of(
             &dist,

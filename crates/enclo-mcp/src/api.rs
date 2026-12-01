@@ -149,8 +149,8 @@ pub fn create_request(home: &Home, options: &CreateOptions) -> Result<CreateSand
             memory_mib,
             disk_mib: None,
         }),
-        network: options.network.map(|network| NetworkRequest {
-            policy: Some(if network { "public" } else { "none" }.to_owned()),
+        network: options.policy.map(|policy| NetworkRequest {
+            policy: Some(policy.as_str().to_owned()),
         }),
         idle_timeout: idle.map(|secs| secs.to_string()),
         labels: options
@@ -448,7 +448,7 @@ mod tests {
             &CreateOptions {
                 cpus: Some(1),
                 memory_mib: Some(512),
-                network: Some(false),
+                policy: Some(enclo_daemon::policy::Policy::None),
                 from: Some(SandboxId::parse("sb_aaaaaaaa").unwrap()),
                 label: Some(LABEL.to_owned()),
                 idle_timeout_secs: Some(30),

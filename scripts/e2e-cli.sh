@@ -15,7 +15,16 @@
 # the volume, and points enclo at directories it should not use.
 #
 # It boots real VMs, so it needs a machine that can, and a network for the
-# `apk add` check. Run `make guest shim cli` first, or just `make e2e`.
+# `apk add` check and the network policy checks. Run `make guest shim cli`
+# first, or just `make e2e`.
+#
+# The network checks need an on-link address outside the private ranges to
+# show the floor's host entry at work, and only root can add one. Add it to
+# an interface first and name it in ENCLO_E2E_ONLINK, and remove it after:
+# on macOS `sudo ifconfig en0 alias 192.88.99.10/29` and
+# `sudo ifconfig en0 -alias 192.88.99.10`, on Linux
+# `ip link add enclo0 type dummy && ip addr add 192.88.99.10/29 dev enclo0`
+# and `ip link del enclo0`. Without it that check is skipped and says so.
 # Nothing outside the temporary directory is touched: not ~/.enclo, and not
 # the configuration of any harness.
 #
@@ -310,7 +319,8 @@ check "the usage fits on one screen" test "$(printf '%s\n' "$out" | wc -l)" -le 
 echo "==> doctor"
 run "$enclo" doctor
 same "doctor passes" "$status" 0
-same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 4
+same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 5
+holds "doctor says which resolver sandboxes use" "$out" '^ok +dns: (sandboxes resolve names through|the public resolvers do not answer|no resolver answers)'
 holds "doctor booted a sandbox" "$out" '^ok +boot: a sandbox booted'
 holds "and shut it down cleanly" "$out" '^ok +shutdown: clean$'
 booted=$(printf '%s\n' "$out" | sed -n 's/^ok  *boot: a sandbox booted in \([0-9]*\) ms.*/\1/p')
@@ -502,6 +512,104 @@ run "$enclo" exec current "apk add --no-cache jq"
 same "apk add installs a package from the network" "$status" 0
 run "$enclo" exec current "echo '{\"answer\": 42}' | jq .answer"
 same "the package is still there in the next exec" "$out" 42
+
+echo "==> network policy"
+# The host's own address on its network, its default gateway, and a
+# listener on every address of the host, so that a refusal is the floor's
+# and not an empty port.
+lan=$(python3 -I -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("192.0.2.1", 9))
+print(s.getsockname()[0])')
+case "$(uname -s)" in
+    Darwin) gateway=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }') ;;
+    *) gateway=$(ip -4 route show default | awk '{ print $3; exit }') ;;
+esac
+listener_port_file=$tmp/listener.port
+python3 -I -c '
+import socket, sys, threading
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+server.bind(("0.0.0.0", 0))
+server.listen(16)
+with open(sys.argv[1], "w") as f:
+    f.write(str(server.getsockname()[1]))
+while True:
+    conn, _ = server.accept()
+    conn.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhost\n")
+    conn.close()
+' "$listener_port_file" &
+listener=$!
+for _ in $(seq 50); do [ -s "$listener_port_file" ] && break; sleep 0.1; done
+port=$(cat "$listener_port_file")
+same "the host's listener answers the host on $lan:$port" \
+    "$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=5).read().decode().strip())' "http://$lan:$port/")" host
+# What the guest's wget says of a connection the stack refused at the SYN.
+refused='Connection refused'
+fetch() { "$enclo" exec current "wget -T 5 -q -O - $1 2>&1; echo status=\$?"; }
+run "$enclo" exec current "wget -T 10 -q -O /dev/null https://example.org/ && echo loaded"
+same "a public URL loads from inside the sandbox" "$out" loaded
+run fetch "http://127.0.0.1:$port/"
+holds "127.0.0.1 is the sandbox's own loopback and reaches nothing of the host" "$out" "$refused"
+run fetch "http://$lan:$port/"
+holds "the host's address on its network, $lan, is refused" "$out" "$refused"
+if [ -n "$gateway" ]; then
+    run fetch "http://$gateway/"
+    holds "the default gateway, $gateway, is refused" "$out" "$refused"
+else
+    echo "  skip  the host has no default gateway to try"
+fi
+run "$enclo" exec current "wget -T 5 -q -O - http://1.1.1.1:53/ 2>&1; wget -T 5 -q -O - http://1.1.1.1:853/ 2>&1"
+same "DNS and DNS over TLS to a resolver of the guest's choosing are refused" \
+    "$(printf '%s\n' "$out" | grep -c "$refused")" 2
+# A public name that resolves to a private address: DNS rebinding. The host
+# resolves it, so the answer exists, and the sandbox gets NXDOMAIN.
+for name in 127.0.0.1.nip.io "$lan.nip.io"; do
+    if python3 -I -c 'import socket, sys; socket.gethostbyname(sys.argv[1])' "$name" 2>/dev/null; then
+        run "$enclo" exec current "nslookup -type=a $name"
+        holds "$name, a public name for a private address, does not resolve in the sandbox" \
+            "$out" "NXDOMAIN"
+    else
+        echo "  skip  the host cannot resolve $name, so the rebinding check has no name to use"
+    fi
+done
+run "$enclo" exec current "nslookup -type=a 1.1.1.1.nip.io"
+holds "while the same service's name for a public address resolves" "$out" 'Address: 1\.1\.1\.1'
+if [ -n "${ENCLO_E2E_ONLINK:-}" ]; then
+    # Not private, so only the host entry of the floor can refuse it: the
+    # host's own on-link public address, and a neighbour on that subnet.
+    neighbour=$(python3 -I -c 'import ipaddress, sys; print(ipaddress.IPv4Address(sys.argv[1]) + 1)' \
+        "$ENCLO_E2E_ONLINK")
+    run fetch "http://$ENCLO_E2E_ONLINK:$port/"
+    holds "the host's on-link public address, $ENCLO_E2E_ONLINK, is refused" "$out" "$refused"
+    run fetch "http://$neighbour/"
+    holds "and so is $neighbour, a neighbour on the subnet it is attached to" "$out" "$refused"
+else
+    echo "  skip  no ENCLO_E2E_ONLINK, so the host entry's on-link check did not run"
+fi
+# `open` reaches private ranges, so only the config file can allow it, and
+# the floor still holds under it.
+run "$enclo" new --network open
+holds "the policy open is refused while the config does not allow it" "$err" "not enabled"
+run "$enclo" new --network lan
+holds "and a policy that does not exist is refused by name" "$err" "lan"
+check "enclo config set network.open true allows it" "$enclo" config set network.open true
+holds "and enclo node lists it" "$("$enclo" node --json 2>&1)" '"open"'
+# `enclo new` makes the new sandbox `current`, and the checks after this
+# one go on with the sandbox they had.
+current_before=$(cat "$ENCLO_HOME/current")
+run "$enclo" new --network open --name wide --idle-timeout 60
+same "a sandbox with the policy open is made" "$status" 0
+printf '%s\n' "$current_before" >"$ENCLO_HOME/current"
+run "$enclo" exec wide "wget -T 10 -q -O /dev/null https://example.org/ && echo loaded"
+same "it reaches a public URL" "$out" loaded
+run "$enclo" exec wide "wget -T 5 -q -O - http://$lan:$port/ 2>&1; echo status=\$?"
+holds "and the floor still refuses the host's own address, $lan, under it" "$out" "$refused"
+check "the open sandbox is removed" "$enclo" rm --force wide
+check "and network.open is unset again" "$enclo" config unset network.open
+kill "$listener" 2>/dev/null
+wait "$listener" 2>/dev/null
 # An exec ends when the command itself does. A process it leaves behind may
 # keep the command's output pipes open for as long as it likes: what it
 # prints from then on is dropped, and it holds nothing up.
@@ -829,6 +937,8 @@ same "run does not change current" "$(cat "$ENCLO_HOME/current")" "$fork"
 run "$enclo" run --cpus 1 --memory 256 --no-network -- \
     sh -c 'nproc; test -e /sys/class/net/eth0 && echo network || echo no-network'
 same "run applies --cpus and --no-network" "$(echo $out)" "1 no-network"
+run "$enclo" run --no-network -- sh -c 'wget -T 5 -q -O /dev/null http://1.1.1.1/ 2>&1; ip -4 -o addr | grep -v " lo " | wc -l'
+same "and without a network the guest has no address to send from" "$(printf '%s\n' "$out" | tail -1 | tr -d ' ')" 0
 run "$enclo" run -- sh -c 'nproc; test -e /sys/class/net/eth0 && echo network || echo no-network'
 same "and the defaults are 2 vCPUs with a network" "$(echo $out)" "2 network"
 run "$enclo" run --timeout 2 "sleep 60"
@@ -884,7 +994,7 @@ run "$enclo" pull "$fork" /root/app "$tmp/pulled"
 same "pull succeeds" "$status" 0
 diffs=$(diff -r "$tree/app" "$tmp/pulled/app" 2>&1 | grep -v -e '^Only in .*: top.log$' -e '^Only in .*: drop.log$' -e '^Only in .*: target$')
 same "pull brings back the same tree, less what was never pushed" "$diffs" ""
-same "with the executable bit" "$(stat -f %Lp "$tmp/pulled/app/run.sh" 2>/dev/null || stat -c %a "$tmp/pulled/app/run.sh")" 755
+same "with the executable bit" "$(mode_of "$tmp/pulled/app/run.sh")" 755
 run "$enclo" pull "$fork" /root/app/bytes "$tmp/renamed.bin"
 check "a file pulled to a new name is the same file" cmp -s "$tmp/renamed.bin" "$tree/app/bytes"
 mkdir -p "$tmp/into"
@@ -1167,7 +1277,7 @@ jcheck "kill --json with nothing running" 0 'd["ended"] == [] and d["pending"] =
 jcheck "and an unknown name is not_found" 1 'd["error_code"] == "not_found"' \
     "$enclo" kill nobody-here --json
 jcheck "ls --json lists" 0 'any(s["name"] == "json-box" for s in d)' "$enclo" ls --json
-jcheck "config --json lists the settings" 0 'len(d["settings"]) == 5' "$enclo" config --json
+jcheck "config --json lists the settings" 0 'len(d["settings"]) == 6' "$enclo" config --json
 jcheck "and an unknown key is not_supported" 1 'd["error_code"] == "not_supported"' \
     "$enclo" config set sandbox.gpus 1 --json
 jcheck "prune --json --dry-run says it was a dry run" 0 'd["dry_run"] is True and "removed" in d' \

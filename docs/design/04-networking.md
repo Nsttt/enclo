@@ -247,8 +247,13 @@ On a deployed host the operator enables `open`, and per project once projects
 exist in milestone 3.
 
 Under a per-user daemon there is no operator, and the config file takes that
-part. `open` exists only when `~/.enclo/config.toml` enables it. No API call
-enables it, and the MCP server never asks for a policy other than the default.
+part. `open` exists only when the config file enables it. Today that is
+`network.open` in `~/.enclo/config.json`, set with
+`enclo config set network.open true`, until the TOML file of these documents
+exists. No API call enables it, and the MCP server never asks for a policy
+other than `public` or `none`. The daemon refuses `open` with
+`policy_denied` for a sandbox labelled `made-by: mcp` as well, so a copy of
+an `open` sandbox made through the MCP server is refused too.
 A policy the API client can widen is a policy a prompt-injected model can
 widen.
 

@@ -778,8 +778,11 @@ Where they differ from the sections above:
 - **Create.** It boots and waits as described, unless `?start=false`, which
   `enclo new` and the MCP `create` tool send: their sandboxes boot on the
   first command, as the interim command's did. `image` takes only the
-  bundled Alpine root, `network.policy` only `public` and `none`, and
-  `disk_mib` only the one size, 64 GiB. `secrets` and `volumes` must be
+  bundled Alpine root, `network.policy` `public`, `none` and `open`, and
+  `disk_mib` only the one size, 64 GiB. `open` needs `network.open` in the
+  config and is refused with `policy_denied` otherwise, and always for a
+  sandbox labelled `made-by: mcp`, including a copy of an `open` one. A
+  copy keeps its source's policy unless the request names one. `secrets` and `volumes` must be
   empty. `from` copies another sandbox's disk, which the design does
   through snapshots. Each of these refuses with `not_supported`, and so
   does any field the daemon does not know.

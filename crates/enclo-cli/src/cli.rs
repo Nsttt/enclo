@@ -29,6 +29,7 @@ use anyhow::{Context, Result};
 use enclo_api::client::Client;
 use enclo_api::query::OutputQuery;
 use enclo_api::types::{PruneRequest, SandboxState, StartExec, StopSandbox};
+use enclo_daemon::policy::Policy;
 use enclo_daemon::views;
 use serde_json::{Value, json};
 
@@ -50,9 +51,9 @@ processes persist until it is stopped or has had no command for 15 minutes.
 
 usage:
   enclo new [--cpus N] [--memory MIB] [--from ID] [--idle-timeout DUR]
-            [--name NAME] [--no-network] [--ttl DUR]
+            [--name NAME] [--network POLICY] [--ttl DUR]
   enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... COMMAND
-  enclo run [--cpus N] [--memory MIB] [--no-network] [--timeout SECS]
+  enclo run [--cpus N] [--memory MIB] [--network POLICY] [--timeout SECS]
             [--push DIR] COMMAND
   enclo push ID DIR [DEST] [--exclude PATTERN]... [--no-ignore]
   enclo pull ID PATH [DEST]
@@ -68,22 +69,22 @@ usage:
   enclo version | help
 
 Every command but mcp and help takes --json: one JSON document on stdout, and
-on failure a last line {\"error\": MESSAGE, \"error_code\": CODE}. exec --json
---stream prints JSON lines as output arrives.
-ID is a sandbox id such as sb_k3m9x2pq, a name, or `current` for the last one.
+on failure a last line {\"error\": MESSAGE, \"error_code\": CODE}; exec --json
+--stream prints JSON lines. ID is a sandbox id, a name, or `current`.
 COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
   enclo exec current \"apk add git && git --version\"
   enclo exec current -- ls -la /root
 exec and run exit with the command's status, 124 if it timed out, and 125 if
-enclo failed or the sandbox went down. kill ends a running command and leaves
-the sandbox up; stop shuts it down cleanly and keeps its disk. run makes a
-sandbox, runs COMMAND and removes it; --push copies DIR in first and runs
-COMMAND there. push copies DIR's contents to DEST, /root/<name of DIR> by
-default, leaving out what .gitignore does. pull copies PATH to DEST, the
-current directory by default. DUR is seconds or a number with s, m, h or d;
-0 means never. A sandbox gets 2 vCPUs and 2048 MiB unless `enclo config`,
-ENCLO_CPUS or ENCLO_MEMORY_MIB says otherwise; ENCLO_IDLE_TIMEOUT_SECS sets
-the idle timeout. Sandboxes live under $ENCLO_HOME, by default ~/.enclo.
+enclo failed or the sandbox went down. kill ends a command and leaves the
+sandbox up; stop shuts it down and keeps its disk. run makes a sandbox, runs
+COMMAND and removes it; --push copies DIR in first and runs COMMAND there.
+push copies DIR's contents to DEST, /root/<name of DIR> by default, leaving
+out what .gitignore does. pull copies PATH to DEST, the current directory by
+default. DUR is seconds or a number with s, m, h or d; 0 means never. POLICY
+is public, none (also --no-network), or open where network.open allows it.
+2 vCPUs and 2048 MiB unless `enclo config`, ENCLO_CPUS or ENCLO_MEMORY_MIB
+say otherwise; ENCLO_IDLE_TIMEOUT_SECS sets the idle timeout. Sandboxes live
+under $ENCLO_HOME, by default ~/.enclo.
 ";
 
 /// The longest grace `stop` takes: what its processes get before SIGKILL.
@@ -121,7 +122,9 @@ pub enum Invocation {
         from: Option<String>,
         /// In seconds. Zero means the VM stays up until it is stopped.
         idle_timeout_secs: Option<u64>,
-        no_network: bool,
+        /// `--network`, or `none` for `--no-network`. `None` keeps what a
+        /// copy's source has, or `public`.
+        network: Option<Policy>,
         json: bool,
         /// A name for it, checked against the grammar.
         name: Option<String>,
@@ -142,7 +145,9 @@ pub enum Invocation {
     Run {
         cpus: Option<u8>,
         memory_mib: Option<u32>,
-        no_network: bool,
+        /// `--network`, or `none` for `--no-network`. `None` keeps what a
+        /// copy's source has, or `public`.
+        network: Option<Policy>,
         timeout_secs: Option<u64>,
         command: CommandLine,
         /// A host directory to copy in first, and run the command in.
@@ -352,6 +357,22 @@ fn no_arguments(command: &str, scan: &Scan) -> Result<(), String> {
 }
 
 /// Turns the arguments after the program name into an [`Invocation`].
+/// The network policy `--network` names, or `none` for `--no-network`,
+/// which says the same in fewer words.
+fn network_of(scan: &Scan) -> Result<Option<Policy>, String> {
+    match (scan.value("network"), scan.switch("no-network")) {
+        (Some(_), true) => {
+            Err("--network and --no-network say the same thing: give one".to_owned())
+        }
+        (Some(name), false) => name
+            .parse::<Policy>()
+            .map(Some)
+            .map_err(|e| format!("--network: {e}")),
+        (None, true) => Ok(Some(Policy::None)),
+        (None, false) => Ok(None),
+    }
+}
+
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
     let Some((command, rest)) = args.split_first() else {
         return Err("no command given".to_owned());
@@ -361,7 +382,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let scan = scan(
                 "new",
                 rest,
-                &["cpus", "memory", "from", "idle-timeout", "name", "ttl"],
+                &[
+                    "cpus",
+                    "memory",
+                    "from",
+                    "idle-timeout",
+                    "name",
+                    "ttl",
+                    "network",
+                ],
                 &["no-network", "json"],
             )?;
             no_arguments("new", &scan)?;
@@ -380,7 +409,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                             .map_err(|why| format!("--idle-timeout: {why}"))
                     })
                     .transpose()?,
-                no_network: scan.switch("no-network"),
+                network: network_of(&scan)?,
                 json: scan.switch("json"),
                 ttl_secs: scan
                     .value("ttl")
@@ -419,13 +448,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let scan = scan(
                 "run",
                 rest,
-                &["cpus", "memory", "timeout", "push"],
+                &["cpus", "memory", "timeout", "push", "network"],
                 &["no-network"],
             )?;
             Ok(Invocation::Run {
                 cpus: scan.number("cpus", "a number of vCPUs")?,
                 memory_mib: scan.number("memory", "a size in MiB")?,
-                no_network: scan.switch("no-network"),
+                network: network_of(&scan)?,
                 timeout_secs: scan.number("timeout", "a number of seconds")?,
                 command: command_line("run", &scan, 0)?,
                 push: scan.value("push").map(str::to_owned),
@@ -717,7 +746,7 @@ pub fn main(args: &[String]) -> ExitCode {
             memory_mib,
             from,
             idle_timeout_secs,
-            no_network,
+            network,
             json,
             name,
             ttl_secs,
@@ -726,7 +755,7 @@ pub fn main(args: &[String]) -> ExitCode {
             memory_mib,
             from,
             idle_timeout_secs,
-            no_network,
+            network,
             json,
             name,
             ttl_secs,
@@ -743,11 +772,11 @@ pub fn main(args: &[String]) -> ExitCode {
         Invocation::Run {
             cpus,
             memory_mib,
-            no_network,
+            network,
             timeout_secs,
             command,
             push,
-        } => run(cpus, memory_mib, no_network, timeout_secs, command, push),
+        } => run(cpus, memory_mib, network, timeout_secs, command, push),
         Invocation::Push {
             target,
             dir,
@@ -803,7 +832,7 @@ fn new(
     memory_mib: Option<u32>,
     from: Option<String>,
     idle_timeout_secs: Option<u64>,
-    no_network: bool,
+    network: Option<Policy>,
     json: bool,
     name: Option<String>,
     ttl_secs: Option<u64>,
@@ -816,7 +845,7 @@ fn new(
         cpus,
         memory_mib,
         // Only an explicit flag overrides what a fork inherits.
-        network: no_network.then_some(false),
+        policy: network,
         from,
         label: None,
         idle_timeout_secs,
@@ -1020,7 +1049,7 @@ fn lost_daemon(err: &anyhow::Error) -> bool {
 fn run(
     cpus: Option<u8>,
     memory_mib: Option<u32>,
-    no_network: bool,
+    network: Option<Policy>,
     timeout_secs: Option<u64>,
     line: CommandLine,
     push: Option<String>,
@@ -1053,7 +1082,7 @@ fn run(
     let options = CreateOptions {
         cpus,
         memory_mib,
-        network: no_network.then_some(false),
+        policy: network,
         label: Some("run".to_owned()),
         // A sandbox that is about to be removed should not become `current`.
         make_current: false,
@@ -2233,7 +2262,7 @@ mod tests {
                 memory_mib: None,
                 from: None,
                 idle_timeout_secs: None,
-                no_network: false,
+                network: None,
                 json: false,
                 name: None,
                 ttl_secs: None,
@@ -2261,13 +2290,28 @@ mod tests {
                 memory_mib: Some(512),
                 from: Some("current".to_owned()),
                 idle_timeout_secs: Some(900),
-                no_network: true,
+                network: Some(Policy::None),
                 json: true,
                 name: Some("dev-2".to_owned()),
                 ttl_secs: Some(4 * 3600),
             }
         );
         assert!(refused(&["new", "--ttl", "later"]).contains("--ttl"));
+        assert_eq!(
+            parsed(&["new", "--network", "open"]),
+            Invocation::New {
+                cpus: None,
+                memory_mib: None,
+                from: None,
+                idle_timeout_secs: None,
+                network: Some(Policy::Open),
+                json: false,
+                name: None,
+                ttl_secs: None,
+            }
+        );
+        assert!(refused(&["new", "--network", "lan"]).contains("--network"));
+        assert!(refused(&["new", "--network", "none", "--no-network"]).contains("give one"));
         assert!(refused(&["new", "--name", "Dev"]).contains("--name"));
         assert!(refused(&["new", "--name", "current"]).contains("--name"));
         for (text, secs) in [("0", 0), ("3", 3), ("2h", 7200)] {
@@ -2398,7 +2442,7 @@ mod tests {
             Invocation::Run {
                 cpus: Some(1),
                 memory_mib: Some(256),
-                no_network: true,
+                network: Some(Policy::None),
                 timeout_secs: Some(9),
                 command: CommandLine::Shell("uname -a".to_owned()),
                 push: None,

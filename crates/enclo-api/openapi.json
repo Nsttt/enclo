@@ -1649,7 +1649,7 @@
               "string",
               "null"
             ],
-            "description": "`public`, the default, or `none`."
+            "description": "`public`, the default, `none`, or `open` where the host's config\nenables it. `open` is refused with `policy_denied` otherwise, and\nalways for a sandbox labelled `made-by: mcp`. A copy keeps its\nsource's policy unless this names one."
           }
         },
         "additionalProperties": false

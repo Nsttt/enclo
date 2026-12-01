@@ -73,7 +73,7 @@ def clone_upper():
     return time.perf_counter() - started
 
 
-def write_spec(execs, vcpus=2, memory_mib=1024, egress="public"):
+def write_spec(execs, vcpus=2, memory_mib=1024, policy="public", floor=None):
     spec = {
         "vcpus": vcpus,
         "memory_mib": memory_mib,
@@ -86,10 +86,12 @@ def write_spec(execs, vcpus=2, memory_mib=1024, egress="public"):
             "prefix_len": 24,
             "gateway": "10.60.0.1",
             "dns_upstream": ["1.1.1.1", "9.9.9.9"],
-            "egress": egress,
+            "policy": policy,
         },
         "exec": execs,
     }
+    if floor is not None:
+        spec["network"]["floor"] = floor
     path = BENCH / "spec.json"
     path.write_text(json.dumps(spec, indent=2))
     return path
@@ -230,8 +232,9 @@ def net(args):
     direct_seconds = time.perf_counter() - started
 
     clone_upper()
-    # The guest reaches the host through its real address, which is private,
-    # so this run needs the open egress mode.
+    # The guest reaches the host through one of its own addresses. The floor
+    # refuses those under every policy, so this run empties the floor and
+    # uses the open policy, which a sandbox of the `enclo` command never has.
     spec = write_spec(
         [
             {"argv": ["wget", "-q", "-O", "/dev/null", f"http://{address}:{down_port}/{args.mib}"]},
@@ -243,7 +246,8 @@ def net(args):
                 ]
             },
         ],
-        egress="open",
+        policy="open",
+        floor=[],
     )
     report, _ = run_shim(spec)
 

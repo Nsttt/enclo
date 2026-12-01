@@ -9,8 +9,10 @@ use enclo_api::client::{Body as ClientBody, Client};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::error::code_of;
+use crate::error::{Code, code_of};
 use crate::home::{Home, ROOT_IMAGE, SHIM, SYSTEM_IMAGE, TEMPLATE};
+use crate::id::SandboxId;
+use crate::policy::Policy;
 use crate::testing::TempDir;
 
 /// A daemon serving a temporary home.
@@ -407,4 +409,64 @@ fn a_list_can_be_narrowed_by_state_and_label() {
         .call::<SandboxList>("GET", "/v1/sandboxes?colour=red", ClientBody::None)
         .unwrap_err();
     assert_eq!(code_of(&err), Code::NotSupported);
+}
+
+#[test]
+fn open_is_refused_until_the_config_enables_it_and_always_for_the_mcp_server() {
+    let s = served("policy-open");
+    let open = |labels: &[(&str, &str)]| CreateSandbox {
+        network: Some(NetworkRequest {
+            policy: Some("open".into()),
+        }),
+        labels: labels
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        ..CreateSandbox::default()
+    };
+    let err = create(&s, &open(&[])).unwrap_err();
+    assert_eq!(code_of(&err), Code::PolicyDenied, "{err:#}");
+    assert!(format!("{err:#}").contains("not enabled"), "{err:#}");
+    let err = create(
+        &s,
+        &CreateSandbox {
+            network: Some(NetworkRequest {
+                policy: Some("lan".into()),
+            }),
+            ..CreateSandbox::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code_of(&err), Code::NotSupported, "{err:#}");
+
+    crate::config::set(&s.daemon.home, crate::config::OPEN, json!(true)).unwrap();
+    assert_eq!(
+        s.client.node().unwrap().policies,
+        ["public", "none", "open"]
+    );
+    let made = create(&s, &open(&[])).unwrap();
+    assert_eq!(made.network.policy, "open");
+    let meta = crate::store::load(&s.daemon.home, &SandboxId::parse(&made.id).unwrap()).unwrap();
+    assert_eq!((meta.network, meta.policy()), (true, Policy::Open));
+
+    // The MCP server cannot ask for it, nor get it by copying a sandbox
+    // that has it.
+    let err = create(&s, &open(&[("made-by", "mcp")])).unwrap_err();
+    assert_eq!(code_of(&err), Code::PolicyDenied, "{err:#}");
+    let copy = CreateSandbox {
+        from: Some(made.id.clone()),
+        labels: BTreeMap::from([("made-by".into(), "mcp".into())]),
+        ..CreateSandbox::default()
+    };
+    assert_eq!(code_of(&create(&s, &copy).unwrap_err()), Code::PolicyDenied);
+    // A person's copy keeps it.
+    let kept = create(
+        &s,
+        &CreateSandbox {
+            from: Some(made.id),
+            ..CreateSandbox::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(kept.network.policy, "open");
 }

@@ -18,8 +18,10 @@
 //! a boot, but that one is felt, so it is worth saying how to make it
 //! cheaper.
 //!
-//! What it does not check: the network. A sandbox with no route to the
-//! internet still boots, and whether one is wanted is not for this to say.
+//! After them comes one line that cannot fail: which resolver a sandbox's
+//! DNS goes to, the fixed public ones or, where they do not answer, the
+//! system's. A sandbox with no route to the internet still boots, and
+//! whether one is wanted is not for this to say, so no network check fails.
 
 use std::fs;
 use std::time::Duration;
@@ -132,7 +134,15 @@ pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
     };
     let shutdown = Check::new("shutdown", stopped.and_then(shutdown_detail));
     report(&shutdown);
+    report(&dns());
     boot.ok && shutdown.ok
+}
+
+/// Which resolver a sandbox's DNS goes to on this network now.
+fn dns() -> Check {
+    let resolver =
+        enclo_net::dns::resolver_in_use(&enclo_net::dns::DEFAULT_UPSTREAMS, Duration::from_secs(1));
+    Check::new("dns", Ok(resolver.to_string()))
 }
 
 /// What the shutdown check says of the sandbox's shutdown.

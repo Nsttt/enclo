@@ -4,8 +4,20 @@
 //! accepts every TCP connection the guest opens, whatever the destination
 //! address, and for each one dials the real destination with an ordinary
 //! socket and copies bytes both ways. DNS queries to the gateway are forwarded
-//! to the configured resolvers. Nothing the guest sends reaches a host
-//! interface as a packet.
+//! to the configured resolvers, and the answers are judged before the guest
+//! sees them. Nothing the guest sends reaches a host interface as a packet.
+//!
+//! Every destination goes through [`Rules`]: the guest's own range, the floor
+//! and the policy, with the floor's `host` entry read from the interfaces at
+//! that moment. A refused address is refused at the SYN, as D17 decides.
+//! TCP to port 53 or 853 is refused whatever the address, so the gateway is
+//! the guest's only resolver.
+//!
+//! The gateway asks the configured upstreams in order, one second each. When
+//! none answers and the fallback is on, it asks the system's resolvers, read
+//! from `/etc/resolv.conf` at that moment, and keeps asking them first for
+//! the next minute before it tries the upstreams again. An answer from
+//! either that points into a range the rules refuse becomes `NXDOMAIN`.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -27,7 +39,9 @@ use smoltcp::wire::{
 };
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::egress::Egress;
+use crate::dns;
+use crate::egress::{Egress, Floor, Rules};
+use crate::host;
 use crate::link::VmLink;
 
 /// Per direction, per connection. Large enough that the receive window never
@@ -37,8 +51,20 @@ const MAX_CONNECTIONS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-const DNS_PORT: u16 = 53;
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_PORT: u16 = dns::PORT;
+/// DNS over TLS. Refused like port 53, so the gateway's rules cannot be
+/// stepped around with a resolver of the guest's choosing.
+const DOT_PORT: u16 = 853;
+/// How long each configured upstream gets before the next is asked. A public
+/// resolver answers in tens of milliseconds, and the guest's own resolver
+/// gives up after five seconds, so two upstreams and the fallback must fit
+/// in that.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a system resolver gets.
+const SYSTEM_TIMEOUT: Duration = Duration::from_secs(3);
+/// After a system resolver answered in place of the upstreams, how long new
+/// queries go to the system's resolvers first.
+const SYSTEM_STAYS: Duration = Duration::from_secs(60);
 const MAX_DNS_QUERIES: usize = 64;
 const MAX_DNS_MESSAGE: usize = 4096;
 
@@ -55,7 +81,10 @@ pub struct StackConfig {
     pub gateway_mac: [u8; 6],
     /// Resolvers that guest DNS queries are forwarded to, tried in order.
     pub dns_upstream: Vec<SocketAddrV4>,
+    /// Whether the system's resolvers are asked when no upstream answers.
+    pub dns_fallback: bool,
     pub egress: Egress,
+    pub floor: Floor,
 }
 
 /// Counters, updated by the stack thread and readable from any other.
@@ -73,6 +102,8 @@ pub struct Stats {
     dns_queries: AtomicU64,
     dns_answers: AtomicU64,
     dns_dropped: AtomicU64,
+    dns_refused: AtomicU64,
+    dns_system: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,8 +124,13 @@ pub struct StatsSnapshot {
     pub tcp_bytes_down: u64,
     pub dns_queries: u64,
     pub dns_answers: u64,
-    /// Queries sent to an address other than the gateway, or over the cap.
+    /// Queries sent to an address other than the gateway, or over the cap,
+    /// and answers that do not parse.
     pub dns_dropped: u64,
+    /// Answers that pointed into a refused range and became `NXDOMAIN`.
+    pub dns_refused: u64,
+    /// Answers that came from the system's resolvers, the fallback.
+    pub dns_system: u64,
 }
 
 impl Stats {
@@ -113,6 +149,8 @@ impl Stats {
             dns_queries: get(&self.dns_queries),
             dns_answers: get(&self.dns_answers),
             dns_dropped: get(&self.dns_dropped),
+            dns_refused: get(&self.dns_refused),
+            dns_system: get(&self.dns_system),
         }
     }
 }
@@ -206,13 +244,31 @@ struct Conn {
 }
 
 struct DnsQuery {
-    socket: UdpSocket,
+    /// The socket to the resolver asked now. `None` before the first.
+    socket: Option<UdpSocket>,
     guest: IpEndpoint,
     payload: Vec<u8>,
-    /// Index into `dns_upstream` of the resolver currently being asked.
-    upstream: usize,
+    id: u16,
+    /// The resolvers to ask, in order, and the index of the one asked now.
+    servers: Vec<SocketAddrV4>,
+    server: usize,
+    /// Where in `servers` the system's resolvers begin.
+    system_from: usize,
+    /// Whether the system's resolvers are still to be added when the
+    /// others run out.
+    fallback_left: bool,
     deadline: Instant,
     readable: bool,
+}
+
+impl DnsQuery {
+    fn timeout(&self) -> Duration {
+        if self.server >= self.system_from {
+            SYSTEM_TIMEOUT
+        } else {
+            UPSTREAM_TIMEOUT
+        }
+    }
 }
 
 enum Token {
@@ -223,7 +279,9 @@ enum Token {
 
 pub(crate) struct Stack {
     config: StackConfig,
-    guest_network: (Ipv4Addr, u8),
+    rules: Rules,
+    /// When a system resolver last answered in place of the upstreams.
+    system_since: Option<Instant>,
     link: VmLink,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -397,9 +455,15 @@ impl Stack {
             config.prefix_len,
         );
 
+        let rules = Rules {
+            egress: config.egress,
+            floor: config.floor.clone(),
+            guest_network,
+        };
         Ok(Stack {
             config,
-            guest_network,
+            rules,
+            system_since: None,
             link,
             iface,
             sockets,
@@ -554,8 +618,10 @@ impl Stack {
             }
         }
         for (index, query) in self.queries.iter().enumerate() {
-            if !query.readable {
-                watch(query.socket.as_raw_fd(), libc::POLLIN, Token::Dns(index));
+            if let Some(socket) = &query.socket
+                && !query.readable
+            {
+                watch(socket.as_raw_fd(), libc::POLLIN, Token::Dns(index));
             }
         }
 
@@ -632,12 +698,12 @@ impl Stack {
             self.sockets.remove(old.handle);
         }
 
-        if !self
-            .config
-            .egress
-            .allows(*destination.ip(), self.guest_network)
+        if matches!(destination.port(), 0 | DNS_PORT | DOT_PORT)
             || self.conns.len() >= MAX_CONNECTIONS
-            || destination.port() == 0
+            || self
+                .rules
+                .check(*destination.ip(), || host::networks().ok())
+                .is_err()
         {
             bump(&self.stats.tcp_denied, 1);
             return;
@@ -788,12 +854,73 @@ impl Stack {
         });
     }
 
-    fn upstream_socket(&self, upstream: usize, payload: &[u8]) -> io::Result<UdpSocket> {
+    fn upstream_socket(server: SocketAddrV4, payload: &[u8]) -> io::Result<UdpSocket> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.set_nonblocking(true)?;
-        socket.connect(self.config.dns_upstream[upstream])?;
+        socket.connect(server)?;
         socket.send(payload)?;
         Ok(socket)
+    }
+
+    /// Whether a system resolver answered recently enough that new queries
+    /// go to the system first.
+    fn on_system(&mut self, now: Instant) -> bool {
+        match self.system_since {
+            Some(since) if now.duration_since(since) < SYSTEM_STAYS => true,
+            Some(_) => {
+                self.system_since = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Asks the next resolver for `query`, past every one that cannot be
+    /// sent to. Returns `false` when none is left.
+    fn ask_next(query: &mut DnsQuery, now: Instant) -> bool {
+        loop {
+            if query.server >= query.servers.len() && query.fallback_left {
+                query.fallback_left = false;
+                query.system_from = query.servers.len();
+                query.servers.extend(
+                    dns::system_resolvers()
+                        .into_iter()
+                        .map(|ip| SocketAddrV4::new(ip, DNS_PORT)),
+                );
+            }
+            let Some(&server) = query.servers.get(query.server) else {
+                return false;
+            };
+            if let Ok(socket) = Self::upstream_socket(server, &query.payload) {
+                query.socket = Some(socket);
+                query.deadline = now + query.timeout();
+                query.readable = false;
+                return true;
+            }
+            query.server += 1;
+        }
+    }
+
+    /// What the guest gets for an answer to `query`: the answer itself, or
+    /// `NXDOMAIN` when it points somewhere the rules refuse. `None` when it
+    /// cannot be judged.
+    fn judge(&self, query: &DnsQuery, answer: &[u8]) -> Option<Vec<u8>> {
+        let addresses = dns::a_records(answer)?;
+        let mut networks = None;
+        let refused = addresses.into_iter().any(|ip| {
+            self.rules
+                .check(ip, || {
+                    networks
+                        .get_or_insert_with(|| host::networks().ok())
+                        .clone()
+                })
+                .is_err()
+        });
+        if refused {
+            bump(&self.stats.dns_refused, 1);
+            return dns::nxdomain(&query.payload);
+        }
+        Some(answer.to_vec())
     }
 
     fn service_dns(&mut self) {
@@ -809,24 +936,36 @@ impl Stack {
             // Only the gateway is a resolver. The interface accepts packets
             // for every address, so a query to any other server lands here
             // too, and is dropped.
+            let id = dns::id_of(payload);
             if meta.local_address != Some(gateway)
                 || self.queries.len() >= MAX_DNS_QUERIES
-                || self.config.dns_upstream.is_empty()
+                || id.is_none()
             {
                 bump(&self.stats.dns_dropped, 1);
                 continue;
             }
             let (payload, guest) = (payload.to_vec(), meta.endpoint);
             bump(&self.stats.dns_queries, 1);
-            if let Ok(socket) = self.upstream_socket(0, &payload) {
-                self.queries.push(DnsQuery {
-                    socket,
-                    guest,
-                    payload,
-                    upstream: 0,
-                    deadline: now + DNS_TIMEOUT,
-                    readable: false,
-                });
+            let on_system = self.on_system(now);
+            let servers = if on_system {
+                Vec::new()
+            } else {
+                self.config.dns_upstream.clone()
+            };
+            let mut query = DnsQuery {
+                socket: None,
+                guest,
+                payload,
+                id: id.unwrap_or_default(),
+                system_from: servers.len(),
+                servers,
+                server: 0,
+                fallback_left: self.config.dns_fallback,
+                deadline: now,
+                readable: false,
+            };
+            if Self::ask_next(&mut query, now) {
+                self.queries.push(query);
             }
         }
 
@@ -834,44 +973,48 @@ impl Stack {
         let mut index = 0;
         while index < self.queries.len() {
             let mut finished = false;
-            if self.queries[index].readable {
+            while self.queries[index].readable && !finished {
                 let mut answer = [0u8; MAX_DNS_MESSAGE];
-                match self.queries[index].socket.recv(&mut answer) {
+                let query = &self.queries[index];
+                let Some(socket) = &query.socket else { break };
+                match socket.recv(&mut answer) {
+                    // Not the answer to this query. Keep listening.
+                    Ok(len) if dns::id_of(&answer[..len]) != Some(query.id) => {}
                     Ok(len) => {
-                        let mut meta = udp::UdpMetadata::from(self.queries[index].guest);
+                        finished = true;
+                        let (guest, from_system) = (query.guest, query.server >= query.system_from);
+                        let Some(reply) = self.judge(query, &answer[..len]) else {
+                            bump(&self.stats.dns_dropped, 1);
+                            continue;
+                        };
+                        if from_system {
+                            bump(&self.stats.dns_system, 1);
+                            self.system_since = Some(now);
+                        } else {
+                            self.system_since = None;
+                        }
+                        let mut meta = udp::UdpMetadata::from(guest);
                         meta.local_address = Some(gateway);
                         let socket = self.sockets.get_mut::<udp::Socket>(self.dns);
-                        if socket.send_slice(&answer[..len], meta).is_ok() {
+                        if socket.send_slice(&reply, meta).is_ok() {
                             bump(&self.stats.dns_answers, 1);
                         }
-                        finished = true;
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         self.queries[index].readable = false;
                     }
                     // For example an ICMP error from a resolver that is not
                     // there. Fall through to the next one.
-                    Err(_) => self.queries[index].deadline = now,
+                    Err(_) => {
+                        self.queries[index].deadline = now;
+                        self.queries[index].readable = false;
+                    }
                 }
             }
             if !finished && now >= self.queries[index].deadline {
-                let upstream = self.queries[index].upstream + 1;
-                let retry = (upstream < self.config.dns_upstream.len())
-                    .then(|| {
-                        self.upstream_socket(upstream, &self.queries[index].payload)
-                            .ok()
-                    })
-                    .flatten();
-                match retry {
-                    Some(socket) => {
-                        let query = &mut self.queries[index];
-                        query.socket = socket;
-                        query.upstream = upstream;
-                        query.deadline = now + DNS_TIMEOUT;
-                        query.readable = false;
-                    }
-                    None => finished = true,
-                }
+                let query = &mut self.queries[index];
+                query.server += 1;
+                finished = !Self::ask_next(query, now);
             }
             if finished {
                 self.queries.swap_remove(index);

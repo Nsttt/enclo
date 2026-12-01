@@ -58,6 +58,7 @@ use crate::store::{self, CreateOptions, Info, Meta, state_word};
 use crate::transfer;
 use crate::units::human_bytes;
 use crate::vm::Stopped;
+use enclo_daemon::policy::Policy;
 
 /// How long one call waits for a command. Codex ends a tool call after 60
 /// seconds, so this leaves room for the boot and the answer.
@@ -875,7 +876,15 @@ impl<B: Backend> Tools<B> {
         let options = CreateOptions {
             cpus,
             memory_mib,
-            network: args.flag("network")?,
+            // A model chooses between the network and none: `open` is a
+            // person's to give, and the daemon refuses it from here too.
+            policy: args.flag("network")?.map(|network| {
+                if network {
+                    Policy::Public
+                } else {
+                    Policy::None
+                }
+            }),
             from: args
                 .text("from")?
                 .map(|text| self.named(text, "from"))

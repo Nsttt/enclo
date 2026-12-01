@@ -41,6 +41,7 @@ use crate::files;
 use crate::home::{Dist, Home, SandboxPaths};
 use crate::id::{Name, SandboxId};
 use crate::lock::{self, Lock};
+use crate::policy::Policy;
 use crate::vm::{self, View};
 
 pub const DEFAULT_CPUS: u8 = 2;
@@ -81,9 +82,14 @@ pub struct Meta {
     pub created: String,
     pub cpus: u8,
     pub memory_mib: u32,
-    /// Whether the guest gets a network device. With one, it reaches the
-    /// public internet and nothing on the host or on private ranges.
+    /// Whether the guest gets a network device: the policy is not `none`.
+    /// Kept beside `policy` so that an older enclo reads the sandbox.
     pub network: bool,
+    /// The network policy, `public`, `open` or `none`. A meta.json written
+    /// before policies existed has none, and its `network` says which of
+    /// `public` and `none` it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
     /// The sandbox whose disk this one started as a copy of.
     pub forked_from: Option<String>,
     pub label: Option<String>,
@@ -98,13 +104,29 @@ pub struct Meta {
     pub name: Option<String>,
 }
 
+impl Meta {
+    /// The sandbox's network policy. One whose `policy` an older enclo
+    /// cannot have written, or a newer one wrote and this one does not
+    /// know, falls back to what `network` says, which is never wider than
+    /// `public`.
+    pub fn policy(&self) -> Policy {
+        match self.policy.as_deref().map(str::parse::<Policy>) {
+            Some(Ok(policy)) if (policy != Policy::None) == self.network => policy,
+            _ if self.network => Policy::Public,
+            _ => Policy::None,
+        }
+    }
+}
+
 /// What `create` is asked for. A field left as `None` takes its value from
 /// the sandbox being forked, or the default when there is none.
 #[derive(Clone, Debug, Default)]
 pub struct CreateOptions {
     pub cpus: Option<u8>,
     pub memory_mib: Option<u32>,
-    pub network: Option<bool>,
+    /// The network policy, which must have been through `policy::admit`.
+    /// `None` keeps what a copy's source has, or `public`.
+    pub policy: Option<Policy>,
     /// Start from a copy of this sandbox's disk instead of an empty one.
     pub from: Option<SandboxId>,
     pub label: Option<String>,
@@ -436,10 +458,10 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         Some(memory_mib) => check_memory(memory_mib)?,
         None => default_memory_mib(home)?,
     };
-    let network = options
-        .network
-        .or(inherited.map(|m| m.network))
-        .unwrap_or(true);
+    let policy = options
+        .policy
+        .or(inherited.map(Meta::policy))
+        .unwrap_or_default();
 
     // A name is looked up and taken under one lock, held until the sandbox
     // is in place, so two sandboxes never get the same name.
@@ -463,7 +485,8 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         created: clock::rfc3339(clock::now_unix_ms() / 1000),
         cpus,
         memory_mib,
-        network,
+        network: policy != Policy::None,
+        policy: Some(policy.as_str().to_owned()),
         forked_from: options.from.as_ref().map(SandboxId::to_string),
         label: options.label.clone(),
         idle_timeout_secs: options.idle_timeout_secs,
@@ -1157,7 +1180,7 @@ mod tests {
         let options = CreateOptions {
             cpus: Some(cpus),
             memory_mib: Some(512),
-            network: Some(false),
+            policy: Some(Policy::None),
             ..CreateOptions::default()
         };
         let parent = SandboxId::parse(&create(&home, &dist, &options).unwrap().id).unwrap();
@@ -1292,6 +1315,7 @@ mod tests {
                 cpus: 2,
                 memory_mib: 2048,
                 network: true,
+                policy: None,
                 forked_from: None,
                 label: label.map(str::to_owned),
                 idle_timeout_secs: None,
