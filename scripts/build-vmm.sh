@@ -45,6 +45,8 @@ LIBKRUNFW_VERSION=5.6.4
 LIBKRUNFW_PREBUILT_SHA256_aarch64=db126ed9775e0f92fc910a90a8b7ff52bdf55644b5edc75977115f81603e48c9
 LIBKRUNFW_SHA256_x86_64=25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64
 LIBKRUNFW_SHA256_aarch64=c031d9b582b766b921701e2427c0feb318e63c38207796ef196b613f311de98e
+# libkrunfw's source, for the licences the Linux libraries come without.
+LIBKRUNFW_SOURCE_SHA256=5b92b6f2a5ee6a16583bd37014a37794451a00d120fceee104f84404118757d0
 # The kernel the guest kernel library was built from: its source is what a
 # binary release of it has to be accompanied by.
 KERNEL_SOURCE=https://github.com/libkrun/linux/archive/refs/tags/v5.6.4-6.12.115.tar.gz
@@ -210,6 +212,14 @@ else
     fw_library=$fw/lib/$arch-linux-gnu/libkrunfw.so.$LIBKRUNFW_VERSION
     [ -f "$fw_library" ] || die "$(basename "$fw_tarball") does not hold the library where it is expected"
     install -m 0755 "$fw_library" "$out/lib/libkrunfw.so.5"
+    # The prebuilt library comes without its licences. They are in the
+    # source of the same tag.
+    fw_source=$cache/libkrunfw-$LIBKRUNFW_VERSION-source.tar.gz
+    fetch "https://github.com/libkrun/libkrunfw/archive/refs/tags/v$LIBKRUNFW_VERSION.tar.gz" \
+        "$fw_source" "$LIBKRUNFW_SOURCE_SHA256"
+    for licence in LICENSE-LGPL-2.1-only LICENSE-GPL-2.0-only; do
+        tar -xzOf "$fw_source" "libkrunfw-$LIBKRUNFW_VERSION/$licence" >"$out/$licence"
+    done
 fi
 
 printf 'libkrun %s\nlibkrunfw %s\nkernel source %s\n' \

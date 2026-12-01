@@ -92,7 +92,7 @@ Each step names the design sections it implements.
 
 ### Milestone 2
 
-7. [ ] **Linux local mode and release.** Linux x86-64 tarball with bundled
+7. [x] **Linux local mode and release.** Linux x86-64 tarball with bundled
    libraries, `install.sh`, per-user daemon on Linux.
 8. [ ] **Linux confinement.** `no_new_privs`, Landlock, seccomp deny-list
    (no IP sockets in the VM process) and the measured allow-list, cgroup per
@@ -156,3 +156,8 @@ Each step names the design sections it implements.
   make e2e passed every check on this Mac (686) and the images section on
   enclo-dev. Owed: a pinned `mkfs.erofs` in the release (pulls use the
   host's until then), and a real image with whiteouts.
+- 2026-12-01: step 7. The Linux x86-64 release builds on enclo-dev with
+  cargo zigbuild against glibc 2.34, ships install.sh, and works as a
+  non-root user in the kvm group: install, doctor, a sandbox. The
+  per-user daemon on Linux is the same code as on macOS. enclo-dev has a
+  `tester` user, zig and cargo-zigbuild for this; remove them with it.

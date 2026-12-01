@@ -3,16 +3,20 @@
 #
 #   scripts/release.sh
 #
-# It writes target/dist/enclo-<version>-darwin-arm64.tar.gz and prints its
-# SHA-256, which is what the Homebrew cask needs. The version is the
+# On an Apple Silicon Mac it writes target/dist/enclo-<version>-darwin-arm64.tar.gz,
+# on Linux x86-64 enclo-<version>-linux-x86_64.tar.gz, and prints its
+# SHA-256, which is what the Homebrew cask or `enclo deploy` needs. The version is the
 # workspace's, from Cargo.toml. Nothing is uploaded and nothing is tagged.
 #
-#   enclo-<version>-darwin-arm64/
+#   enclo-<version>-<platform>/
 #     LICENSE  VERSION
+#     install.sh                            Linux: installs the tree under a prefix
 #     bin/enclo
-#     libexec/enclo-shim                    signed with the hypervisor entitlement
+#     libexec/enclo-shim                    on macOS signed with the hypervisor entitlement
 #     lib/libkrun.1.dylib                   the project's own builds, found by the
-#     lib/libkrunfw.5.dylib                 shim at @loader_path/../lib
+#     lib/libkrunfw.5.dylib                 shim at @loader_path/../lib, or on Linux
+#                                           lib/libkrun.so.1 and lib/libkrunfw.so.5
+#                                           at $ORIGIN/../lib
 #     share/enclo/system.erofs              the guest agent
 #     share/enclo/rootfs.erofs              Alpine, the image sandboxes boot
 #     share/enclo/sandbox-template.ext4.sparse
@@ -36,8 +40,12 @@
 # trying this script out. Builds go to target/dist-build, so a release
 # build does not replace what `make` built in target/release.
 #
-# What it leaves out: a pinned mkfs.erofs, which comes with OCI images, and
-# the Linux release, which milestone 2 adds.
+# A Linux release runs where glibc is 2.34 or newer, which the script checks
+# against the symbols the binaries ask for, so build it on a distribution
+# no newer than the oldest one it should run on.
+#
+# What it leaves out: a pinned mkfs.erofs, so a pull of an OCI image uses
+# the host's, and Linux arm64.
 
 set -euo pipefail
 
@@ -49,8 +57,13 @@ die() {
     exit 1
 }
 
-[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] ||
-    die "only the macOS arm64 release is defined so far, and this is $(uname -sm)"
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) platform=darwin-arm64 vmm_dir=darwin-aarch64 ;;
+    Linux/x86_64) platform=linux-x86_64 vmm_dir=linux-x86_64 ;;
+    *) die "a release is defined for macOS arm64 and Linux x86-64, and this is $(uname -sm)" ;;
+esac
+# The newest glibc a Linux release may ask for.
+GLIBC_BASELINE=2.34
 dirty=
 if [ -n "$(git status --porcelain)" ]; then
     [ "${ENCLO_RELEASE_DIRTY:-}" = 1 ] ||
@@ -61,7 +74,7 @@ fi
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 [ -n "$version" ] || die "could not read the version from Cargo.toml"
 commit=$(git rev-parse HEAD)
-name=enclo-$version-darwin-arm64
+name=enclo-$version-$platform
 
 # A lock file that does not match Cargo.toml would be rewritten by the
 # build, and the release would then hold dependencies no commit records.
@@ -91,7 +104,7 @@ else
 fi
 
 echo "==> the VMM and the guest kernel library"
-vmm=$repo/guest/out/vmm/darwin-aarch64
+vmm=$repo/guest/out/vmm/$vmm_dir
 scripts/build-vmm.sh "$vmm" >"$work/vmm.log" 2>&1 || {
     tail -20 "$work/vmm.log" >&2
     die "scripts/build-vmm.sh failed"
@@ -111,19 +124,34 @@ env -u CARGO_TARGET_DIR ./guest/build.sh >"$work/guest.log" 2>&1 || {
 }
 
 echo "==> building enclo $version at $commit$dirty"
-LIBKRUN_LIB_DIR=$vmm/lib LIBKRUNFW_LIB_DIR=$vmm/lib \
-    cargo build --release --locked -p enclo-cli -p enclo-shim
-shim=$CARGO_TARGET_DIR/release/enclo-shim
-cli=$CARGO_TARGET_DIR/release/enclo
+if [ "$platform" = darwin-arm64 ]; then
+    LIBKRUN_LIB_DIR=$vmm/lib LIBKRUNFW_LIB_DIR=$vmm/lib \
+        cargo build --release --locked -p enclo-cli -p enclo-shim
+    out=$CARGO_TARGET_DIR/release
+else
+    # Linked against the oldest glibc the release supports, whatever this
+    # machine has, with zig as the linker.
+    command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null ||
+        die "a Linux release links against glibc $GLIBC_BASELINE with cargo-zigbuild and zig. Install both: cargo install cargo-zigbuild, and zig from ziglang.org"
+    LIBKRUN_LIB_DIR=$vmm/lib LIBKRUNFW_LIB_DIR=$vmm/lib \
+        cargo zigbuild --release --locked --target "x86_64-unknown-linux-gnu.$GLIBC_BASELINE" \
+        -p enclo-cli -p enclo-shim
+    out=$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release
+fi
+shim=$out/enclo-shim
+cli=$out/enclo
 # Whether a binary still names a path of this machine. grep reads the file
 # itself: with `strings` in front, grep -q would close the pipe at the first
 # match and pipefail would hide the match.
+# Paths of the build itself, and not $HOME alone: a guest path such as
+# /root is in the binaries on purpose, and is the home of a root build.
 holds_home() {
-    LC_ALL=C grep -a -q -F -e "$HOME" -e "$repo" "$1"
+    LC_ALL=C grep -a -q -F -e "$repo" -e "$cargo_home" -e "${RUSTUP_HOME:-$HOME/.rustup}" "$1"
 }
 # The shim is checked once its rpath is the release's.
-for binary in "$cli" "$repo/target/aarch64-unknown-linux-musl/release/enclo-agent"; do
-    ! holds_home "$binary" || die "$binary still holds a path under $HOME"
+agent=$(ls "$repo"/target/*-unknown-linux-musl/release/enclo-agent | head -n 1)
+for binary in "$cli" "$agent"; do
+    ! holds_home "$binary" || die "$binary still holds a path of this build"
 done
 [ -n "$dirty" ] || [ -z "$(git status --porcelain)" ] ||
     die "the build changed tracked files, so $commit is not what was built: $(git status --porcelain | head -n 3)"
@@ -135,32 +163,57 @@ mkdir -p "$stage/bin" "$stage/libexec" "$stage/lib" "$stage/share/enclo" "$stage
 install -m 0644 LICENSE "$stage/LICENSE"
 printf 'enclo %s\ncommit %s%s\n' "$version" "$commit" "$dirty" >"$stage/VERSION"
 install -m 0755 "$cli" "$stage/bin/enclo"
+if [ "$platform" = linux-x86_64 ]; then
+    install -m 0755 packaging/linux/install.sh "$stage/install.sh"
+fi
 install -m 0755 "$shim" "$stage/libexec/enclo-shim"
-install -m 0755 "$vmm/lib/libkrun.1.dylib" "$vmm/lib/libkrunfw.5.dylib" "$stage/lib/"
+if [ "$platform" = darwin-arm64 ]; then
+    install -m 0755 "$vmm/lib/libkrun.1.dylib" "$vmm/lib/libkrunfw.5.dylib" "$stage/lib/"
 
-# The shim was linked against the libraries in $vmm/lib, whose install
-# names are already @rpath/..., and the build added that directory as an
-# rpath. A release finds them beside itself and nowhere else.
-for rpath in $(otool -l "$stage/libexec/enclo-shim" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }'); do
-    install_name_tool -delete_rpath "$rpath" "$stage/libexec/enclo-shim"
-done
-install_name_tool -add_rpath @loader_path/../lib "$stage/libexec/enclo-shim"
-otool -L "$stage/libexec/enclo-shim" | grep -q '@rpath/libkrun\.1\.dylib' ||
-    die "the shim does not link @rpath/libkrun.1.dylib: $(otool -L "$stage/libexec/enclo-shim" | grep -i krun)"
-[ "$(otool -l "$stage/libexec/enclo-shim" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')" = @loader_path/../lib ] ||
-    die "the shim's rpaths are not just @loader_path/../lib"
-for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.1.dylib" "$stage/lib/libkrunfw.5.dylib"; do
-    ! holds_home "$binary" || die "$binary still holds a path under $HOME"
-done
-# Changing the load commands breaks the signature, and the shim needs the
-# hypervisor entitlement in a signature of its own anyway.
-scripts/sign-macos.sh "$stage/libexec/enclo-shim"
-codesign -d --entitlements - "$stage/libexec/enclo-shim" 2>&1 | grep -q com.apple.security.hypervisor ||
-    die "the staged shim is signed without the hypervisor entitlement"
-for file in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.1.dylib" "$stage/lib/libkrunfw.5.dylib" \
-    "$stage/bin/enclo"; do
-    codesign --verify "$file" || die "$file's signature does not verify"
-done
+    # The shim was linked against the libraries in $vmm/lib, whose install
+    # names are already @rpath/..., and the build added that directory as an
+    # rpath. A release finds them beside itself and nowhere else.
+    for rpath in $(otool -l "$stage/libexec/enclo-shim" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }'); do
+        install_name_tool -delete_rpath "$rpath" "$stage/libexec/enclo-shim"
+    done
+    install_name_tool -add_rpath @loader_path/../lib "$stage/libexec/enclo-shim"
+    otool -L "$stage/libexec/enclo-shim" | grep -q '@rpath/libkrun\.1\.dylib' ||
+        die "the shim does not link @rpath/libkrun.1.dylib: $(otool -L "$stage/libexec/enclo-shim" | grep -i krun)"
+    [ "$(otool -l "$stage/libexec/enclo-shim" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')" = @loader_path/../lib ] ||
+        die "the shim's rpaths are not just @loader_path/../lib"
+    for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.1.dylib" "$stage/lib/libkrunfw.5.dylib"; do
+        ! holds_home "$binary" || die "$binary still holds a path of this build"
+    done
+    # Changing the load commands breaks the signature, and the shim needs the
+    # hypervisor entitlement in a signature of its own anyway.
+    scripts/sign-macos.sh "$stage/libexec/enclo-shim"
+    codesign -d --entitlements - "$stage/libexec/enclo-shim" 2>&1 | grep -q com.apple.security.hypervisor ||
+        die "the staged shim is signed without the hypervisor entitlement"
+    for file in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.1.dylib" "$stage/lib/libkrunfw.5.dylib" \
+        "$stage/bin/enclo"; do
+        codesign --verify "$file" || die "$file's signature does not verify"
+    done
+else
+    install -m 0755 "$vmm/lib/libkrun.so.1" "$vmm/lib/libkrunfw.so.5" "$stage/lib/"
+
+    # libkrun opens libkrunfw by name while it runs, which only the older
+    # DT_RPATH covers, so the shim gets that and not DT_RUNPATH.
+    patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$stage/libexec/enclo-shim"
+    readelf -d "$stage/libexec/enclo-shim" | grep -q 'Library rpath: \[\$ORIGIN/../lib\]' ||
+        die "the shim's rpath is not just \$ORIGIN/../lib: $(readelf -d "$stage/libexec/enclo-shim" | grep -i path)"
+    readelf -d "$stage/libexec/enclo-shim" | grep -q 'NEEDED.*\[libkrun\.so\.1\]' ||
+        die "the shim does not link libkrun.so.1"
+    for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.so.1" "$stage/lib/libkrunfw.so.5"; do
+        ! holds_home "$binary" || die "$binary still holds a path of this build"
+    done
+    # The newest glibc symbol version each binary asks for.
+    for binary in "$stage/bin/enclo" "$stage/libexec/enclo-shim" "$stage/lib/libkrun.so.1"; do
+        newest=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
+        if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$GLIBC_BASELINE" | sort -V | tail -n 1)" != "$GLIBC_BASELINE" ]; then
+            die "$(basename "$binary") needs glibc $newest, newer than $GLIBC_BASELINE. Build on an older distribution"
+        fi
+    done
+fi
 
 install -m 0644 guest/out/system.erofs "$stage/share/enclo/system.erofs"
 install -m 0644 guest/out/rootfs.erofs "$stage/share/enclo/rootfs.erofs"
@@ -176,9 +229,10 @@ tar -xzOf "guest/out/cache/libkrun-$(sed -n 's/^libkrun //p' "$vmm/VERSIONS").ta
     "libkrun-$(sed -n 's/^libkrun //p' "$vmm/VERSIONS")/LICENSE" >"$licenses/libkrun/LICENSE"
 cp "$vmm/LICENSE-LGPL-2.1-only" "$vmm/LICENSE-GPL-2.0-only" "$licenses/libkrunfw/"
 cat >"$licenses/libkrunfw/SOURCE" <<EOF
-lib/libkrunfw.5.dylib is libkrunfw $(sed -n 's/^libkrunfw //p' "$vmm/VERSIONS"), built from the kernel
-bundle the libkrunfw project publishes for macOS. It contains a Linux
-kernel, under GPL-2.0, built from this source:
+The libkrunfw in lib/ is libkrunfw $(sed -n 's/^libkrunfw //p' "$vmm/VERSIONS"): on macOS built here
+from the kernel bundle the libkrunfw project publishes for macOS builders,
+on Linux the library that project publishes. It contains a Linux kernel,
+under GPL-2.0, built from this source:
 
   $(sed -n 's/^kernel source //p' "$vmm/VERSIONS")
 
@@ -203,16 +257,21 @@ rm -f "$dist/$name.tar.gz"
 echo "==> $dist/$name.tar.gz"
 # No extended attributes and no AppleDouble files, and root as the owner,
 # whoever built it. The sparse template is packed, so tar sees no holes.
-COPYFILE_DISABLE=1 tar -czf "$dist/$name.tar.gz" \
-    --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
-    -C "$work" "$name"
+if [ "$platform" = darwin-arm64 ]; then
+    COPYFILE_DISABLE=1 tar -czf "$dist/$name.tar.gz" \
+        --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
+        -C "$work" "$name"
+else
+    tar -czf "$dist/$name.tar.gz" --owner=0 --group=0 --numeric-owner -C "$work" "$name"
+fi
 
-sha=$(shasum -a 256 "$dist/$name.tar.gz" | cut -d' ' -f1)
+sha=$( (command -v sha256sum >/dev/null && sha256sum "$dist/$name.tar.gz") || shasum -a 256 "$dist/$name.tar.gz")
+sha=${sha%% *}
 size=$(wc -c <"$dist/$name.tar.gz" | tr -d ' ')
 echo
 echo "$name.tar.gz  $size bytes"
 echo
-echo "For the cask:"
+echo "For the cask, or enclo deploy --artifact:"
 echo
 echo "  version \"$version\""
 echo "  sha256 \"$sha\""

@@ -1,8 +1,8 @@
 # Releasing enclo
 
 A release is one tarball per platform, built by `scripts/release.sh` and
-signed with the release key. Only macOS arm64 is defined so far; the Linux
-release comes with `enclo deploy` in milestone 2.
+signed with the release key: macOS arm64, and Linux x86-64, which `enclo
+deploy` installs on a server and a person can install by hand.
 
 ## What a release holds
 
@@ -33,6 +33,24 @@ bundle its project publishes for macOS builders. It needs Rust and the
 Command Line Tools, and nothing from Homebrew. `guest/build.sh` builds the
 images, and needs Homebrew's `erofs-utils` and `e2fsprogs` on the machine
 that builds a release, not on the machines that install one.
+
+## The Linux release
+
+`enclo-<version>-linux-x86_64.tar.gz` has the same tree with `lib/libkrun.so.1`
+and `lib/libkrunfw.so.5`, which the shim finds through the rpath
+`$ORIGIN/../lib`, and an `install.sh` at its top:
+
+```sh
+tar -xzf enclo-<version>-linux-x86_64.tar.gz
+./enclo-<version>-linux-x86_64/install.sh     # ~/.local, or /usr/local as root
+```
+
+It runs where glibc is 2.34 or newer: Debian 12, Ubuntu 22.04, RHEL 9 and
+later. `scripts/release.sh` builds `enclo` and the shim with
+`cargo zigbuild --target x86_64-unknown-linux-gnu.2.34`, so the machine
+that builds it can be newer, and refuses a binary that asks for a newer
+glibc. That machine needs `cargo-zigbuild`, `zig`, `patchelf`, and
+`erofs-utils` and `e2fsprogs` for the guest images.
 
 ## Making a release
 
