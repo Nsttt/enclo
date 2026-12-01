@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/wrangler@4.169.1/config-schema.json",
+  "name": "enclo-docs",
+  "compatibility_date": "2026-11-20",
+  "assets": {
+    "directory": "./doc_build",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "routes": [{ "pattern": "enclo.nstlopez.com", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false
+}

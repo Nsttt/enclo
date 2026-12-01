@@ -2,6 +2,7 @@
   "name": "enclo-docs",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@12.9.1",
   "scripts": {
     "dev": "rspress dev",
     "build": "rspress build",

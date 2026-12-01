@@ -250,7 +250,8 @@ make e2e     # drives the enclo command and its MCP server on real VMs
 
 The documentation site is in `website/`, built with Rspress. Run
 `pnpm install` and `pnpm dev` there to work on it, and `pnpm build` writes
-it to `website/doc_build`.
+it to `website/doc_build`. Pushes to `main` that change `website/` deploy
+it to https://enclo.nstlopez.com through Workers Builds.
 
 [Building from source](docs/building.md) has every distribution tested,
 running `enclo-shim` by hand, the other commands and the repository layout.

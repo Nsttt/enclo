@@ -4,6 +4,7 @@ const repo = 'https://github.com/Nsttt/enclo';
 
 export default defineConfig({
   root: 'docs',
+  siteOrigin: 'https://enclo.nstlopez.com',
   title: 'Enclo',
   description:
     'Local libkrun microVM sandboxes for AI agent harnesses like Claude Code and Codex.',
