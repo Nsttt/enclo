@@ -1319,3 +1319,46 @@ through the daemon.
 **Revisit if.** Supervision moves into the daemon, which ends the interim
 layout. Also when the system daemon of milestone 2 needs a time to live
 policy that names cannot opt out of.
+
+## D36. The VM process applies its own Seatbelt profile, and does not boot without it
+
+**Decision.** On macOS the VM process of every sandbox applies a
+deny-default Seatbelt profile to itself, through
+`sandbox_init_with_parameters`, after it has loaded libkrun and the guest
+kernel library and before libkrun creates the VM. The profile allows the
+sandbox's three disk images, its two libraries, its run directory and Unix
+sockets there, and Apple's `system.sb`. It has no rule for IP and none for
+starting processes. If the profile does not apply, the process ends with the
+reason and the sandbox does not boot. There is no switch that turns it off.
+The supervisor is not confined.
+
+**Considered.** Applying the profile with `sandbox-exec`, as the first run of
+the spike did. Apple has deprecated that wrapper, and it would put a second
+program on the path to every boot. Shipping without a profile until Apple
+documents one. A profile on the supervisor too: it holds the IP sockets and
+would need rules for every destination the policy allows, which Seatbelt can
+only express as broad network rules, so it buys less and is not tried.
+Booting anyway when the profile fails, with a warning. Then a release that
+says its sandboxes are confined would run unconfined on a macOS that broke
+the interface, and only a user who reads the log would know.
+
+**Why.** Without it nothing on macOS stands between a guest that escapes the
+VM and the user's account. With it the escaped process cannot read the
+user's files or keys, reach the network or the daemon's socket, or start a
+program, and the two-process split contains the network on macOS as it does
+on Linux. The runs in the
+[security document](07-security.md#the-second-run-the-profile-the-shim-applies-itself)
+showed no cost to boot time and no denial during a guest's work. Chromium
+applies its profiles the same way.
+
+**Cost.** Seatbelt is an unsupported private interface. A macOS update that
+changes it stops every sandbox on that Mac from booting until a release
+fixes the profile, and the release workflow can only check that the profile
+applies on GitHub's runner, not that a guest boots under it. It has run on
+macOS 27.0.1 only, and macOS 26 is untried. The system does not log every
+denial, so "no denials logged" is weaker evidence than it sounds. The
+supervisor's parsers remain a path into the user's account.
+
+**Revisit if.** Apple documents a supported way to confine a process that
+uses Hypervisor.framework, or a macOS release breaks the interface.
+

@@ -143,15 +143,12 @@ release does about each.
 None of seccomp, Landlock, cgroups or the fence exists on macOS, and both
 processes of a sandbox run as the logged-in user.
 
-- **Confinement.** Milestone 1 opens with a time-boxed spike that boots
-  the VMM under a deny-default Seatbelt profile. Its first run passed on
-  macOS 27.0.1. When the rest of it passes, the profile ships on the VM
-  process, and a sandbox whose profile fails to apply does not boot.
-  Seatbelt is an unsupported private interface that an OS update can break.
-  Until a profile ships, a guest escape on macOS lands in the user's
-  account, with whatever that account can read and reach. Splitting a
-  sandbox into a supervisor and a VM process contains nothing on macOS
-  without the profile. The
+- **Confinement.** The VM process holds itself to a deny-default Seatbelt
+  profile, and a sandbox whose profile fails to apply does not boot. It
+  has run on macOS 27.0.1 and on no other version. The supervisor is not
+  confined. Seatbelt is an unsupported private interface that an OS update
+  can break, and an update that breaks it stops sandboxes from booting
+  until a release fixes the profile. The
   [security document](07-security.md#shim-confinement) has the detail.
 - **Resource limits.** Admission in the daemon is the only budget. Guest
   memory and the fixed disk size are the caps. There is no hard CPU or I/O
@@ -162,9 +159,8 @@ processes of a sandbox run as the logged-in user.
 - **Restart.** No service manager brings anything back after a reboot. A
   sandbox that was running becomes `failed` with reason `host_restarted`.
 
-If the spike fails, the working assumption is that macOS ships anyway, with
-the gap stated in `enclo doctor` and in the quickstart. The owner has not
-confirmed that. The [roadmap](08-roadmap.md#open-questions) lists it as open.
+Whether macOS would ship without a profile, if a macOS release broke it, is
+still open in the [roadmap](08-roadmap.md#open-questions).
 
 ## Install
 
@@ -223,11 +219,17 @@ arm64, in containers inside a VM under nested virtualization, and neither is
 the pair pinned here. D29 in the [decision log](09-decisions.md) has the
 reasoning.
 
-**What bundling costs in CI.** The guest kernel library's project publishes
-no macOS binary. Release CI has to build `libkrunfw.5.dylib` itself, which
-means building a Linux kernel on a macOS runner, as Homebrew's formula does.
-Nothing in the repository does that yet. `scripts/install-libkrun.sh` has no
-macOS path.
+**What bundling costs in CI.** Less than these documents first expected.
+The guest kernel library's project publishes no macOS library, but it does
+publish `libkrunfw-prebuilt-aarch64.tgz`, the kernel already turned into
+`kernel.c` for macOS builders. `scripts/build-vmm.sh` compiles that into
+`libkrunfw.5.dylib` in under a second, and builds the VMM from its release
+tarball, cross-compiling its guest init with Apple's clang and `rust-lld`.
+No Linux kernel is built, and the release job of the `ci` workflow needs
+nothing beyond Rust, the Command Line Tools and, for the guest images,
+Homebrew's `erofs-utils` and `e2fsprogs`. The prebuilt bundle is
+upstream's build of the kernel tag the release names, not ours, so
+reproducing that kernel from its source is still owed.
 
 **What bundling costs in licences.** The VMM is Apache-2.0. The guest
 kernel library is LGPL-2.1 library code around a GPL-2.0 kernel, and its
@@ -978,7 +980,9 @@ On macOS:
 - The shim carries the hypervisor entitlement. If it does not, doctor says
   how to sign it again.
 - No release file carries the quarantine attribute.
-- Whether a Seatbelt profile is applied to the VM process.
+- Which confinement the VM process of its test sandbox ran under, from a
+  record that process writes once its Seatbelt profile is in force, and
+  that it ran the libraries bundled with the release.
 - What is not limited. There is no hard CPU or I/O limit, and admission, the
   guest's memory and the fixed disk size are the caps.
 

@@ -125,8 +125,10 @@ same() {
     fi
 }
 # holds <what> <text> <pattern>: passes when the text matches the pattern.
+# grep reads a here-string and not a pipe: with pipefail, a grep -q that
+# stops at its first match would fail the printf that feeds it.
 holds() {
-    if printf '%s\n' "$2" | grep -Eq -- "$3"; then
+    if grep -Eq -- "$3" <<<"$2"; then
         ok "$1"
     else
         bad "$1" "$(printf '%s' "$2" | tail -3)"
@@ -143,7 +145,7 @@ newest_exec() {
 }
 # lacks <what> <text> <pattern>: passes when the text does not match.
 lacks() {
-    if printf '%s\n' "$2" | grep -Eqi -- "$3"; then
+    if grep -Eqi -- "$3" <<<"$2"; then
         bad "$1" "$(printf '%s' "$2" | tail -3)"
     else
         ok "$1"
@@ -319,10 +321,17 @@ check "the usage fits on one screen" test "$(printf '%s\n' "$out" | wc -l)" -le 
 echo "==> doctor"
 run "$enclo" doctor
 same "doctor passes" "$status" 0
-same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 5
+same "doctor prints one ok line per check" "$(printf '%s\n' "$out" | grep -c '^ok ')" 6
 holds "doctor says which resolver sandboxes use" "$out" '^ok +dns: (sandboxes resolve names through|the public resolvers do not answer|no resolver answers)'
 holds "doctor booted a sandbox" "$out" '^ok +boot: a sandbox booted'
 holds "and shut it down cleanly" "$out" '^ok +shutdown: clean$'
+if [ "$(uname -s)" = Darwin ]; then
+    holds "and says the VM process ran under its Seatbelt profile" "$out" \
+        '^ok +confinement: the VM process ran under its Seatbelt profile'
+else
+    holds "and says nothing confines the VM process yet" "$out" \
+        '^ok +confinement: nothing confines the VM process'
+fi
 booted=$(printf '%s\n' "$out" | sed -n 's/^ok  *boot: a sandbox booted in \([0-9]*\) ms.*/\1/p')
 if [ "${booted:-0}" -gt 2000 ]; then
     holds "that took $booted ms, so doctor says the host boots slowly and why" "$out" \

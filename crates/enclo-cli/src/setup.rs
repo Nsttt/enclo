@@ -721,13 +721,33 @@ pub fn run(args: &[String]) -> ExitCode {
             find: &|program| find_on_path(program, &path),
             run: &mut |program, args| run_command(program, args, HARNESS_TIMEOUT),
             doctor: &mut |out| match Home::from_env() {
-                Ok(home) => doctor::run(&home, &mut |check| {
-                    let _ = writeln!(out, "  {}", check.line());
-                    if let Some(note) = check.note_line() {
-                        let _ = writeln!(out, "  {note}");
+                Ok(home) => {
+                    match doctor::repair_hypervisor(&home) {
+                        doctor::Repair::Nothing => {}
+                        doctor::Repair::Signed(shim) => {
+                            let _ = writeln!(
+                                out,
+                                "  The shim at {} had lost the hypervisor entitlement, so it \
+                                 was signed again.",
+                                shim.display()
+                            );
+                        }
+                        doctor::Repair::Failed { why, command } => {
+                            let _ = writeln!(
+                                out,
+                                "  The shim has lost the hypervisor entitlement and could not \
+                                 be signed again ({why}). This command does it:\n    {command}"
+                            );
+                        }
                     }
-                    let _ = out.flush();
-                }),
+                    doctor::run(&home, &mut |check| {
+                        let _ = writeln!(out, "  {}", check.line());
+                        if let Some(note) = check.note_line() {
+                            let _ = writeln!(out, "  {note}");
+                        }
+                        let _ = out.flush();
+                    })
+                }
                 Err(err) => {
                     let _ = writeln!(out, "  FAIL  home: {err:#}");
                     false

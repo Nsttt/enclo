@@ -16,6 +16,7 @@ enclo-daemon = { path = "crates/enclo-daemon" }
 enclo-mcp = { path = "crates/enclo-mcp" }
 enclo-net = { path = "crates/enclo-net" }
 enclo-proto = { path = "crates/enclo-proto" }
+enclo-release = { path = "crates/enclo-release" }
 enclo-store = { path = "crates/enclo-store" }
 enclo-tar = { path = "crates/enclo-tar" }
 enclo-vmm = { path = "crates/enclo-vmm" }

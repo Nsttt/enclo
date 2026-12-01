@@ -20,6 +20,7 @@ futures-util.workspace = true
 tokio.workspace = true
 enclo-ctl.workspace = true
 enclo-net.workspace = true
+enclo-release.workspace = true
 enclo-tar.workspace = true
 libc.workspace = true
 serde.workspace = true

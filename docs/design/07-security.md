@@ -126,11 +126,11 @@ What confines the two processes differs by placement.
 | Landlock | Both processes | Both processes | Does not exist |
 | cgroup limits | Per sandbox | None. A per-user daemon has no cgroup to put a shim in | Does not exist |
 | The fence | If the operator applied it | None. It is keyed on a cgroup | Does not exist |
-| Seatbelt profile | Not used | Not used | On the VM process, if the rest of the milestone 1 spike passes |
+| Seatbelt profile | Not used | Not used | On the VM process, applied by the process itself. A sandbox whose profile does not apply does not boot |
 
 Milestone 1 ships on macOS only. Its sandboxes have the VM boundary, the
-policy engine in the supervisor, and the Seatbelt profile if the rest of the
-spike passes. The two Linux columns arrive in milestone 2.
+policy engine in the supervisor, and the Seatbelt profile on the VM process.
+The two Linux columns arrive in milestone 2.
 
 #### On Linux
 
@@ -174,28 +174,44 @@ they can connect to is the next layer's problem.
 #### On macOS
 
 None of seccomp, Landlock, cgroups or the fence exists on macOS. Both
-processes run as the logged-in user with nothing around them, and the split
-contains nothing. Until a profile ships, a guest escape on macOS lands in the
-user's account. From there it reads the home directory, the user's SSH keys
-and the keys to deployed hosts under `~/.enclo/keys`. It edits
-`~/.enclo/config.toml`, opens any socket the user can, and calls the daemon
-as an administrator.
+processes run as the logged-in user. Seatbelt is the one confinement macOS
+offers a process, and the shim uses it on the VM process.
 
-Without a profile, the split still gives macOS two things. The supervisor
-survives the VMM's `_exit` and reports how the guest ended, and it enforces
-the hard time to live. Neither is confinement.
+The VM process reads its spec, loads libkrun and the guest kernel library,
+and then applies a deny-default profile to itself, before libkrun creates
+the VM. If the profile does not apply, the process ends with the reason and
+the sandbox does not boot. The profile is
+`crates/enclo-shim/src/vm.sb`, and `seatbelt.rs` beside it applies it. It
+allows:
 
-Milestone 1 opens with a time-boxed spike. It boots the VMM in the VM process
-under a deny-default Seatbelt profile, with the supervisor holding the
-network end, and records every denial. Its first run passed, as the next
-section describes, and three parts of it are still owed. When they pass, the
-profile ships, and a sandbox whose profile fails to apply does not boot. An
-escape then lands in a process held to what the profile allows, and going
-further needs a second bug, as on Linux. If they fail, milestone 1 ships with
-the VM boundary alone, and `enclo setup` and `enclo doctor` say in plain
-words that an escape lands in the user's account. Whether macOS should ship
-in that case is a question the [roadmap](08-roadmap.md#open-questions) lists
-for the project owner.
+- Reading the system image, the root image, and the two libraries, each by
+  its real path.
+- Reading and writing the sandbox's writable disk and its run directory.
+- Connecting to Unix sockets in the run directory, which is how the VMM
+  reaches the agent socket the supervisor listens on.
+- Reading the metadata of any path.
+- What Apple's `system.sb` allows every sandboxed process.
+
+It has no rule for IP and none for starting processes. The VM's network
+link is a socket pair the supervisor handed over before the process
+started, and using a descriptor the process already holds needs no rule.
+
+A guest that escapes the VM therefore lands in a process that cannot read
+the user's home directory, SSH keys or `~/.enclo/keys`, cannot write
+outside its own disk and run directory, cannot connect to or listen on any
+IP address, cannot reach Unix sockets elsewhere, the daemon's included, and
+cannot start a program. Going further needs a second bug, as on Linux: one
+in the kernel reachable through what the profile allows, or one in how the
+supervisor reads what the VM process sends it.
+
+The supervisor is not confined. It holds the network stack and the IP
+sockets, so a bug in its parsers still lands in the user's account. Before
+the profile, both processes were in that position, and the split contained
+nothing on macOS.
+
+`enclo doctor` reports which confinement the VM process of its test
+sandbox ran under, from a record that process writes once the profile is in
+force.
 
 Three cautions about Seatbelt.
 
@@ -203,11 +219,12 @@ Three cautions about Seatbelt.
   does not document the profile language for third parties and has
   deprecated `sandbox-exec`. Codex and Claude Code both ship on it, which
   shows it works today and promises nothing about the next release.
-- The VMM has booted under a deny-default profile once, on one Mac and one
-  macOS version. Apple documents Hypervisor.framework as usable from an
-  entitled, sandboxed process, and the run agrees with that. It says nothing
-  about macOS 26 or about the next release.
-- A profile would cover the VM process only. The supervisor on macOS stays
+- The VMM has booted under a deny-default profile on one Mac and one macOS
+  version, 27.0.1. Apple documents Hypervisor.framework as usable from an
+  entitled, sandboxed process, and the runs agree with that. They say
+  nothing about macOS 26, which no Mac available to the project runs, or
+  about the next release.
+- The profile covers the VM process only. The supervisor on macOS stays
   unconfined. A bug in its parsers lands in the user's account with or
   without the profile.
 
@@ -259,6 +276,53 @@ What the run does not show.
 - **Hard use.** Three commands, a few runs. Nothing here is a test suite, and
   a guest that drives devices the run never touched could reach a rule the
   profile lacks.
+
+#### The second run: the profile the shim applies itself
+
+On 1 December 2026 the spike was run again with the profile built into the
+shim, on the same M1 Max with macOS 27.0.1. `scripts/seatbelt-spike.sh`
+repeats it. This time:
+
+- The VM process applies the profile itself, through
+  `sandbox_init_with_parameters`, which libSystem exports and Apple's
+  headers leave out. Chromium has applied its renderer profiles this way
+  for years. `sandbox-exec` plays no part.
+- The shim is the two-process one. The supervisor holds the network stack,
+  and the VM process holds no IP socket, so the profile has no rule for IP.
+- The profile names single files: the two images, the writable disk, and
+  libkrun and libkrunfw by real path. Homebrew's whole prefix is no longer
+  readable. The guest kernel library is loaded before the profile goes on.
+
+| Run | Result |
+| --- | --- |
+| Boot, `uname`, a write to the disk, `wget` of a public page, 256 MB written, synced and hashed | All passed. The guest said hello after 203 ms |
+| `enclo doctor` from the source tree | Passed, and reported that the VM process ran under the profile |
+| `make e2e`: the serving smoke test and both end-to-end suites, every sandbox under the profile | Passed |
+| Denials the system logged for the shim during the boot | None. The log showed the profile being applied, so the capture worked |
+| A confined child process, from the shim's unit tests | Reading and writing outside the sandbox's files, listing the home directory, a TCP connection to loopback, a UDP datagram to a public address, a Unix socket outside the run directory and starting `/bin/echo` were all refused. Its own files and the Unix socket in its run directory worked |
+
+Three things the run showed about Seatbelt itself.
+
+- The system does not log every denial. In a probe, a refused `bind` and a
+  refused `fork` were logged, and a refused TCP `connect` and UDP `sendto`
+  were not. "No denials logged" is therefore weaker than "nothing was
+  refused". The guest working end to end is the stronger evidence.
+- Creating an IP socket is not refused. Seatbelt checks `connect`, `bind`
+  and `sendto`, so an escaped process can hold an IP socket and cannot use
+  it.
+- Paths are matched after symlinks are resolved. `/etc/hosts` is not
+  `/private/etc/hosts` to a profile, so every parameter is a real path.
+
+Still owed:
+
+- **macOS 26.** No Mac with macOS 26 was available, and a CI runner has no
+  hypervisor to boot a guest on. The release workflow runs the shim's unit
+  test of the profile on GitHub's macOS runner, which shows the profile
+  applies and refuses on that version without booting anything.
+- **The release build.** The runs above used Homebrew's libkrun. A run with
+  the bundled libraries is in the release section of the roadmap.
+- **`system.sb`.** Still nobody has gone through it rule by rule.
+- **Hard use.** More than before, and still a handful of commands.
 
 #### What milestone 0 measured
 
@@ -586,8 +650,8 @@ The same thing, by goal:
 
 | Goal | Stopped by, on Linux | Stopped by, on macOS | Residual risk |
 | --- | --- | --- | --- |
-| Escape to host | KVM, then the confinement of the VM process | Hypervisor.framework. Then the Seatbelt profile, if it ships | On Linux, a KVM or VMM bug plus a kernel bug reachable through the seccomp filter. On macOS without the profile, a Hypervisor.framework or VMM bug alone lands in the user's account |
-| Reach the private network | The policy engine and the floor. After an escape, the VM process has no IP socket. After the supervisor falls, the fence | The policy engine and the floor. After an escape, nothing unless the profile ships | On Linux without the fence, and always under a per-user daemon, a compromised supervisor reaches whatever the host can. On macOS an escape reaches whatever the Mac can. On a laptop the floor misses VPN ranges in public address space |
+| Escape to host | KVM, then the confinement of the VM process | Hypervisor.framework, then the Seatbelt profile of the VM process | On Linux, a KVM or VMM bug plus a kernel bug reachable through the seccomp filter. On macOS, a Hypervisor.framework or VMM bug plus a kernel bug reachable through the profile, or a bug in the unconfined supervisor |
+| Reach the private network | The policy engine and the floor. After an escape, the VM process has no IP socket. After the supervisor falls, the fence | The policy engine and the floor. After an escape, the profile refuses every IP connection | On Linux without the fence, and always under a per-user daemon, a compromised supervisor reaches whatever the host can. On macOS an escape reaches whatever the Mac can. On a laptop the floor misses VPN ranges in public address space |
 | Cross sandboxes or projects | Separate VMs and Landlock. API checks by project from milestone 3 | Separate VMs | Shared user ID between shims. On Linux, the daemon's API socket from an escaped VM process. On macOS an escape reads every sandbox's disk under `~/.enclo/data`. Before milestone 3 every API client is an administrator. Side channels |
 | Steal a secret | Secrets arrive in milestone 4. Their values never enter the guest or the VM process | The same | Misuse against the allowed host while the sandbox lives. Supervisor memory after a second bug. On macOS an escape runs as the user who owns the secret store and its key file |
 | Exhaust the host | On a deployed host, cgroups and admission, and quotas from milestone 3. Under a per-user daemon, admission alone | Admission, the guest's memory size, the fixed disk size and the console cap | No hard CPU or I/O limit on macOS or under a per-user daemon. Shared page cache and host kernel memory are not fully accounted. Images and stopped sandboxes pile up until milestone 5 |
@@ -599,18 +663,18 @@ The same thing, by goal:
 These are open on purpose and should be closed or accepted in writing before
 1.0.
 
-- **Nothing confines the shim on macOS.** seccomp, Landlock, cgroups and the
-  fence do not exist there. The first run of the Seatbelt spike passed, but
-  no profile is built into the shim. Until one ships, a guest escape on
-  macOS lands in the user's account. With a profile the supervisor is still
-  unconfined.
+- **Only Seatbelt confines the shim on macOS.** seccomp, Landlock, cgroups
+  and the fence do not exist there. The VM process holds itself to a
+  deny-default profile, and the supervisor is unconfined. A bug in the
+  supervisor's parsers lands in the user's account. The profile has run on
+  macOS 27.0.1 only.
 - **Seatbelt is an unsupported private interface.** An OS update can break
   it. Because a sandbox does not boot when its profile fails to apply, such
   an update stops every sandbox on that Mac until a release fixes the
   profile.
-- **The two-process shim is not built.** Milestone 0 runs the network stack
-  inside the VM process. The system call list, the boot times and the
-  throughput figures come from that shape and have to be measured again.
+- **Some figures predate the two-process shim.** The system call list was
+  traced when milestone 0 ran the network stack inside the VM process, and
+  has to be traced again for each process.
 - **An escaped VM process may reach the daemon's API socket on Linux.** It
   runs as the daemon's user and keeps Unix sockets. Nothing designed so far
   refuses the connection.

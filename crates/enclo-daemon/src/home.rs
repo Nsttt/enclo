@@ -15,9 +15,14 @@
 //!       request.json  stdout  stderr  result.json
 //! ```
 //!
-//! A packaged install, such as the Homebrew cask, keeps the dist outside
-//! the home, beside the binary: `<prefix>/bin/enclo` with
+//! A packaged install, such as the Homebrew cask of D33, keeps the dist
+//! outside the home, beside the binary: `<prefix>/bin/enclo` with
 //! `<prefix>/libexec/enclo/`.
+//!
+//! A release tree (D29) is not run from where it was unpacked. On first use
+//! its runtime is checked against its signed manifest and copied to
+//! `$ENCLO_HOME/dist/<version>/`, and sandboxes run from that copy. See
+//! `enclo_release::install`.
 //!
 //! This file only builds paths and finds the dist. It creates nothing except
 //! the home directory itself, and it never takes an id from a string: every
@@ -310,6 +315,18 @@ impl Dist {
         }
     }
 
+    /// The layout of a release tree, and of its copy in the home:
+    /// `libexec/enclo-shim`, with the images in `share/enclo`.
+    pub fn in_release(dir: &Path) -> Dist {
+        let share = dir.join("share").join("enclo");
+        Dist {
+            shim: dir.join("libexec").join(SHIM),
+            system_image: share.join(SYSTEM_IMAGE),
+            root_image: share.join(ROOT_IMAGE),
+            template: share.join(TEMPLATE),
+        }
+    }
+
     /// The layout of a source tree: the shim from cargo, the images from
     /// `guest/build.sh`.
     fn in_repo(repo: &Path) -> Dist {
@@ -340,8 +357,9 @@ impl Dist {
     }
 
     /// Finds the dist the way the running `enclo` should: `ENCLO_DIST`, then
-    /// the one packaged with this binary, then the one `make install` put in
-    /// the home, then the source tree this binary was built in.
+    /// the release this binary came in, copied to the home, then the one
+    /// packaged with this binary, then the one `make install` put in the
+    /// home, then the source tree this binary was built in.
     pub fn find(home: &Home) -> Result<Dist> {
         // Made absolute, like the home: these paths go into a spec that is
         // read by a process with a different working directory.
@@ -371,6 +389,18 @@ impl Dist {
                 );
             }
             return Ok(dist);
+        }
+
+        // A release this binary came in: copied to the home's dist on first
+        // use, after its signed manifest is checked, and run from there.
+        // Like a package below, it is this binary's own version.
+        if let Some(release) = exe.and_then(enclo_release::Release::of_binary) {
+            // The copy goes into a home that only this user can rearrange.
+            home.ensure()?;
+            let dir = release
+                .install(&home.root().join("dist"), env!("CARGO_PKG_VERSION"))
+                .context("preparing the runtime of this release")?;
+            return Ok(Dist::in_release(&dir));
         }
 
         // A package ships the binary and its runtime together, so they are
@@ -595,6 +625,50 @@ mod tests {
         assert_eq!(
             Dist::locate(None, &home, Some(&odd)).unwrap(),
             Dist::in_dir(&home.root().join("dist/current"))
+        );
+    }
+
+    #[test]
+    fn a_release_whose_manifest_is_not_signed_by_a_trusted_key_is_refused() {
+        // A release tree is found by its manifest. What it holds is used
+        // only once that manifest's signature checks, which the
+        // enclo-release crate tests. Here the signature is by no key, and
+        // nothing else is used in its place: not the home's dist either.
+        let tmp = TempDir::new("dist-release-unsigned");
+        let home = Home::at(tmp.path().join("home"));
+        fill(&Dist::in_dir(&home.root().join("dist/current")));
+        let root = tmp.path().join("release");
+        let exe = root.join("bin/enclo");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"").unwrap();
+        let manifest = root.join(enclo_release::install::MANIFEST);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, format!("{}  bin/enclo\n", "0".repeat(64))).unwrap();
+        fs::write(
+            root.join(enclo_release::install::SIGNATURE),
+            format!("enclo-signature-v1 0000000000000000 {}\n", "0".repeat(128)),
+        )
+        .unwrap();
+        let text = format!("{:#}", Dist::locate(None, &home, Some(&exe)).unwrap_err());
+        assert!(
+            text.contains("preparing the runtime of this release")
+                && text.contains("does not trust"),
+            "{text}"
+        );
+        assert!(
+            !home
+                .root()
+                .join("dist")
+                .join(env!("CARGO_PKG_VERSION"))
+                .exists()
+        );
+        assert_eq!(
+            Dist::in_release(Path::new("/r")).shim,
+            Path::new("/r/libexec/enclo-shim")
+        );
+        assert_eq!(
+            Dist::in_release(Path::new("/r")).template,
+            Path::new("/r/share/enclo/sandbox-template.ext4")
         );
     }
 

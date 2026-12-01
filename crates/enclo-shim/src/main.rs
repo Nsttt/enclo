@@ -55,6 +55,7 @@ mod console;
 mod ctl;
 mod jobs;
 mod mux;
+mod seatbelt;
 mod session;
 mod spec;
 mod state;

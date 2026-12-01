@@ -387,20 +387,18 @@ the milestone depends on the answers.
 
 1. **The Seatbelt spike.** Boot the VMM's 1.19 release in the VM process
    under a deny-default Seatbelt profile, with the network end held by the
-   parent, and record every denial. A first run passed on macOS 27.0.1 with
-   the milestone 0 shim: the guest booted and ran commands under a profile
-   with no rule for IP sockets. The
-   [security document](07-security.md#the-first-run-of-the-seatbelt-spike)
-   has the result and its limits, and `scripts/seatbelt-spike.sh` repeats
-   it. Three parts are still owed: the same run on macOS 26, a profile the
-   shim applies to itself before it loads the VMM, and the run with the
-   two-process shim, where the VM process needs no IP socket. When those
-   pass, the profile ships, and a sandbox does not boot when the profile
-   fails to apply. Until a profile ships, a guest escape on macOS lands in
-   the user's account, and the
-   [security document](07-security.md#shim-confinement) and `enclo doctor`
-   say so in those words. Seatbelt is an unsupported private interface that
-   an OS update can break, so the release does not wait on it.
+   parent, and record every denial. Done on macOS 27.0.1, twice. The first
+   run used `sandbox-exec` and the milestone 0 shim. The second used a
+   profile the shim applies to itself after it loads the VMM and before the
+   VM exists, with the two-process shim, where the VM process holds no IP
+   socket. The guest booted and worked, and the system logged no denial.
+   The
+   [security document](07-security.md#the-second-run-the-profile-the-shim-applies-itself)
+   has both runs and their limits, and `scripts/seatbelt-spike.sh` repeats
+   the second. The profile ships, and a sandbox does not boot when it fails
+   to apply. One part is still owed: macOS 26, which no Mac available to
+   the project runs. Seatbelt is an unsupported private interface that an
+   OS update can break.
 2. **OCI flattening.** The first of the [open questions](#open-questions) is
    on the path of the user's second command, because `enclo setup` pulls and
    flattens the default image. Milestone 0 built one layer with no whiteouts.
@@ -689,8 +687,8 @@ image store stays under its configured size for a week of churn.
 
 - API freeze under `/v1` and a written compatibility promise.
 - An independent security review, with findings fixed or documented.
-- Per-sandbox user IDs for shims, and whatever macOS confinement the
-  Seatbelt spike left open.
+- Per-sandbox user IDs for shims, and confinement for the supervisor on
+  macOS, which the Seatbelt profile of the VM process does not cover.
 - OIDC login and a read-mostly web console.
 - Linux arm64 hosts at the same test level as Linux x86-64. macOS arm64 has
   been tested since milestone 1.
@@ -720,7 +718,7 @@ Ordered by how often people are likely to ask.
 | The project becomes the distributor of the VMM and the guest kernel library | Certain from milestone 1, if the owner confirms bundling | A release CI job that builds a Linux kernel, since upstream publishes no macOS binary of the guest kernel library. A source bundle with each release. Upstream security fixes tracked and shipped. A licence check by someone qualified before the first public artifact |
 | TLS inspection breaks real tools | High | Inspection is per rule and off by default. The decision log says why a connection failed |
 | An escape is found in the VMM | Low per year, high impact. The impact is higher on a laptop, which holds the user's keys and a way into every deployed host | On Linux, shim confinement and the fence. On macOS neither exists, and until a Seatbelt profile ships an escape lands in the user's account. Fast patch releases. `--outdated` reporting |
-| The rest of the Seatbelt spike fails, or a profile ships and an OS update breaks it | Unknown. A first run passed on macOS 27.0.1. Seatbelt is an unsupported private interface | The spike has a time limit and opens milestone 1. If a profile ships, a sandbox does not boot when it fails to apply, and each macOS release is tested before users get it. If none ships, the VM boundary stands alone on macOS and the documents and doctor say so |
+| An OS update breaks the Seatbelt profile | Unknown. The profile ships and has run on macOS 27.0.1 only. Seatbelt is an unsupported private interface | A sandbox does not boot when its profile fails to apply, and says why. The release workflow runs the shim's test of the profile on GitHub's macOS runner, and each macOS release is tested before users get it |
 | A release does not run on a Mac other than the one that built it | Unknown. Milestone 0 never tried it. Other projects ship binaries signed the same way | Try it on a second Mac before the daemon work. Homebrew is the macOS channel in milestone 1 |
 | CI cannot boot a VM | Unknown. Hosted Apple Silicon runners may not be able to, which is unverified | Plan for a self-hosted Mac in milestone 1 and a KVM machine in milestone 2 |
 | Milestone 1 is too large | High. It holds the shim rewrite, the daemon, the image builder and release engineering, with one maintainer | macOS only. Linux waits for milestone 2. Doctor holds only what setup needs. The order inside gives a working `enclo run` after the second item |
@@ -762,9 +760,9 @@ These need an answer before the milestone that depends on them.
    it worth turning off through the VMM's API and replacing with our own
    entry point, to drop a step from the boot? Milestone 5, with warm pools.
 8. Does the VMM boot under a deny-default Seatbelt profile, and on which
-   macOS versions? It does on macOS 27.0.1, in one run on one Mac. macOS 26
-   and a profile the shim applies to itself are not tried. Milestone 1, and
-   answered before the daemon work.
+   macOS versions? It does on macOS 27.0.1, with the profile the shim
+   applies to itself and the two-process shim. macOS 26 is not tried: no
+   Mac with it was available. Milestone 1.
 9. What are boot time and throughput with the network stack in the
    supervisor? Answered for the interim shim of D34 on an M1 Max: about
    142 ms to ready and 930 MB/s each way, the same as with the stack in
@@ -833,11 +831,10 @@ The documents assume an answer to each of these. None is a decision yet.
    deployed host itself works at no extra cost. A third machine or a CI job
    needs a command that enrols a second client on an existing deployment,
    and none is planned yet.
-2. Does macOS ship if no Seatbelt profile can ship? The first run of the
-   spike passed, so the question matters less than it did, but a profile
-   could still fail on macOS 26 or in the shim itself. Assumed yes, with the
-   gap stated in the security document, in the quickstart and by
-   `enclo doctor`.
+2. Does macOS ship if no Seatbelt profile can ship? The profile now ships,
+   so this matters only if a macOS release breaks it, or if it fails on
+   macOS 26, which is untried. Assumed yes, with the gap stated in the
+   security document, in the quickstart and by `enclo doctor`.
 3. Is milestone 1 macOS only? Assumed yes.
 4. Do releases bundle the project's own builds of the VMM and the guest
    kernel library? Assumed yes. That brings the source duties of shipping a

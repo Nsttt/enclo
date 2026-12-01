@@ -74,6 +74,9 @@ pub mod files {
     pub const SPEC: &str = "spec.json";
     /// In the run directory: what the supervisor and the VM process said.
     pub const SHIM_LOG: &str = "shim.log";
+    /// In the run directory: what confines the VM process, and which
+    /// libraries it runs. Written by the VM process once it is confined.
+    pub const CONFINEMENT: &str = "confinement.json";
     /// In an exec's directory: what was asked, without the environment.
     pub const REQUEST: &str = "request.json";
     /// In an exec's directory: how it ended. Written once, by a rename.

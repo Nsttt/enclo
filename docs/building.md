@@ -251,49 +251,47 @@ shut down or restarted by itself before the run was over.
 
 ## Making a release
 
-A release is one tarball for macOS arm64, and the Homebrew cask in the
-[tap](https://github.com/Nsttt/homebrew-enclo) installs it.
+A release is one self-contained tarball for macOS arm64, and the Homebrew
+cask in the [tap](https://github.com/Nsttt/homebrew-enclo) installs it.
+[Releasing](releasing.md) has the steps, the key and the cask.
 
 ```
 scripts/release.sh
 ```
 
-The script refuses a tree with uncommitted changes. It builds everything
-with the build machine's paths taken out of the binaries, checks that the
-shim is signed with the hypervisor entitlement and loads the VMM from
-`/opt/homebrew/opt/libkrun`, and writes
-`target/dist/enclo-<version>-darwin-arm64.tar.gz`. The version is the
-workspace's, in `Cargo.toml`. It uploads nothing.
+The script refuses a tree with uncommitted changes, unless
+`ENCLO_RELEASE_DIRTY=1` says to build anyway. It builds the VMM and the
+guest kernel library with `scripts/build-vmm.sh`, the guest images with
+`guest/build.sh`, and `enclo` and the shim with the build machine's paths
+taken out. It gives the shim the rpath `@loader_path/../lib` and nothing
+else, signs it with the hypervisor entitlement, writes a manifest of every
+file and signs it, and writes `target/dist/enclo-<version>-darwin-arm64.tar.gz`.
+The version is the workspace's, in `Cargo.toml`. It uploads nothing.
 
 | In the tarball | What it is |
 | --- | --- |
 | `bin/enclo` | The `enclo` command |
-| `libexec/enclo/enclo-shim` | The shim, signed ad hoc with the hypervisor entitlement |
-| `libexec/enclo/system.erofs` | The guest agent |
-| `libexec/enclo/mkimage.sh` | Builds the two images below on the machine that installs |
+| `libexec/enclo-shim` | The shim, signed ad hoc with the hypervisor entitlement |
+| `lib/libkrun.1.dylib`, `lib/libkrunfw.5.dylib` | The project's own builds of the VMM and the guest kernel library |
+| `share/enclo/system.erofs`, `share/enclo/rootfs.erofs` | The guest agent, and Alpine |
+| `share/enclo/sandbox-template.ext4.sparse` | The writable-disk template, packed |
+| `share/enclo/files.sha256` and `.sig` | Every file in the tree, signed |
+| `share/licenses/` | The licences of what is bundled, and where the kernel's source is |
 | `LICENSE`, `VERSION` | The licence, and the version with the commit it was built from |
 
-The tarball holds enclo's own code and no part of Alpine or the VMM. The
-cask depends on Homebrew's `libkrun`, `erofs-utils` and `e2fsprogs`, and its
-install step runs `mkimage.sh all`, which downloads Alpine's minirootfs from
-Alpine, checks it against the checksum pinned in the script, and leaves
-`rootfs.erofs` and `sandbox-template.ext4` beside the shim. `enclo` finds
-that directory because it sits at `../libexec/enclo` from the real path of
-its own binary. That lookup comes after `ENCLO_DIST` and before
-`~/.enclo/dist/current`.
+Without `ENCLO_RELEASE_SIGNING_KEY`, which only the release job of the `ci`
+workflow has, the script makes a key for that one build and compiles its
+public half into the binaries, so a release built by hand trusts itself
+and nothing else.
 
-To publish a version:
-
-1. Change `version` in `Cargo.toml`, run `cargo check` so `Cargo.lock`
-   follows, and commit both.
-2. Run `scripts/release.sh`.
-3. Upload the tarball to a release of `Nsttt/homebrew-enclo` tagged
-   `v<version>`. That is the URL the cask downloads from.
-4. Put the new `version` and `sha256` in `Casks/enclo.rb` in the tap.
-
-This is not the release the [design](design/06-operations.md#what-a-release-holds)
-describes, which bundles its own build of the VMM and is signed by CI. D33
-in the [decision log](design/09-decisions.md) says why this one came first.
+`scripts/build-vmm.sh` builds libkrun from its pinned release tarball with
+the block and network devices, and libkrunfw from the prebuilt kernel
+bundle its project publishes for macOS builders, so no Linux kernel is
+built. libkrun's guest init is cross-compiled with Apple's clang, a Debian
+sysroot its Makefile downloads, and the `rust-lld` that comes with Rust.
+It needs Rust and the Command Line Tools, nothing from Homebrew, and about
+15 seconds on an M1 Max. On Linux it builds the same libkrun and takes the
+project's prebuilt libkrunfw.
 
 ## Commands
 
@@ -308,7 +306,8 @@ measurements:
 | `make install` | Builds the guest images, the shim and the `enclo` command, and installs them under `ENCLO_HOME`. Safe to run again |
 | `make uninstall` | Removes what `make install` wrote and nothing else. Sandboxes stay |
 | `guest/mkimage.sh all MKFS_EROFS MKE2FS DIR` | Downloads the pinned Alpine tarball and leaves `rootfs.erofs` and `sandbox-template.ext4` in `DIR`. `make guest` and the Homebrew install both build those two images with this script |
-| `scripts/release.sh` | macOS arm64 only. Builds `target/dist/enclo-<version>-darwin-arm64.tar.gz` from a clean tree and prints its SHA-256. [Making a release](#making-a-release) has the rest |
+| `scripts/release.sh` | macOS arm64 only. Builds the self-contained `target/dist/enclo-<version>-darwin-arm64.tar.gz` from a clean tree and prints its SHA-256. [Making a release](#making-a-release) has the rest |
+| `scripts/build-vmm.sh [OUTDIR]` | Builds the release's libkrun and libkrunfw into `guest/out/vmm/<os>-<arch>/lib`, with install names relative to an rpath |
 | `./target/release/enclo-shim run examples/m0/spec.json` | Boots the spec. It needs a writable disk at `guest/out/upper.ext4`, which is a copy of the template |
 | `make test` | Unit tests, and the network stack's end-to-end tests, which need no VM |
 | `make smoke` | `scripts/serve-smoke.sh`: drives one `enclo-shim serve` through its control socket on a real VM, with stand-in specs and no install |
@@ -316,7 +315,7 @@ measurements:
 | `make bench` | The boot time and throughput measurements quoted in the design documents |
 | `scripts/m0-bench.py syscalls` | Linux only, needs `strace`. The system calls one sandbox makes, for the seccomp filter |
 | `scripts/m0-bench.py mem` | Linux only. The host memory an idle guest holds |
-| `scripts/seatbelt-spike.sh` | macOS only. Boots the guest with the VM process under a sandbox profile that denies by default |
+| `scripts/seatbelt-spike.sh` | macOS only. Boots a guest under the Seatbelt profile the VM process applies to itself, prints every denial the system logged, and runs the shim's own test of what the profile refuses |
 
 Set `ENCLO_KRUN_LOG=debug` to see the VMM's own log.
 

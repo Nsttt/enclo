@@ -142,3 +142,12 @@ Each step names the design sections it implements.
   the main thread. Step 4 merged and finished there (`24aadab` and the
   measurement commit after it). Boot and throughput measured again on the
   two-process shim against `f07d8b0`, on this Mac and on `enclo-dev`.
+- 2026-12-01: step 5 in the main thread. The release track's two commits
+  merged (the Seatbelt decision renumbered D36). `scripts/build-vmm.sh`
+  builds libkrun and libkrunfw with nothing from Homebrew; `release.sh`
+  makes the self-contained, signed tarball; a fresh unpack with an empty
+  home passed doctor with the bundled libraries and booted a sandbox.
+  `ci.yml`, `docs/releasing.md` and the cask template written; setup
+  re-signs a shim that lost its entitlement. Left in step 5: the first CI
+  run, the tap PR once a release exists, a boot on a second Mac, macOS 26.
+  The pinned `mkfs.erofs` moves to step 3, where images need it.

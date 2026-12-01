@@ -1,0 +1,153 @@
+# Builds and tests enclo on macOS arm64 and Linux x86-64, and builds the
+# macOS release tarball.
+#
+# What CI cannot do: boot a sandbox. GitHub's macOS runners are VMs without
+# nested virtualization, so Hypervisor.framework refuses them, and the
+# scripts that boot real VMs (make m0, make e2e) run on real machines and
+# are recorded in commit messages. CI runs the unit tests, clippy and
+# rustfmt, and checks that the release builds, is signed, and verifies.
+#
+# The release job signs with the release key, which is the Actions secret
+# ENCLO_RELEASE_SIGNING_KEY. It runs for a tag v*, by hand, and on pushes to
+# the branch that is building milestones 1 and 2, and uploads the tarball as
+# an artifact. It never publishes a release: that is a person's step,
+# described in docs/releasing.md.
+
+name: ci
+
+on:
+  push:
+    branches: [main, feat/deploy]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup target add aarch64-unknown-linux-musl
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-cargo-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/cache
+            guest/out/vmm
+          key: macos-vmm-${{ hashFiles('scripts/build-vmm.sh') }}
+      - name: The VMM and the guest kernel library
+        run: scripts/build-vmm.sh
+      - name: rustfmt
+        run: cargo fmt --check
+      - name: clippy
+        env:
+          LIBKRUN_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/darwin-aarch64/lib
+          LIBKRUNFW_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/darwin-aarch64/lib
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit tests
+        env:
+          LIBKRUN_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/darwin-aarch64/lib
+          LIBKRUNFW_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/darwin-aarch64/lib
+        run: cargo test --workspace --locked
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc libc6-dev libclang-dev make pkg-config curl patchelf erofs-utils e2fsprogs
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup target add x86_64-unknown-linux-musl
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-cargo-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/cache
+            guest/out/vmm
+          key: linux-vmm-${{ hashFiles('scripts/build-vmm.sh') }}
+      - name: The VMM and the guest kernel library
+        run: scripts/build-vmm.sh
+      - name: clippy
+        env:
+          LIBKRUN_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/linux-x86_64/lib
+          LIBKRUNFW_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/linux-x86_64/lib
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit tests
+        env:
+          LIBKRUN_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/linux-x86_64/lib
+          LIBKRUNFW_LIB_DIR: ${{ github.workspace }}/guest/out/vmm/linux-x86_64/lib
+        run: cargo test --workspace --locked
+
+  release-macos:
+    needs: macos
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/feat/deploy')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-linux-musl
+      - name: Tools for the guest images
+        run: brew install erofs-utils e2fsprogs
+      - uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/cache
+            guest/out/vmm
+          key: macos-vmm-${{ hashFiles('scripts/build-vmm.sh') }}
+      - name: Build the release
+        env:
+          ENCLO_RELEASE_SIGNING_KEY: ${{ secrets.ENCLO_RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$ENCLO_RELEASE_SIGNING_KEY" ] || { echo "the release key is not available to this run"; exit 1; }
+          scripts/release.sh
+      - name: Check it the way a user's enclo does
+        run: |
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf target/dist/enclo-*-darwin-arm64.tar.gz -C "$RUNNER_TEMP/unpacked"
+          tree=$(echo "$RUNNER_TEMP"/unpacked/enclo-*)
+          "$tree/bin/enclo" version
+          codesign --verify "$tree/libexec/enclo-shim"
+          codesign -d --entitlements - "$tree/libexec/enclo-shim" 2>&1 | grep -q com.apple.security.hypervisor
+          otool -L "$tree/libexec/enclo-shim" | grep -q '@rpath/libkrun.1.dylib'
+          # Copies the runtime into a home and checks it against the
+          # signed manifest, which is what a first `enclo` call does.
+          ENCLO_HOME="$RUNNER_TEMP/home" "$tree/bin/enclo" doctor || true
+          ls "$RUNNER_TEMP/home/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enclo-darwin-arm64
+          path: target/dist/enclo-*-darwin-arm64.tar.gz
+          if-no-files-found: error
