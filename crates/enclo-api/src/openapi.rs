@@ -78,6 +78,9 @@ pub fn routes() -> Vec<String> {
         get_logs,
         get_node,
         node_exit,
+        list_images,
+        pull_image,
+        delete_image,
     ),
     components(schemas(ErrorBody, ErrorDetail, ErrorCode, Data))
 )]
@@ -193,6 +196,24 @@ fn delete_files() {}
 #[utoipa::path(get, path = "/v1/sandboxes/{id}/logs", params(("id" = String, Path), LogsQuery),
     responses((status = 200, content_type = "text/plain", body = String)))]
 fn get_logs() {}
+
+/// The bundled image and the images built here.
+#[utoipa::path(get, path = "/v1/images", responses((status = 200, body = ImageList)))]
+fn list_images() {}
+
+/// Pulls an image and builds its root image, unless it is built already.
+/// It can take a minute: an image is downloaded whole.
+#[utoipa::path(post, path = "/v1/images", request_body = PullImage,
+    responses((status = 200, body = ImageInfo), (status = "4XX", body = ErrorBody),
+        (status = "5XX", body = ErrorBody)))]
+fn pull_image() {}
+
+/// Removes a built image by its id, digest or a reference it was pulled as.
+/// One a sandbox boots from is refused with `conflict`.
+#[utoipa::path(delete, path = "/v1/images/{id}", params(("id" = String, Path)),
+    responses((status = 200, body = ImageInfo), (status = 409, body = ErrorBody),
+        (status = 404, body = ErrorBody)))]
+fn delete_image() {}
 
 /// The daemon's version, the host's capacity and what running sandboxes
 /// hold of it, and its health.

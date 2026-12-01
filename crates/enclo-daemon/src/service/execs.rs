@@ -87,6 +87,7 @@ pub fn start_request(
     deadline: Instant,
 ) -> Result<u64> {
     let dist = Dist::find(&d.home)?;
+    let request = &with_image_env(d, id, request);
     let reserved = admit(d, id)?;
     let number = exec::start_by(&d.home, &dist, id, request, deadline)?;
     if reserved.is_some() {
@@ -109,6 +110,23 @@ pub fn start_request(
     });
     d.event("exec.started", Some(id.as_str()), json!({"exec": number}));
     Ok(number)
+}
+
+/// `request` with the sandbox's image environment in front of each
+/// command's own, so `PATH` and the like are the image's unless the
+/// command sets them. A sandbox of the bundled image has none.
+fn with_image_env(d: &Daemon, id: &SandboxId, request: &Request) -> Request {
+    let image_env = crate::store::load(&d.home, id)
+        .map(|meta| meta.image_env)
+        .unwrap_or_default();
+    let mut request = request.clone();
+    if !image_env.is_empty() {
+        for command in &mut request.commands {
+            let own = std::mem::take(&mut command.env);
+            command.env = image_env.iter().cloned().chain(own).collect();
+        }
+    }
+    request
 }
 
 /// `POST .../execs`.

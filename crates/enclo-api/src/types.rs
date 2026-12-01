@@ -126,7 +126,9 @@ pub enum Data {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSandbox {
-    /// The root image. Absent means the default one.
+    /// The image: an OCI reference such as `python:3.12`, pulled and built
+    /// when it is not built already, or `alpine`, the image that comes with
+    /// enclo. Absent means a copy's source's image, or `alpine`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +187,40 @@ pub struct NetworkRequest {
     /// source's policy unless this names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+}
+
+/// An image a sandbox can boot, as `GET /v1/images` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ImageInfo {
+    /// `img_bundled`, or `img_` and twelve hex digits of the digest.
+    pub id: String,
+    /// The manifest digest, for a pulled image.
+    pub digest: Option<String>,
+    /// The references it was pulled as, newest first: `python:3.12`.
+    pub references: Vec<String>,
+    /// The OCI architecture: `arm64` or `amd64`.
+    pub arch: String,
+    /// The size of its root image.
+    pub size_bytes: u64,
+    pub created_at: Option<String>,
+    /// How many sandboxes boot from it.
+    pub sandboxes: u64,
+    /// Whether it is the Alpine image that comes with enclo.
+    pub bundled: bool,
+}
+
+/// `GET /v1/images`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ImageList {
+    pub images: Vec<ImageInfo>,
+}
+
+/// `POST /v1/images`: pull an image and build its root image.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PullImage {
+    /// A reference: `python:3.12`, `ghcr.io/owner/tool@sha256:...`.
+    pub image: String,
 }
 
 /// `PATCH /v1/sandboxes/{id}`. A field left out is left as it is.

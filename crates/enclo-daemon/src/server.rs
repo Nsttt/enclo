@@ -188,6 +188,8 @@ pub fn router(d: Shared) -> Router {
     Router::new()
         .route("/v1/node", get(node))
         .route("/v1/node/exit", post(node_exit))
+        .route("/v1/images", get(list_images).post(pull_image))
+        .route("/v1/images/{id}", axum::routing::delete(delete_image))
         .route("/v1/sandboxes", post(create).get(list))
         .route("/v1/sandboxes/prune", post(prune))
         .route(
@@ -282,7 +284,7 @@ pub fn node_report(d: &Daemon) -> anyhow::Result<Node> {
             ok: checks.iter().all(|c| c.ok),
             checks,
         },
-        images: images::names(),
+        images: images::names(d),
         policies: policy::available(
             crate::config::load(&d.home).is_ok_and(|config| config.open_enabled()),
         )
@@ -296,6 +298,29 @@ async fn node_exit(State(d): State<Shared>) -> StatusCode {
     eprintln!("enclod: asked to exit");
     d.exit();
     StatusCode::ACCEPTED
+}
+
+async fn list_images(State(d): State<Shared>) -> Reply<Response> {
+    let images = blocking(&d, images::list).await?;
+    Ok(json(StatusCode::OK, ImageList { images }))
+}
+
+async fn pull_image(State(d): State<Shared>, body: Body) -> Reply<Response> {
+    let request: PullImage = body_of(body, true).await?;
+    let info = blocking(&d, move |d| {
+        let image = images::pull(d, &request.image)?;
+        images::list(d)?
+            .into_iter()
+            .find(|i| i.digest.as_deref() == Some(image.digest.as_str()))
+            .ok_or_else(|| anyhow::anyhow!("the image was built and is not in the list"))
+    })
+    .await?;
+    Ok(json(StatusCode::OK, info))
+}
+
+async fn delete_image(State(d): State<Shared>, Path(id): Path<String>) -> Reply<Response> {
+    let info = blocking(&d, move |d| images::remove(d, &id)).await?;
+    Ok(json(StatusCode::OK, info))
 }
 
 async fn create(

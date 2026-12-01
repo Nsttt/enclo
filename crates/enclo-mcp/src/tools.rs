@@ -838,7 +838,7 @@ impl<B: Backend> Tools<B> {
     }
 
     fn create(&self, args: &Args) -> Result<Reply> {
-        args.allow(&["from", "cpus", "memory_mib", "network"])?;
+        args.allow(&["from", "cpus", "memory_mib", "network", "image"])?;
         // The same limits the schema states. The store checks them again,
         // and the minimums with them.
         let limits = self.backend.limits();
@@ -876,6 +876,8 @@ impl<B: Backend> Tools<B> {
         let options = CreateOptions {
             cpus,
             memory_mib,
+            image: None,
+            image_ref: args.text("image")?.map(str::to_owned),
             // A model chooses between the network and none: `open` is a
             // person's to give, and the daemon refuses it from here too.
             policy: args.flag("network")?.map(|network| {
@@ -1605,6 +1607,14 @@ pub fn definitions(limits: Limits) -> Value {
                         "type": "boolean",
                         "default": true,
                         "description": "Whether the sandbox can reach the internet.",
+                    },
+                    "image": {
+                        "type": "string",
+                        "description": "An OCI image to boot instead of the default Alpine, \
+                                        such as python:3.12 or node:22-bookworm-slim, from \
+                                        Docker Hub or another public registry. The first \
+                                        use of an image downloads it, which can take a \
+                                        minute. Commands run with the image's environment.",
                     },
                 },
                 "additionalProperties": false,

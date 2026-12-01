@@ -73,7 +73,7 @@ Each step names the design sections it implements.
    a `Backend` over HTTP. `enclo mcp` answers `initialize` and `tools/list`
    without the daemon. `enclo status`, `enclo node`, `enclo uninstall`.
    (05 Clients, CLI, MCP server; D30.)
-3. [ ] **Images.** OCI pull, flattening with whiteouts, hard links, xattrs
+3. [x] **Images.** OCI pull, flattening with whiteouts, hard links, xattrs
    and zstd layers, EROFS build with the bundled `mkfs.erofs` in tar mode,
    cache, `enclo image ls` and `rm`, the default image pulled by setup,
    arm64 refusal message. (03 Storage; roadmap "OCI flattening".)
@@ -151,3 +151,8 @@ Each step names the design sections it implements.
   re-signs a shim that lost its entitlement. Left in step 5: the first CI
   run, the tap PR once a release exists, a boot on a second Mac, macOS 26.
   The pinned `mkfs.erofs` moves to step 3, where images need it.
+- 2026-12-01: step 3 in the main thread, D37. `enclo-image` pulls,
+  flattens and builds; the daemon, CLI and MCP create take an image.
+  make e2e passed every check on this Mac (686) and the images section on
+  enclo-dev. Owed: a pinned `mkfs.erofs` in the release (pulls use the
+  host's until then), and a real image with whiteouts.

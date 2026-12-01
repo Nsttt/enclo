@@ -13,6 +13,7 @@ publish = false
 enclo-api = { path = "crates/enclo-api" }
 enclo-ctl = { path = "crates/enclo-ctl" }
 enclo-daemon = { path = "crates/enclo-daemon" }
+enclo-image = { path = "crates/enclo-image" }
 enclo-mcp = { path = "crates/enclo-mcp" }
 enclo-net = { path = "crates/enclo-net" }
 enclo-proto = { path = "crates/enclo-proto" }

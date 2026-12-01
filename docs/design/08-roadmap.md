@@ -743,8 +743,10 @@ Ordered by how often people are likely to ask.
 These need an answer before the milestone that depends on them.
 
 1. Is `mkfs.erofs` in tar mode good enough for all OCI layer quirks, or do we
-   need our own flattening step in front of it? Milestone 1, and answered
-   [before the daemon work](#before-the-daemon).
+   need our own flattening step in front of it? Answered: our own, two
+   passes in front of it, D37. Tar mode knows nothing of one layer hiding
+   another. Whiteouts in a real image are still untested; every image
+   pulled so far had none.
 2. Should the daemon-to-shim protocol be gRPC over the Unix socket after all,
    for the tooling? Milestone 1.
 3. Do we expose the Microsandbox or E2B SDK shapes as compatibility layers, or

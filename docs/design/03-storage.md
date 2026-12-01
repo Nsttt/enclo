@@ -66,6 +66,8 @@ The layout below it is the same in both.
   state.db                     SQLite
   blobs/sha256/ab/abcd...      OCI layer and config blobs, content addressed
   images/sha256-<digest>.erofs one root image per image manifest
+  images/sha256-<digest>.json  its references, config and blobs, as built
+  refs/<arch>/<reference>      the digest a tag last resolved to
   templates/upper-<size>.ext4  the pre-formatted empty disk, from the release
   sandboxes/<id>/              one directory per sandbox
   volumes/<id>.ext4
@@ -129,8 +131,15 @@ image with no manifest for that architecture fails at the resolve step. So one
 tag can be two different root images in two contexts, and an image that runs
 locally may not exist for a deployed host.
 
-The flatten step runs `mkfs.erofs` in tar mode, which reads layer tarballs
-directly and needs no root and no loop device. Ownership, modes, and extended
+The flatten step is enclo's own, in front of `mkfs.erofs` in tar mode, by
+D37 in the [decision log](09-decisions.md): one pass over the layers' headers
+decides what is left at each path once whiteouts and opaque directories are
+applied, and a second copies those members, record for record, into one tar
+stream that `mkfs.erofs` reads from a pipe, with no root and no loop device.
+POSIX ACLs are dropped on the way, and a hard link whose target a later
+layer replaced becomes a copy. A file lock makes concurrent pulls of one
+digest build it once. Until a release carries its own `mkfs.erofs`, a pull
+uses the host's, from erofs-utils. Ownership, modes, and extended
 attributes come from the tar headers. Every release carries a pinned
 `mkfs.erofs`, so the result does not depend on what the host has installed. A
 Rust writer can replace it later behind the same interface.

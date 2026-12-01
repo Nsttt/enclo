@@ -197,6 +197,14 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes an image's row. One a sandbox row names stays: the foreign
+    /// key refuses it.
+    pub fn delete_image(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM image WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn insert_sandbox(&self, row: &SandboxRow) -> Result<()> {
         self.conn
             .execute(

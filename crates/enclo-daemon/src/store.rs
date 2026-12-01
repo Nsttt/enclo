@@ -90,6 +90,19 @@ pub struct Meta {
     /// `public` and `none` it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// The image it boots, as it was asked for: `python:3.12`. `None` is
+    /// the release's bundled Alpine, as for every sandbox made before
+    /// images existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// The root image it boots from, when it is not the bundled one. The
+    /// sandbox's disk is an overlay on it, so a copy keeps the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_image: Option<String>,
+    /// The image's environment, `NAME=value`, which every command starts
+    /// with before enclo's own defaults and the command's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_env: Vec<String>,
     /// The sandbox whose disk this one started as a copy of.
     pub forked_from: Option<String>,
     pub label: Option<String>,
@@ -118,6 +131,15 @@ impl Meta {
     }
 }
 
+/// A built image a new sandbox boots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageChoice {
+    /// As it was asked for.
+    pub name: String,
+    pub root: std::path::PathBuf,
+    pub env: Vec<String>,
+}
+
 /// What `create` is asked for. A field left as `None` takes its value from
 /// the sandbox being forked, or the default when there is none.
 #[derive(Clone, Debug, Default)]
@@ -127,6 +149,12 @@ pub struct CreateOptions {
     /// The network policy, which must have been through `policy::admit`.
     /// `None` keeps what a copy's source has, or `public`.
     pub policy: Option<Policy>,
+    /// The image, built. `None` keeps what a copy's source has, or the
+    /// bundled Alpine.
+    pub image: Option<ImageChoice>,
+    /// The image as a client names it, `python:3.12`, for the daemon to
+    /// pull and build into `image`. `store::create` does not read it.
+    pub image_ref: Option<String>,
     /// Start from a copy of this sandbox's disk instead of an empty one.
     pub from: Option<SandboxId>,
     pub label: Option<String>,
@@ -487,6 +515,22 @@ pub fn create(home: &Home, dist: &Dist, options: &CreateOptions) -> Result<Meta>
         memory_mib,
         network: policy != Policy::None,
         policy: Some(policy.as_str().to_owned()),
+        // An image with no root is the bundled one, named on purpose: a
+        // copy then boots that and not its source's.
+        image: match &options.image {
+            Some(image) if image.root.as_os_str().is_empty() => None,
+            Some(image) => Some(image.name.clone()),
+            None => inherited.and_then(|m| m.image.clone()),
+        },
+        root_image: match &options.image {
+            Some(image) if image.root.as_os_str().is_empty() => None,
+            Some(image) => Some(image.root.display().to_string()),
+            None => inherited.and_then(|m| m.root_image.clone()),
+        },
+        image_env: match &options.image {
+            Some(image) => image.env.clone(),
+            None => inherited.map(|m| m.image_env.clone()).unwrap_or_default(),
+        },
         forked_from: options.from.as_ref().map(SandboxId::to_string),
         label: options.label.clone(),
         idle_timeout_secs: options.idle_timeout_secs,
@@ -1316,6 +1360,9 @@ mod tests {
                 memory_mib: 2048,
                 network: true,
                 policy: None,
+                image: None,
+                root_image: None,
+                image_env: Vec::new(),
                 forked_from: None,
                 label: label.map(str::to_owned),
                 idle_timeout_secs: None,

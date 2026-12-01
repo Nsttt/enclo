@@ -1362,3 +1362,62 @@ supervisor's parsers remain a path into the user's account.
 **Revisit if.** Apple documents a supported way to confine a process that
 uses Hypervisor.framework, or a macOS release breaks the interface.
 
+
+## D37. Images are flattened by our own two passes in front of `mkfs.erofs`
+
+**Decision.** `enclo-image` pulls an OCI image and builds its root image in
+four steps: it resolves the reference to the manifest for the host's guest
+architecture, downloads the config and layer blobs with their sizes and
+digests checked, flattens the layers into one tar stream, and pipes that
+into `mkfs.erofs --tar=f -b4096 -zlz4hc -T0`. The flattening is ours. A
+first pass reads every layer's headers and works out which member is left at
+each path once whiteouts, opaque directories and a file in place of a
+directory are applied. A second pass copies those members record for
+record, so modes, owners, times and extended attributes in pax records come
+through as they were, `security.capability` among them. POSIX ACLs are
+dropped, and a hard link whose target a later layer replaced or removed
+becomes a copy of what it pointed to.
+
+A sandbox's `meta.json` names its image, its root image and the image's
+environment. Every command starts with that environment, in front of
+enclo's defaults and its own, so `PATH` is the image's. Its working
+directory stays `/root`: a sandbox is a workspace, and the API cannot tell
+a default `/root` from one a caller asked for. A copy keeps its source's
+image, since its disk is an overlay on it. Leaving `image` out, or naming
+`alpine`, still means the release's bundled Alpine, which needs no
+registry, so the default image is the bundled one and `enclo setup` pulls
+nothing.
+
+The registry client is `ureq` on rustls, a blocking client: a pull runs on
+a thread of the daemon's blocking pool and needs no async client. gzip
+layers go through `flate2` and zstd layers through `ruzstd`, which is pure
+Rust, so a release bundles no C zstd. Builds of one manifest digest take a
+file lock, so concurrent pulls of one image build it once.
+
+**Considered.** `mkfs.erofs` reading the layers itself. Its tar mode reads
+one stream and knows nothing of layers: it has `--ovlfs-strip` and `--aufs`
+for whiteouts within a stream, not for one layer hiding another. Unpacking
+the layers into a directory and building from that, which needs root or a
+user namespace to keep owners, and a copy of every file. A Rust EROFS
+writer, which 03-storage leaves for later behind the same interface.
+
+**Why.** Two passes over the blobs cost a second read of compressed layers,
+which is fast next to the download and the build, and keep nothing in
+memory but each layer's headers. Copying records whole is what keeps
+extended attributes, which a rewrite through a tar library that drops them,
+as `enclo-tar` does, would lose. Dropping ACLs answers the gap 03-storage
+names: the x86-64 guest kernel has no ext4 ACLs, so overlayfs could not
+copy up a file that carries one.
+
+**Cost.** A whiteout in a real image is not tested: python:3.12-alpine,
+python:3.12-slim, node:22-bookworm-slim and alpine:3.21 have none, so the
+rules rest on unit tests. A file that carries an ACL loses it. A pull needs
+`mkfs.erofs` from erofs-utils on the host until the release carries a
+pinned one: Homebrew's on a Mac, the distribution's on Linux. Images are
+public only. An image's `WorkingDir`, `User`, `Entrypoint` and `Cmd` are
+recorded and not applied. Nothing collects images nobody uses but
+`enclo image rm`.
+
+**Revisit if.** An image fails to build or to boot because of a layer quirk
+the unit tests do not cover. Or a pinned `mkfs.erofs` ships, which removes
+the host dependency.

@@ -967,6 +967,39 @@ check "a flag wins over either variable" \
     test "$(printf '%s\n' "$out" | sed -n 1p)" = 2 -a "${kb:-0}" -gt 131072 -a "${kb:-0}" -le 262144
 same "and these left no sandbox behind either" "$("$enclo" ls --json | grep -c '"id":')" "$before"
 
+echo "==> images"
+# A pulled OCI image: a small one, so a run downloads about 4 MB. Building
+# it needs mkfs.erofs, which the suite's install does not carry yet.
+if command -v mkfs.erofs >/dev/null || [ -x /opt/homebrew/bin/mkfs.erofs ]; then
+    run "$enclo" image pull alpine:3.21
+    holds "enclo image pull pulls and builds an image" "$out$status" '^img_[0-9a-f]{12} +alpine:3\.21 .*0$'
+    image_id=$(printf '%s\n' "$out" | awk '{ print $1 }')
+    run "$enclo" image ls
+    holds "enclo image ls lists it beside the bundled one" "$out" 'img_bundled +alpine .*comes with enclo'
+    holds "with its reference" "$out" "$image_id +alpine:3\\.21"
+    run "$enclo" run --image alpine:3.21 "cat /etc/alpine-release; echo \$PATH"
+    holds "a sandbox boots from it" "$out" '^3\.21\.'
+    current_before=$(cat "$ENCLO_HOME/current")
+    run "$enclo" new --image alpine:3.21 --name pulled --idle-timeout 60
+    same "enclo new --image makes a sandbox of it" "$status" 0
+    printf '%s\n' "$current_before" >"$ENCLO_HOME/current"
+    run "$enclo" new --from pulled --name pulled-copy
+    same "and a copy of that sandbox" "$status" 0
+    printf '%s\n' "$current_before" >"$ENCLO_HOME/current"
+    run "$enclo" exec pulled-copy "cat /etc/alpine-release"
+    holds "boots the same image" "$out" '^3\.21\.'
+    run "$enclo" image rm alpine:3.21
+    holds "enclo image rm refuses an image that sandboxes boot from" "$err" "is the image of"
+    check "the two sandboxes are removed" "$enclo" rm --force pulled pulled-copy
+    run "$enclo" image rm "$image_id"
+    same "then it removes the image by its id" "$status" 0
+    lacks "and it is gone from the list" "$("$enclo" image ls)" 'alpine:3\.21'
+    run "$enclo" new --image 'Not An Image'
+    holds "what is not a reference is refused before any download" "$err" "not an image reference"
+else
+    echo "  skip  no mkfs.erofs on this host, so no image can be built"
+fi
+
 echo "==> push and pull"
 tree=$tmp/tree
 long=$(printf 'a%.0s' $(seq 1 60))/$(printf 'b%.0s' $(seq 1 60))/$(printf 'c%.0s' $(seq 1 55))

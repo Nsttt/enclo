@@ -199,6 +199,26 @@ impl Client {
         }
     }
 
+    pub fn images(&self) -> Result<Vec<ImageInfo>> {
+        let list: ImageList = self.call("GET", "/v1/images", Body::None)?;
+        Ok(list.images)
+    }
+
+    /// Pulls an image and builds it, which can take a minute.
+    pub fn pull_image(&self, image: &str) -> Result<ImageInfo> {
+        self.json(
+            "POST",
+            "/v1/images",
+            &PullImage {
+                image: image.to_owned(),
+            },
+        )
+    }
+
+    pub fn remove_image(&self, id: &str) -> Result<ImageInfo> {
+        self.call("DELETE", &format!("/v1/images/{}", encode(id)), Body::None)
+    }
+
     pub fn delete(&self, id: &str, force: bool) -> Result<()> {
         let target = format!("{}?force={force}", Client::sandbox_path(id));
         no_content(self.send("DELETE", &target, Body::None)?)

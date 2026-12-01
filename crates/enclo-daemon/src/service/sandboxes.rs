@@ -102,8 +102,8 @@ pub fn adopted_row(meta: &Meta, state: &str, now: i64) -> SandboxRow {
         name: meta.name.clone(),
         state: state.to_owned(),
         reason: None,
-        spec: spec(&labels, ttl, images::BUNDLED_NAME),
-        image_id: images::BUNDLED_ID.to_owned(),
+        spec: spec(&labels, ttl, &images::row_of(meta).1),
+        image_id: images::row_of(meta).0,
         policy_id: policy::id_of(meta.policy()).to_owned(),
         shim_version: None,
         expires_at: ttl.map(|ttl| now + ttl as i64),
@@ -174,10 +174,9 @@ pub fn view(d: &Daemon, info: &Info, row: Option<&SandboxRow>) -> Sandbox {
         name: meta.name.clone(),
         state,
         reason,
-        image: row
-            .and_then(|r| r.spec.get("image").and_then(Value::as_str))
-            .unwrap_or(images::BUNDLED_NAME)
-            .to_owned(),
+        // The sandbox's own record says what it boots. The row only says
+        // it for a sandbox made before images existed.
+        image: images::row_of(meta).1,
         network: NetworkInfo {
             policy: meta.policy().as_str().to_owned(),
         },
@@ -272,7 +271,7 @@ pub fn disk_mib_of(dist: &Dist) -> u64 {
 pub fn create(d: &Daemon, request: &CreateSandbox, start: bool) -> Result<Sandbox> {
     let dist = Dist::find(&d.home)?;
     refuse_unsupported(request, &dist)?;
-    let image = images::resolve(request.image.as_deref())?;
+    let image = images::resolve(d, request.image.as_deref())?;
     let named_policy = request
         .network
         .as_ref()
@@ -316,6 +315,8 @@ pub fn create(d: &Daemon, request: &CreateSandbox, start: bool) -> Result<Sandbo
         cpus: resources.cpus,
         memory_mib: resources.memory_mib,
         policy: Some(policy),
+        image,
+        image_ref: None,
         from,
         label: request.labels.get(MADE_BY).cloned(),
         idle_timeout_secs: idle,
@@ -339,8 +340,8 @@ pub fn create(d: &Daemon, request: &CreateSandbox, start: bool) -> Result<Sandbo
             name: meta.name.clone(),
             state: "stopped".to_owned(),
             reason: None,
-            spec: spec(&request.labels, ttl_secs, image.name),
-            image_id: image.id.to_owned(),
+            spec: spec(&request.labels, ttl_secs, &images::row_of(&meta).1),
+            image_id: images::row_of(&meta).0,
             policy_id: policy::id_of(meta.policy()).to_owned(),
             shim_version: None,
             expires_at,

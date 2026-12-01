@@ -51,10 +51,10 @@ processes persist until it is stopped or has had no command for 15 minutes.
 
 usage:
   enclo new [--cpus N] [--memory MIB] [--from ID] [--idle-timeout DUR]
-            [--name NAME] [--network POLICY] [--ttl DUR]
+            [--name NAME] [--network POLICY] [--ttl DUR] [--image REF]
   enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... COMMAND
   enclo run [--cpus N] [--memory MIB] [--network POLICY] [--timeout SECS]
-            [--push DIR] COMMAND
+            [--image REF] [--push DIR] COMMAND
   enclo push ID DIR [DEST] [--exclude PATTERN]... [--no-ignore]
   enclo pull ID PATH [DEST]
   enclo kill ID [EXEC | --all]
@@ -65,7 +65,7 @@ usage:
   enclo rm ID... | --all [--force]
   enclo doctor | status | node
   enclo setup [claude-code|codex] [--print] [--remove] | uninstall [--yes]
-  enclo mcp
+  enclo mcp | image [ls | pull REF | rm REF...]
   enclo version | help
 
 Every command but mcp and help takes --json: one JSON document on stdout, and
@@ -125,6 +125,8 @@ pub enum Invocation {
         /// `--network`, or `none` for `--no-network`. `None` keeps what a
         /// copy's source has, or `public`.
         network: Option<Policy>,
+        /// `--image`: an OCI reference, or `alpine`.
+        image: Option<String>,
         json: bool,
         /// A name for it, checked against the grammar.
         name: Option<String>,
@@ -148,6 +150,8 @@ pub enum Invocation {
         /// `--network`, or `none` for `--no-network`. `None` keeps what a
         /// copy's source has, or `public`.
         network: Option<Policy>,
+        /// `--image`: an OCI reference, or `alpine`.
+        image: Option<String>,
         timeout_secs: Option<u64>,
         command: CommandLine,
         /// A host directory to copy in first, and run the command in.
@@ -197,6 +201,9 @@ pub enum Invocation {
     /// Shows or changes `config.json`.
     Config {
         action: ConfigAction,
+    },
+    Image {
+        action: ImageAction,
     },
     Doctor,
     /// The daemon role. Clients start it; people do not.
@@ -390,6 +397,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                     "name",
                     "ttl",
                     "network",
+                    "image",
                 ],
                 &["no-network", "json"],
             )?;
@@ -410,6 +418,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                     })
                     .transpose()?,
                 network: network_of(&scan)?,
+                image: scan.value("image").map(str::to_owned),
                 json: scan.switch("json"),
                 ttl_secs: scan
                     .value("ttl")
@@ -448,13 +457,14 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let scan = scan(
                 "run",
                 rest,
-                &["cpus", "memory", "timeout", "push", "network"],
+                &["cpus", "memory", "timeout", "push", "network", "image"],
                 &["no-network"],
             )?;
             Ok(Invocation::Run {
                 cpus: scan.number("cpus", "a number of vCPUs")?,
                 memory_mib: scan.number("memory", "a size in MiB")?,
                 network: network_of(&scan)?,
+                image: scan.value("image").map(str::to_owned),
                 timeout_secs: scan.number("timeout", "a number of seconds")?,
                 command: command_line("run", &scan, 0)?,
                 push: scan.value("push").map(str::to_owned),
@@ -614,6 +624,23 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             };
             Ok(Invocation::Config { action })
         }
+        "image" => {
+            let scan = scan("image", rest, &[], &["json"])?;
+            let mut words = scan.positional.clone();
+            words.extend(scan.rest.iter().flatten().cloned());
+            let action = match words.as_slice() {
+                [] => ImageAction::List,
+                [ls] if ls == "ls" => ImageAction::List,
+                [pull, reference] if pull == "pull" => ImageAction::Pull(reference.clone()),
+                [rm, references @ ..] if rm == "rm" && !references.is_empty() => {
+                    ImageAction::Remove(references.to_vec())
+                }
+                _ => {
+                    return Err("`enclo image` takes `ls`, `pull REF` or `rm REF...`".to_owned());
+                }
+            };
+            Ok(Invocation::Image { action })
+        }
         "doctor" => {
             no_arguments("doctor", &scan("doctor", rest, &[], &[])?)?;
             Ok(Invocation::Doctor)
@@ -747,6 +774,7 @@ pub fn main(args: &[String]) -> ExitCode {
             from,
             idle_timeout_secs,
             network,
+            image,
             json,
             name,
             ttl_secs,
@@ -756,6 +784,7 @@ pub fn main(args: &[String]) -> ExitCode {
             from,
             idle_timeout_secs,
             network,
+            image,
             json,
             name,
             ttl_secs,
@@ -773,10 +802,19 @@ pub fn main(args: &[String]) -> ExitCode {
             cpus,
             memory_mib,
             network,
+            image,
             timeout_secs,
             command,
             push,
-        } => run(cpus, memory_mib, network, timeout_secs, command, push),
+        } => run(
+            cpus,
+            memory_mib,
+            network,
+            image,
+            timeout_secs,
+            command,
+            push,
+        ),
         Invocation::Push {
             target,
             dir,
@@ -807,6 +845,7 @@ pub fn main(args: &[String]) -> ExitCode {
             dry_run,
         } => prune_command(older_than_days, dry_run),
         Invocation::Config { action } => config_command(action),
+        Invocation::Image { action } => image_command(action),
     };
     match outcome {
         Ok(status) => ExitCode::from(status),
@@ -833,6 +872,7 @@ fn new(
     from: Option<String>,
     idle_timeout_secs: Option<u64>,
     network: Option<Policy>,
+    image: Option<String>,
     json: bool,
     name: Option<String>,
     ttl_secs: Option<u64>,
@@ -851,6 +891,8 @@ fn new(
         idle_timeout_secs,
         name: name.map(|text| crate::id::Name::parse(&text)).transpose()?,
         make_current: true,
+        image: None,
+        image_ref: image,
     };
     let mut request = enclo_mcp::api::create_request(&home, &options)?;
     request.ttl = ttl_secs.map(|secs| secs.to_string());
@@ -1046,10 +1088,12 @@ fn lost_daemon(err: &anyhow::Error) -> bool {
             .any(|cause| cause.downcast_ref::<io::Error>().is_some())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     cpus: Option<u8>,
     memory_mib: Option<u32>,
     network: Option<Policy>,
+    image: Option<String>,
     timeout_secs: Option<u64>,
     line: CommandLine,
     push: Option<String>,
@@ -1083,6 +1127,7 @@ fn run(
         cpus,
         memory_mib,
         policy: network,
+        image_ref: image,
         label: Some("run".to_owned()),
         // A sandbox that is about to be removed should not become `current`.
         make_current: false,
@@ -1302,6 +1347,76 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
     } else {
         EXIT_FAILURE
     })
+}
+
+/// What `enclo image` was asked to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageAction {
+    List,
+    Pull(String),
+    Remove(Vec<String>),
+}
+
+fn image_command(action: ImageAction) -> Result<u8> {
+    let (_home, client) = connect()?;
+    let show = |image: &enclo_api::types::ImageInfo| {
+        format!(
+            "{:<18} {:<36} {:>8}  {}{}",
+            image.id,
+            image.references.first().map_or("-", String::as_str),
+            human_bytes(image.size_bytes),
+            match image.sandboxes {
+                0 => "no sandboxes".to_owned(),
+                1 => "1 sandbox".to_owned(),
+                n => format!("{n} sandboxes"),
+            },
+            if image.bundled {
+                ", comes with enclo"
+            } else {
+                ""
+            }
+        )
+    };
+    match action {
+        ImageAction::List => {
+            let images = client.images()?;
+            if json_mode() {
+                print_doc(&serde_json::to_value(&images)?);
+                return Ok(0);
+            }
+            for image in &images {
+                println!("{}", show(image));
+            }
+        }
+        ImageAction::Pull(reference) => {
+            if !json_mode() {
+                eprintln!("pulling {reference}, which can take a minute the first time");
+            }
+            let image = client.pull_image(&reference)?;
+            if json_mode() {
+                print_doc(&serde_json::to_value(&image)?);
+                return Ok(0);
+            }
+            println!("{}", show(&image));
+        }
+        ImageAction::Remove(references) => {
+            let mut failed = false;
+            for reference in references {
+                match client.remove_image(&reference) {
+                    Ok(image) if !json_mode() => println!("removed {}", show(&image)),
+                    Ok(image) => print_doc(&serde_json::to_value(&image)?),
+                    Err(err) => {
+                        eprintln!("enclo: {err:#}");
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                return Ok(EXIT_FAILURE);
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn config_command(action: ConfigAction) -> Result<u8> {
@@ -2263,6 +2378,7 @@ mod tests {
                 from: None,
                 idle_timeout_secs: None,
                 network: None,
+                image: None,
                 json: false,
                 name: None,
                 ttl_secs: None,
@@ -2291,6 +2407,7 @@ mod tests {
                 from: Some("current".to_owned()),
                 idle_timeout_secs: Some(900),
                 network: Some(Policy::None),
+                image: None,
                 json: true,
                 name: Some("dev-2".to_owned()),
                 ttl_secs: Some(4 * 3600),
@@ -2305,6 +2422,7 @@ mod tests {
                 from: None,
                 idle_timeout_secs: None,
                 network: Some(Policy::Open),
+                image: None,
                 json: false,
                 name: None,
                 ttl_secs: None,
@@ -2443,6 +2561,7 @@ mod tests {
                 cpus: Some(1),
                 memory_mib: Some(256),
                 network: Some(Policy::None),
+                image: None,
                 timeout_secs: Some(9),
                 command: CommandLine::Shell("uname -a".to_owned()),
                 push: None,

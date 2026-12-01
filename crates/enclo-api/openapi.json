@@ -9,6 +9,121 @@
     "version": "1"
   },
   "paths": {
+    "/v1/images": {
+      "get": {
+        "tags": [],
+        "summary": "The bundled image and the images built here.",
+        "operationId": "list_images",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "Pulls an image and builds its root image, unless it is built already.\nIt can take a minute: an image is downloaded whole.",
+        "operationId": "pull_image",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PullImage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageInfo"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/images/{id}": {
+      "delete": {
+        "tags": [],
+        "summary": "Removes a built image by its id, digest or a reference it was pulled as.\nOne a sandbox boots from is refused with `conflict`.",
+        "operationId": "delete_image",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/node": {
       "get": {
         "tags": [],
@@ -1144,7 +1259,7 @@
               "string",
               "null"
             ],
-            "description": "The root image. Absent means the default one."
+            "description": "The image: an OCI reference such as `python:3.12`, pulled and built\nwhen it is not built already, or `alpine`, the image that comes with\nenclo. Absent means a copy's source's image, or `alpine`."
           },
           "labels": {
             "type": "object",
@@ -1615,6 +1730,79 @@
           }
         }
       },
+      "ImageInfo": {
+        "type": "object",
+        "description": "An image a sandbox can boot, as `GET /v1/images` lists it.",
+        "required": [
+          "id",
+          "references",
+          "arch",
+          "size_bytes",
+          "sandboxes",
+          "bundled"
+        ],
+        "properties": {
+          "arch": {
+            "type": "string",
+            "description": "The OCI architecture: `arm64` or `amd64`."
+          },
+          "bundled": {
+            "type": "boolean",
+            "description": "Whether it is the Alpine image that comes with enclo."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The manifest digest, for a pulled image."
+          },
+          "id": {
+            "type": "string",
+            "description": "`img_bundled`, or `img_` and twelve hex digits of the digest."
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The references it was pulled as, newest first: `python:3.12`."
+          },
+          "sandboxes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many sandboxes boot from it.",
+            "minimum": 0
+          },
+          "size_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The size of its root image.",
+            "minimum": 0
+          }
+        }
+      },
+      "ImageList": {
+        "type": "object",
+        "description": "`GET /v1/images`.",
+        "required": [
+          "images"
+        ],
+        "properties": {
+          "images": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImageInfo"
+            }
+          }
+        }
+      },
       "KeptSandbox": {
         "type": "object",
         "required": [
@@ -1865,6 +2053,20 @@
             ]
           }
         }
+      },
+      "PullImage": {
+        "type": "object",
+        "description": "`POST /v1/images`: pull an image and build its root image.",
+        "required": [
+          "image"
+        ],
+        "properties": {
+          "image": {
+            "type": "string",
+            "description": "A reference: `python:3.12`, `ghcr.io/owner/tool@sha256:...`."
+          }
+        },
+        "additionalProperties": false
       },
       "Resources": {
         "type": "object",

@@ -154,10 +154,6 @@ fn what_this_daemon_cannot_honour_is_refused_with_not_supported() {
     let s = served("unsupported");
     let refused = [
         CreateSandbox {
-            image: Some("python:3.12".into()),
-            ..CreateSandbox::default()
-        },
-        CreateSandbox {
             network: Some(NetworkRequest {
                 policy: Some("agent-default".into()),
             }),
@@ -183,6 +179,17 @@ fn what_this_daemon_cannot_honour_is_refused_with_not_supported() {
         let err = create(&s, &request).unwrap_err();
         assert_eq!(code_of(&err), Code::NotSupported, "{request:?}: {err}");
     }
+    // An image is pulled, but what is not a reference never reaches a
+    // registry.
+    let err = create(
+        &s,
+        &CreateSandbox {
+            image: Some("Not An Image".into()),
+            ..CreateSandbox::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code_of(&err), Code::InvalidArgument, "{err}");
     let err = s
         .client
         .send("POST", "/v1/sandboxes/sb_aaaaaaaa/pause", ClientBody::None)

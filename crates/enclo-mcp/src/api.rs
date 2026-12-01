@@ -149,6 +149,7 @@ pub fn create_request(home: &Home, options: &CreateOptions) -> Result<CreateSand
             memory_mib,
             disk_mib: None,
         }),
+        image: options.image_ref.clone(),
         network: options.policy.map(|policy| NetworkRequest {
             policy: Some(policy.as_str().to_owned()),
         }),
@@ -454,9 +455,12 @@ mod tests {
                 idle_timeout_secs: Some(30),
                 name: Some(Name::parse("dev").unwrap()),
                 make_current: false,
+                image: None,
+                image_ref: Some("python:3.12".to_owned()),
             },
         )
         .unwrap();
+        assert_eq!(request.image.as_deref(), Some("python:3.12"));
         assert_eq!(
             request.resources,
             Some(Resources {

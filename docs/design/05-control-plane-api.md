@@ -771,21 +771,25 @@ Where they differ from the sections above:
 
 - **Routes.** Beyond the list under [API shape](#api-shape): `POST
   /v1/sandboxes/prune`, `POST /v1/node/exit`, which a newer client sends
-  to an older daemon, and `GET .../execs`. Snapshots, ports, events,
-  images, templates, volumes, secrets, policies and usage are not served.
+  to an older daemon, `GET .../execs`, and `POST /v1/images`, which pulls
+  and builds an image, and `DELETE /v1/images/{id}`, which removes one no
+  sandbox boots from. Snapshots, ports, events, templates, volumes,
+  secrets, policies and usage are not served.
   `crates/enclo-api/openapi.json` is the generated document, and a test
   fails when it is stale.
 - **Create.** It boots and waits as described, unless `?start=false`, which
   `enclo new` and the MCP `create` tool send: their sandboxes boot on the
-  first command, as the interim command's did. `image` takes only the
-  bundled Alpine root, `network.policy` `public`, `none` and `open`, and
-  `disk_mib` only the one size, 64 GiB. `open` needs `network.open` in the
-  config and is refused with `policy_denied` otherwise, and always for a
-  sandbox labelled `made-by: mcp`, including a copy of an `open` one. A
-  copy keeps its source's policy unless the request names one. `secrets` and `volumes` must be
-  empty. `from` copies another sandbox's disk, which the design does
-  through snapshots. Each of these refuses with `not_supported`, and so
-  does any field the daemon does not know.
+  first command, as the interim command's did. `image` takes an OCI
+  reference, pulled and built on first use by D37, or `alpine`, the bundled
+  root. A copy keeps its source's image unless the request names one.
+  `network.policy` takes `public`, `none` and `open`, and `disk_mib` only
+  the one size, 64 GiB. `open` needs `network.open` in the config and is
+  refused with `policy_denied` otherwise, and always for a sandbox labelled
+  `made-by: mcp`, including a copy of an `open` one. A copy keeps its
+  source's policy unless the request names one. `secrets` and `volumes` must
+  be empty. `from` copies another sandbox's disk, which the design does
+  through snapshots. Each of these refuses with `not_supported`, and so does
+  any field the daemon does not know.
 - **Time to live.** A sandbox with no name gets 24 hours unless it asks,
   and one with a name gets none unless it asks. There is no project
   default and no ceiling, and the config file has no key for either.
