@@ -63,7 +63,7 @@ usage:
   enclo stop ID... | --all [--grace SECS]
   enclo ls | use CONTEXT | context [ls | add NAME USER@HOST | rm NAME]
   enclo rm ID... | --all [--force]
-  enclo doctor | status | node
+  enclo doctor | status | node | deploy USER@HOST [--grant USER] [--remove]
   enclo setup [claude-code|codex] [--print] [--remove] | uninstall [--yes]
   enclo mcp | image [ls | pull REF | rm REF...]
   enclo version | help
@@ -212,6 +212,7 @@ pub enum Invocation {
     /// Copies standard input and output to this machine's daemon, for a
     /// client on another machine that ran it over SSH. Not in the usage.
     DialStdio,
+    Deploy(crate::deploy::Options),
     Doctor,
     /// The daemon role. Clients start it; people do not.
     Daemon {
@@ -219,6 +220,9 @@ pub enum Invocation {
         /// The home to serve, which clients put on the command line so a
         /// process listing says whose daemon it is.
         home: Option<String>,
+        /// `--system`: the system daemon of a deployed host, on this
+        /// socket, `--socket` or `/run/enclo/enclod.sock`.
+        system: Option<PathBuf>,
     },
     Status,
     Node,
@@ -648,6 +652,36 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             };
             Ok(Invocation::Image { action })
         }
+        "deploy" => {
+            let scan = scan(
+                "deploy",
+                rest,
+                &["name", "artifact", "grant", "port"],
+                &["no-use", "dry-run", "no-key", "remove", "purge", "fence"],
+            )?;
+            let destination = match scan.positional.as_slice() {
+                [destination] => destination.clone(),
+                _ => {
+                    return Err(
+                        "`enclo deploy` takes one SSH destination, such as root@203.0.113.7"
+                            .to_owned(),
+                    );
+                }
+            };
+            Ok(Invocation::Deploy(crate::deploy::Options {
+                destination,
+                port: scan.number("port", "a port number")?,
+                name: scan.value("name").map(str::to_owned),
+                no_use: scan.switch("no-use"),
+                dry_run: scan.switch("dry-run"),
+                artifact: scan.value("artifact").map(PathBuf::from),
+                no_key: scan.switch("no-key"),
+                grants: scan.all("grant"),
+                remove: scan.switch("remove"),
+                purge: scan.switch("purge"),
+                fence: scan.switch("fence"),
+            }))
+        }
         "dial-stdio" => {
             no_arguments("dial-stdio", &scan("dial-stdio", rest, &[], &[])?)?;
             Ok(Invocation::DialStdio)
@@ -708,11 +742,20 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             })
         }
         "daemon" => {
-            let scan = scan("daemon", rest, &["home"], &["check-config"])?;
+            let scan = scan(
+                "daemon",
+                rest,
+                &["home", "socket"],
+                &["check-config", "system"],
+            )?;
             no_arguments("daemon", &scan)?;
             Ok(Invocation::Daemon {
                 check_config: scan.switch("check-config"),
                 home: scan.value("home").map(str::to_owned),
+                system: scan.switch("system").then(|| {
+                    scan.value("socket")
+                        .map_or_else(enclo_api::connect::system_socket, PathBuf::from)
+                }),
             })
         }
         "setup" => Ok(Invocation::Setup(rest.to_vec())),
@@ -822,6 +865,7 @@ pub fn main(args: &[String]) -> ExitCode {
         }
         Invocation::Setup(rest) => return setup::run(&rest),
         Invocation::DialStdio => dial_stdio(),
+        Invocation::Deploy(options) => crate::deploy::run(options),
         Invocation::Context { action } => context_command(action),
         Invocation::Mcp(rest) => return mcp::run(&rest),
         Invocation::New {
@@ -892,7 +936,11 @@ pub fn main(args: &[String]) -> ExitCode {
             grace_secs,
         } => stop(&targets, all, grace_secs),
         Invocation::Doctor => doctor_command(),
-        Invocation::Daemon { check_config, home } => daemon_command(check_config, home),
+        Invocation::Daemon {
+            check_config,
+            home,
+            system,
+        } => daemon_command(check_config, home, system),
         Invocation::Status => status_command(),
         Invocation::Node => node_command(),
         Invocation::Uninstall { yes } => crate::uninstall::run(yes),
@@ -1905,7 +1953,7 @@ fn doctor_command() -> Result<u8> {
 
 /// `enclo daemon`: runs the daemon of this home until it exits, or with
 /// `--check-config` reads the config file and says whether it loads.
-fn daemon_command(check_config: bool, home: Option<String>) -> Result<u8> {
+fn daemon_command(check_config: bool, home: Option<String>, system: Option<PathBuf>) -> Result<u8> {
     let home = match home {
         Some(dir) => {
             let dir = std::path::PathBuf::from(dir);
@@ -1926,7 +1974,7 @@ fn daemon_command(check_config: bool, home: Option<String>) -> Result<u8> {
         }
         return Ok(0);
     }
-    enclo_daemon::daemon::run(home)?;
+    enclo_daemon::daemon::run(home, system)?;
     Ok(0)
 }
 
@@ -2530,7 +2578,8 @@ mod tests {
             parsed(&["daemon", "--home", "/h"]),
             Invocation::Daemon {
                 check_config: false,
-                home: Some("/h".to_owned())
+                home: Some("/h".to_owned()),
+                system: None,
             }
         );
         assert!(refused(&["status", "now"]).contains("takes no argument"));

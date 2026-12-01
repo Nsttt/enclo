@@ -23,8 +23,12 @@
 //! Sandboxes outlive it. Exiting stops none of them, and the next daemon
 //! adopts them.
 //!
-//! What this file leaves out: the system daemon of milestone 2, with its
-//! socket for the `enclo` group and its systemd unit.
+//! The system daemon of a deployed host is the same, run by systemd as the
+//! `enclo` user with `--system`: its socket is `/run/enclo/enclod.sock`,
+//! mode 0660 for the `enclo` group, which is who may use it, so it lets in
+//! any peer that can open it; it never exits when idle; and a client cannot
+//! ask it to exit. `enclo deploy` installs it. D26 and 05-control-plane-api
+//! have the reasons.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -46,12 +50,28 @@ pub const PID_FILE: &str = "enclod.pid";
 /// How often the reconciler runs.
 const TICK: Duration = Duration::from_secs(5);
 
-/// Runs the daemon of `home` until it exits.
-pub fn run(home: Home) -> Result<()> {
+/// Runs the daemon of `home` until it exits. With `system`, the socket at
+/// that path, for the group of the daemon's user.
+pub fn run(home: Home, system: Option<PathBuf>) -> Result<()> {
     home.ensure()?;
-    let run_dir = connect::run_dir(home.root());
-    crate::files::ensure_private_dir(&run_dir)
-        .with_context(|| format!("creating {}", run_dir.display()))?;
+    let (run_dir, name) = match &system {
+        None => (connect::run_dir(home.root()), SOCKET.to_owned()),
+        Some(socket) => (
+            socket
+                .parent()
+                .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+            socket
+                .file_name()
+                .map_or_else(|| SOCKET.to_owned(), |n| n.to_string_lossy().into_owned()),
+        ),
+    };
+    if system.is_none() {
+        crate::files::ensure_private_dir(&run_dir)
+            .with_context(|| format!("creating {}", run_dir.display()))?;
+    } else {
+        // systemd's RuntimeDirectory, or whoever runs it by hand, made it.
+        fs::create_dir_all(&run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
+    }
     let pid = match take_pid_lock(&run_dir)? {
         Some(lock) => lock,
         None => bail!(
@@ -59,14 +79,21 @@ pub fn run(home: Home) -> Result<()> {
             run_dir.join(PID_FILE).display()
         ),
     };
-    let socket = run_dir.join(SOCKET);
-    clear_stale(&run_dir, &socket)?;
-    let listener = enclo_api::unix::bind(&run_dir, SOCKET)
+    let socket = run_dir.join(&name);
+    clear_stale(&run_dir, &name, &socket)?;
+    let listener = enclo_api::unix::bind(&run_dir, &name)
         .with_context(|| format!("binding {}", socket.display()))?;
     listener.set_nonblocking(true)?;
+    if system.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))
+            .with_context(|| format!("opening {} to its group", socket.display()))?;
+    }
     let bound = inode(&socket).context("reading the socket it bound")?;
 
-    let daemon = Arc::new(Daemon::open(home)?);
+    let mut daemon = Daemon::open(home)?;
+    daemon.system = system.is_some();
+    let daemon = Arc::new(daemon);
     eprintln!(
         "enclod: version {VERSION}, pid {}, serving {}",
         std::process::id(),
@@ -118,11 +145,11 @@ fn take_pid_lock(run_dir: &Path) -> Result<Option<fs::File>> {
 
 /// Removes a socket nobody answers on. One that answers belongs to a
 /// daemon this one must not replace.
-fn clear_stale(run_dir: &Path, socket: &Path) -> Result<()> {
+fn clear_stale(run_dir: &Path, name: &str, socket: &Path) -> Result<()> {
     if fs::symlink_metadata(socket).is_err() {
         return Ok(());
     }
-    if enclo_api::unix::connect(run_dir, SOCKET, Duration::from_secs(1))?.is_some() {
+    if enclo_api::unix::connect(run_dir, name, Duration::from_secs(1))?.is_some() {
         bail!("a daemon already answers on {}", socket.display());
     }
     fs::remove_file(socket).with_context(|| format!("removing the stale {}", socket.display()))
@@ -132,10 +159,11 @@ fn inode(path: &Path) -> Option<(u64, u64)> {
     fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-/// A Unix listener that lets in only this user.
+/// A Unix listener that lets in only this user, or, for the system daemon,
+/// anyone the socket's mode lets open it.
 struct PeerChecked {
     inner: tokio::net::UnixListener,
-    uid: u32,
+    uid: Option<u32>,
 }
 
 impl axum::serve::Listener for PeerChecked {
@@ -146,7 +174,9 @@ impl axum::serve::Listener for PeerChecked {
         loop {
             match self.inner.accept().await {
                 Ok((stream, addr)) => match stream.peer_cred() {
-                    Ok(cred) if cred.uid() == self.uid => return (stream, addr),
+                    Ok(cred) if self.uid.is_none_or(|uid| cred.uid() == uid) => {
+                        return (stream, addr);
+                    }
                     Ok(cred) => eprintln!(
                         "enclod: refused a connection from user {}, not this daemon's",
                         cred.uid()
@@ -182,7 +212,7 @@ async fn serve(
     let listener = PeerChecked {
         inner: tokio::net::UnixListener::from_std(listener)?,
         // SAFETY: getuid cannot fail.
-        uid: unsafe { libc::getuid() },
+        uid: (!daemon.system).then(|| unsafe { libc::getuid() }),
     };
     let watcher = daemon.clone();
     let watched = socket.clone();

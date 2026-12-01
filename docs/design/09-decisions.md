@@ -1460,3 +1460,53 @@ macOS, which a deep `ENCLO_HOME` can exceed.
 
 **Revisit if.** The per-request cost shows in a harness session, or
 contexts need SSH options of their own.
+
+## D39. `enclo deploy` installs the system daemon over the user's own SSH
+
+**Decision.** `enclo deploy <ssh-destination>` does what D26 describes,
+built this way. A read-only preflight refuses a host that is not Linux
+x86-64, has no `/dev/kvm`, does not run systemd, has glibc older than
+2.34, or gives the login neither root nor sudo without a password. The
+Linux release, `--artifact` or downloaded for the client's version, is
+checked on the client against its signed manifest with the key compiled
+into the client, then sent with `cat` over SSH. As root, the host gets the
+`enclo` system user and group, the `enclo` user in the group of
+`/dev/kvm`, the release in `/opt/enclo/<version>`, `/usr/local/bin/enclo`,
+`/var/lib/enclo` as the daemon's home, and `enclod.service`, restarted
+on every deploy. The unit runs `enclo daemon --system` as `enclo` with
+`KillMode=process`, `Delegate=yes` and `RuntimeDirectory=enclo`, so the
+socket is `/run/enclo/enclod.sock`, mode 0660 for the group. The login
+user, unless root, and each `--grant` join the group. A key made in
+`~/.enclo/keys/<name>` goes into the login user's `authorized_keys` with
+`restrict,command="/usr/local/bin/enclo dial-stdio"`. Then `enclo doctor`
+runs on the host as `enclo`, the context is saved and made current, and a
+sandbox made through it has to print `x86_64`.
+
+A system daemon lets in any peer that can open its socket, never exits
+when idle, and refuses `POST /v1/node/exit`. A client on a host whose
+`/run/enclo` exists never starts a per-user daemon: it uses the system
+socket, or says to join the group when it may not open it, which is also
+what it says when it may not even look inside `/run/enclo`.
+
+Until the release carries a pinned `mkfs.erofs`, the install step adds the
+distribution's erofs-utils when it is missing, so the host can pull
+images. `--remove` stops and removes the unit, the release, the link,
+`/run/enclo` and the key line, and `--purge` also the data, the user,
+the group and erofs-utils when deploy installed it.
+
+**Considered.** Running the install from the release's own `install.sh`
+on the host, which would split the steps between two programs. Shipping
+the release through a URL the host downloads, which needs outbound access
+on the host and a published release first.
+
+**Why.** One program on the client knows the whole sequence and can say
+which step failed. Checking the signature on the client means an artifact
+nobody signed never reaches the host. A forced-command key gives the
+harness the daemon and nothing else, with no prompt.
+
+**Cost.** Sudo without a password, once. A host behind a jump host needs
+it in `~/.ssh/config`. The erofs-utils step needs the host's package
+manager to reach its mirror; when it cannot, deploy says so and goes on.
+A release built by hand signs with a key of its own, so a client deploys
+it only when built to trust that key, which is what `ENCLO_RELEASE_PUBLIC_KEY`
+with both halves given to `scripts/release.sh` is for.

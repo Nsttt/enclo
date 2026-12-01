@@ -295,6 +295,12 @@ pub fn node_report(d: &Daemon) -> anyhow::Result<Node> {
 }
 
 async fn node_exit(State(d): State<Shared>) -> StatusCode {
+    if d.system {
+        // systemd runs it, and only systemd stops it: `enclo deploy`
+        // restarts it on an upgrade.
+        eprintln!("enclod: refused a request to exit, since systemd runs this daemon");
+        return StatusCode::CONFLICT;
+    }
     eprintln!("enclod: asked to exit");
     d.exit();
     StatusCode::ACCEPTED

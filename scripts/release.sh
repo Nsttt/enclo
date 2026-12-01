@@ -34,6 +34,9 @@
 # key for this one build, compiles its public half into the binary with
 # ENCLO_RELEASE_PUBLIC_KEY, and signs with it, so a release built by hand
 # works and trusts nothing but itself. That key is deleted at the end.
+# With both ENCLO_RELEASE_SIGNING_KEY and ENCLO_RELEASE_PUBLIC_KEY set, it
+# signs with that key and the binaries trust it alone: a test client
+# built with the same ENCLO_RELEASE_PUBLIC_KEY then accepts the release.
 #
 # The tree has to be clean, so the commit in VERSION says what was built.
 # ENCLO_RELEASE_DIRTY=1 builds anyway and says "dirty" in VERSION, for
@@ -90,7 +93,12 @@ tool=$CARGO_TARGET_DIR/release/enclo-release
 
 echo "==> the signing key"
 cargo build --release --locked -q -p enclo-release
-if [ -n "${ENCLO_RELEASE_SIGNING_KEY:-}" ]; then
+if [ -n "${ENCLO_RELEASE_SIGNING_KEY:-}" ] && [ -n "${ENCLO_RELEASE_PUBLIC_KEY:-}" ]; then
+    # Both halves of a key of someone's own, for a release a test machine
+    # and a test client both trust, such as one `enclo deploy` sends.
+    echo "a key given with both its halves. The binaries trust it alone"
+    cargo build --release --locked -q -p enclo-release
+elif [ -n "${ENCLO_RELEASE_SIGNING_KEY:-}" ]; then
     echo "the release key, from ENCLO_RELEASE_SIGNING_KEY"
     unset ENCLO_RELEASE_PUBLIC_KEY
 else

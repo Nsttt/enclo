@@ -103,29 +103,43 @@ pub fn resolve(home: &Path, program: &Path, asked: Option<&str>) -> Result<(Clie
 /// user's own, started when it is not running. Never a user's own beside a
 /// system one: that would be a second set of sandboxes nobody asked for.
 pub fn this_machine(home: &Path, program: &Path) -> Result<Client> {
-    let system = system_socket();
-    if fs::symlink_metadata(&system).is_err() {
-        return local(home, program);
+    match system_daemon(&system_socket())? {
+        Some(client) => Ok(client),
+        None => local(home, program),
     }
+}
+
+/// The system daemon at `system`, `None` when this host has none, or why
+/// it cannot be used.
+pub fn system_daemon(system: &Path) -> Result<Option<Client>> {
     let dir = system.parent().unwrap_or(Path::new("/"));
+    // The socket's directory is the `enclo` group's alone, so someone
+    // outside the group cannot even see whether the socket is there. The
+    // directory being there is enough to know this host has a system
+    // daemon, and that this user must not get one of their own.
+    match fs::symlink_metadata(system) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(not_in_group(system));
+        }
+        Err(_) if fs::symlink_metadata(dir).is_ok() && dir != Path::new("/") => {
+            return Err(crate::error::coded_retry(
+                Code::Unavailable,
+                format!(
+                    "this host's enclo daemon is not running: {} is not there. \
+                     `systemctl status enclod` says why",
+                    system.display()
+                ),
+            ));
+        }
+        Err(_) => return Ok(None),
+    }
     let name = system
         .file_name()
         .map_or_else(|| SOCKET.into(), |n| n.to_string_lossy().into_owned());
     match crate::unix::connect(dir, &name, Duration::from_secs(5)) {
-        Ok(Some(_)) => Ok(Client::at(dir, &name)),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let user = std::env::var("USER").unwrap_or_else(|_| "<user>".to_owned());
-            Err(coded(
-                Code::PolicyDenied,
-                format!(
-                    "this host's enclo daemon listens on {}, and {user} may not use it. Add \
-                     {user} to the enclo group, with `enclo deploy --grant {user}` from the \
-                     machine that deployed or `sudo usermod -aG enclo {user}` here, and log in \
-                     again",
-                    system.display()
-                ),
-            ))
-        }
+        Ok(Some(_)) => Ok(Some(Client::at(dir, &name))),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(not_in_group(system)),
         Ok(None) | Err(_) => Err(crate::error::coded_retry(
             Code::Unavailable,
             format!(
@@ -135,6 +149,22 @@ pub fn this_machine(home: &Path, program: &Path) -> Result<Client> {
             ),
         )),
     }
+}
+
+/// What someone outside the `enclo` group of a deployed host is told.
+fn not_in_group(system: &Path) -> anyhow::Error {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "<user>".to_owned());
+    coded(
+        Code::PolicyDenied,
+        format!(
+            "this host's enclo daemon listens on {}, and {user} may not use it. Add {user} to \
+             the enclo group, with `enclo deploy --grant {user}` from the machine that deployed \
+             or `sudo usermod -aG enclo {user}` here, and log in again",
+            system.display()
+        ),
+    )
 }
 
 /// A client of the local daemon of `home`, started from `program` when it is
@@ -371,5 +401,39 @@ mod tests {
         assert!(!is_older("0.3.0", "0.3.0"));
         assert!(!is_older("0.4.0", "0.3.9"));
         assert!(!is_older("garbage", "0.3.0"));
+    }
+}
+
+#[cfg(test)]
+mod system_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_system_daemon_this_user_cannot_see_is_never_replaced_by_their_own() {
+        let root = std::env::temp_dir().join(format!("enclo-system-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // No directory: no system daemon, so the user's own is used.
+        let absent = root.join("absent").join("enclod.sock");
+        assert!(system_daemon(&absent).unwrap().is_none());
+        // The directory with no socket: the system daemon is down.
+        let down = root.join("down");
+        fs::create_dir_all(&down).unwrap();
+        let err = system_daemon(&down.join("enclod.sock")).unwrap_err();
+        assert_eq!(crate::error::code_of(&err), Code::Unavailable, "{err:#}");
+        // A directory this user may not enter: someone else's daemon.
+        let closed = root.join("closed");
+        fs::create_dir_all(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let seen = system_daemon(&closed.join("enclod.sock"));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root walks into any directory, and then finds no socket.
+        // SAFETY: getuid cannot fail.
+        if unsafe { libc::getuid() } != 0 {
+            let err = seen.unwrap_err();
+            assert_eq!(crate::error::code_of(&err), Code::PolicyDenied, "{err:#}");
+            assert!(format!("{err:#}").contains("enclo group"), "{err:#}");
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

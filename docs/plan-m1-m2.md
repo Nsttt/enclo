@@ -98,13 +98,13 @@ Each step names the design sections it implements.
    (no IP sockets in the VM process) and the measured allow-list, cgroup per
    sandbox under the system unit, `enclo host fence` with its own nftables
    table. (07 Security.)
-9. [ ] **System daemon.** `enclod` systemd unit, `KillMode=process`,
+9. [x] **System daemon.** `enclod` systemd unit, `KillMode=process`,
    `Delegate=yes`, `User=enclo`, socket for the `enclo` group, the error
    that names the fix, no per-user daemon beside it. (06; D26.)
-10. [ ] **Contexts and SSH transport.** `enclo use`, `enclo context`,
+10. [x] **Contexts and SSH transport.** `enclo use`, `enclo context`,
     `ENCLO_CONTEXT`, `enclo mcp` resolving once, hidden `enclo dial-stdio`,
     forced-command deploy key, no fallback to local. (05 Contexts; D25.)
-11. [ ] **Deploy.** `enclo deploy <ssh-destination>` with preflight, release
+11. [x] **Deploy.** `enclo deploy <ssh-destination>` with preflight, release
     sent over SSH and checked against the manifest, doctor gate, smoke test,
     default image pull, upgrade in place, `--name`, `--no-use`, `--dry-run`,
     `--artifact`, `--no-key`, `--fence`, `--grant`, `--remove --purge`.
@@ -167,3 +167,14 @@ Each step names the design sections it implements.
   `dial-stdio`, the system socket rule. A context from this Mac drove
   enclo-dev's per-user daemon: run, new, exec, ls, push and pull. The
   forced-command key comes with deploy.
+- 2026-12-01: steps 9, 10 and 11, D39. From this Mac to enclo-target
+  (VM 131, a fresh Debian 13 x86-64 with nested KVM, made for this):
+  deploy in 12 s with doctor and the smoke test passing; the key gets no
+  shell; the daemon runs as enclo with a 0660 socket and no TCP port; a
+  sandbox kept running across `systemctl restart enclod` and an upgrade
+  in place; --grant let a second user in, and one outside the group got
+  the error with the fix and no daemon of its own; the MCP server ran a
+  command there; a pulled image ran there; --remove --purge left nothing,
+  authorized_keys byte for byte as before. Owed for step 14: the exit
+  test as written (a harness session, the host's own address refused
+  from a sandbox there), and `--fence`.

@@ -71,6 +71,9 @@ pub struct Daemon {
     in_flight: AtomicUsize,
     next_request: AtomicU64,
     exiting: AtomicBool,
+    /// The system daemon of a deployed host, under systemd: it never exits
+    /// when idle and no client may ask it to.
+    pub system: bool,
 }
 
 impl Daemon {
@@ -115,6 +118,7 @@ impl Daemon {
             in_flight: AtomicUsize::new(0),
             next_request: AtomicU64::new(1),
             exiting: AtomicBool::new(false),
+            system: false,
         })
     }
 
@@ -146,8 +150,10 @@ impl Daemon {
     }
 
     /// Whether no request is under way and none came for the idle period.
+    /// A system daemon is never quiet: systemd keeps it running.
     pub fn quiet(&self) -> bool {
-        self.in_flight.load(Ordering::SeqCst) == 0
+        !self.system
+            && self.in_flight.load(Ordering::SeqCst) == 0
             && self
                 .last_request
                 .lock()

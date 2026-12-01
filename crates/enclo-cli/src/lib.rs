@@ -22,6 +22,7 @@
 //! transport but the local socket.
 
 pub mod cli;
+pub mod deploy;
 pub mod doctor;
 pub mod guide;
 pub mod setup;
