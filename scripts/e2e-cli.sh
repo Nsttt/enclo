@@ -784,7 +784,7 @@ run "$enclo" pull "$fork" /root/app "$tmp/pulled"
 same "pull succeeds" "$status" 0
 diffs=$(diff -r "$tree/app" "$tmp/pulled/app" 2>&1 | grep -v -e '^Only in .*: top.log$' -e '^Only in .*: drop.log$' -e '^Only in .*: target$')
 same "pull brings back the same tree, less what was never pushed" "$diffs" ""
-same "with the executable bit" "$(stat -f %Lp "$tmp/pulled/app/run.sh" 2>/dev/null || stat -c %a "$tmp/pulled/app/run.sh")" 755
+same "with the executable bit" "$(mode_of "$tmp/pulled/app/run.sh")" 755
 run "$enclo" pull "$fork" /root/app/bytes "$tmp/renamed.bin"
 check "a file pulled to a new name is the same file" cmp -s "$tmp/renamed.bin" "$tree/app/bytes"
 mkdir -p "$tmp/into"

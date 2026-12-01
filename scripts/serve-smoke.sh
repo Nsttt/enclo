@@ -135,6 +135,16 @@ ctl() {
     "$shim" ctl "$run" "$@"
 }
 
+# The permission bits of a file, in octal. On Linux `stat -f` prints the
+# file system and succeeds, so it cannot be tried first with `stat -c` as
+# the fallback.
+mode_of() {
+    if [ "$(uname -s)" = Darwin ]; then
+        stat -f %Lp "$1"
+    else
+        stat -c %a "$1"
+    fi
+}
 # spec <idle seconds>: the boot spec, written before each boot as the CLI
 # will write it.
 spec() {
@@ -209,7 +219,7 @@ same "status names the sandbox" "$(field "$status" sandbox)" sb_smoke01
 holds "and the VM process" "$(field "$status" vm_pid)" '^[0-9]+$'
 check "vm.json is there while the VM is up" test -f "$run/vm.json"
 check "the lock is held" test "$(lock_free && echo free)" != free
-same "ctl.sock is the owner's alone" "$(stat -f %Lp "$run/ctl.sock" 2>/dev/null || stat -c %a "$run/ctl.sock")" 600
+same "ctl.sock is the owner's alone" "$(mode_of "$run/ctl.sock")" 600
 
 out=$(ctl exec --timeout 20 -- sh -c 'nohup sleep 300 >/dev/null 2>&1 & echo started')
 event=$(printf '%s\n' "$out" | tail -1)
@@ -297,7 +307,7 @@ mkdir -p "$tmp/tree.back"
 tar -xf "$tmp/tree.out.tar" -C "$tmp/tree.back"
 same "and the host's tar reads the same tree out of it" \
     "$(diff -r "$tmp/tree" "$tmp/tree.back" >/dev/null && echo same)" same
-same "with its modes" "$(stat -f %Lp "$tmp/tree.back/a" 2>/dev/null || stat -c %a "$tmp/tree.back/a")" 755
+same "with its modes" "$(mode_of "$tmp/tree.back/a")" 755
 ctl stream --helper tar-out --timeout 60 -- /root/nothing-here </dev/null >/dev/null 2>"$tmp/tarout.err"
 same "tar-out of a path that is not there exits 66" "$?" 66
 
