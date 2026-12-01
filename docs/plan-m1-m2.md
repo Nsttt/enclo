@@ -1,0 +1,102 @@
+# Building milestones 1 and 2
+
+Working plan for branch `feat/deploy`. The owner asked on 1 December 2026
+for milestones 1 and 2 of [the roadmap](design/08-roadmap.md) in full, with a
+prebuilt Linux release and commits to this branch as pieces work. This file
+tracks the order of the work and what is done. It is deleted before the
+branch merges, and what it learned goes into the design documents and the
+decision log.
+
+The design documents are the specification. Where building shows a part of
+them is wrong, the code follows what works and the document is corrected in
+the same commit, with a decision log entry when a decision changes.
+
+## Conventions every piece follows
+
+- Dependencies stay few, as now: threads, no async runtime, no HTTP
+  framework. A new crate needs a reason in its commit message. SQLite comes
+  through `rusqlite` with its bundled build.
+- Every piece ships with unit tests, and with checks in `scripts/e2e-cli.sh`
+  or `scripts/e2e-mcp.py` when it changes what a user sees.
+  `make test`, `cargo clippy --all-targets -- -D warnings` and `make e2e`
+  pass before a commit.
+- Linux code runs on `enclo-dev` before its commit says it works there.
+- Commit messages follow the repository's style: a conventional subject and
+  a body that says what was run and what was not.
+
+## Test machines
+
+- This Mac (Apple M1 Max, macOS 27): macOS arm64.
+- `enclo-dev`: Debian 13 x86-64 VM on lycoris, VM 130, 4 vCPUs with the
+  host CPU and nested KVM, 6 GiB, 60 GiB disk, `root@192.168.100.40`
+  reached with `ssh -J root@10.0.0.220`. Builds the Linux release and runs
+  Linux tests.
+- A second, fresh Debian 13 VM is made for milestone 2's exit test and
+  deleted after it.
+
+## Order
+
+Each step names the design sections it implements.
+
+### Milestone 1
+
+1. [ ] **Daemon core.** `enclo daemon`: per-user Unix socket in `~/.enclo`,
+   started on demand under a lock by any client, idle exit, peer UID check,
+   SQLite state store and schema, reconciler, adoption of running shims,
+   `host_restarted`, capacity and admission, TTL and idle timeout, version
+   handoff to a newer client. HTTP/1.1 `/v1` with JSON: sandboxes, execs,
+   `run`, output by offset, signal, files (read, list, tar in and out,
+   write, delete), logs, node. OpenAPI document generated and checked in.
+   (05 API shape, Authentication, State store, Quotas; 01; D24.)
+2. [ ] **Clients on the API.** CLI and MCP server talk to the daemon through
+   a `Backend` over HTTP. `enclo mcp` answers `initialize` and `tools/list`
+   without the daemon. `enclo status`, `enclo node`, `enclo uninstall`.
+   (05 Clients, CLI, MCP server; D30.)
+3. [ ] **Images.** OCI pull, flattening with whiteouts, hard links, xattrs
+   and zstd layers, EROFS build with the bundled `mkfs.erofs` in tar mode,
+   cache, `enclo image ls` and `rm`, the default image pulled by setup,
+   arm64 refusal message. (03 Storage; roadmap "OCI flattening".)
+4. [ ] **Network policies.** `none`, `public`, `open` (config-gated, never
+   from MCP), the floor with its host entry computed at each dial over the
+   current interfaces and on-link subnets, the DNS gateway with rebinding
+   protection and the fallback to system resolvers, doctor reporting the
+   resolver. (04 Networking.)
+5. [ ] **Release and macOS confinement.** Self-contained macOS arm64 tree
+   with the project's own builds of the VMM and guest kernel library
+   (kernel built in CI), relative library paths, signed checksum manifest
+   with the public key compiled in, copy to `~/.enclo/dist/<version>/` on
+   first use, Homebrew formula under its own `libexec`, the Seatbelt
+   profile, entitlement repair in setup. (06 Operations; 07 Security; D29.)
+6. [ ] **Milestone 1 exit test**, as the roadmap states it.
+
+### Milestone 2
+
+7. [ ] **Linux local mode and release.** Linux x86-64 tarball with bundled
+   libraries, `install.sh`, per-user daemon on Linux.
+8. [ ] **Linux confinement.** `no_new_privs`, Landlock, seccomp deny-list
+   (no IP sockets in the VM process) and the measured allow-list, cgroup per
+   sandbox under the system unit, `enclo host fence` with its own nftables
+   table. (07 Security.)
+9. [ ] **System daemon.** `enclod` systemd unit, `KillMode=process`,
+   `Delegate=yes`, `User=enclo`, socket for the `enclo` group, the error
+   that names the fix, no per-user daemon beside it. (06; D26.)
+10. [ ] **Contexts and SSH transport.** `enclo use`, `enclo context`,
+    `ENCLO_CONTEXT`, `enclo mcp` resolving once, hidden `enclo dial-stdio`,
+    forced-command deploy key, no fallback to local. (05 Contexts; D25.)
+11. [ ] **Deploy.** `enclo deploy <ssh-destination>` with preflight, release
+    sent over SSH and checked against the manifest, doctor gate, smoke test,
+    default image pull, upgrade in place, `--name`, `--no-use`, `--dry-run`,
+    `--artifact`, `--no-key`, `--fence`, `--grant`, `--remove --purge`.
+    (D26; roadmap milestone 2.)
+12. [ ] **Streams and versions.** WebSocket attach for exec with PTY and
+    stdin. Version check on `GET /v1/node` against deployed hosts, one minor
+    version back. Context and architecture named in tool results and
+    `enclo status`; the x86-64 memory range refused at admission.
+13. [ ] **Measurements and hosts.** KVM-in-KVM boot time on x86-64, the
+    tested host list.
+14. [ ] **Milestone 2 exit test**, as the roadmap states it, against a fresh
+    Debian 13 VM.
+
+## Log
+
+- 2026-12-01: branch made from `main` at `d4f6f10`. `enclo-dev` created.
