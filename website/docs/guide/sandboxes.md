@@ -6,8 +6,36 @@ description: Sandbox lifecycle, file transfers, background servers, prepared bas
 # Sandboxes
 
 Each sandbox has a private disk image under `~/.enclo` and, when running, a
-microVM booted from that disk. The guest runs Alpine Linux 3.24.4
-matching your host architecture, and commands execute as root.
+microVM booted from that disk. The guest runs [Wolfi](https://wolfi.dev)
+Linux matching your host architecture, and commands execute as root.
+
+## The image
+
+Wolfi is the Linux distribution Chainguard builds its container images
+from. It uses glibc, so most prebuilt Linux binaries run as they are, and
+`apk` installs packages from Wolfi's own repository. The image enclo ships
+comes with:
+
+| Group | Packages |
+| --- | --- |
+| Base | busybox, `apk-tools`, glibc, CA certificates |
+| Networking | `wget`, `curl`, `iproute2` (`ip`), `bind-tools` (`dig`, `nslookup`), `netcat-openbsd` (`nc`) |
+| Development | `git`, `bash`, `coreutils`, `openssh-client`, `make`, `jq` |
+
+Anything else is one `apk add` away, for example
+`apk add python3 nodejs build-base`. `apk search NAME` finds a package.
+
+To start a sandbox from another image, pass an OCI reference:
+`enclo new --image python:3.12`, or the `image` argument of the MCP
+`create` tool. The first use pulls the image and can take a minute.
+`wolfi` and `default` name the image enclo ships, and `alpine` is Docker
+Hub's Alpine. The packages of the default image are pinned in the
+repository, and [Building from source](./building) says how to change
+them.
+
+A sandbox made by an enclo that booted Alpine cannot run commands after the
+upgrade, because its disk hides Wolfi's `/bin` and `/lib`. Copy its files
+out with `enclo pull`, then remove it with `enclo rm`.
 
 ## The session's sandbox
 
@@ -93,7 +121,7 @@ its name:
 
 ```sh
 enclo new --name base
-enclo exec base "apk add git nodejs npm python3"
+enclo exec base "apk add nodejs npm python3"
 enclo config set session.base base
 ```
 

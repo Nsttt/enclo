@@ -40,8 +40,10 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
 
 - Docker and other container runtimes do not work inside a sandbox. Start
   services directly.
-- The guest OS is Alpine Linux only, with no way to boot another image yet.
-  Tools built for glibc only run when installed in a compatible form.
+- The default guest is Wolfi Linux. Another image takes `--image` or the
+  MCP `image` argument, and its first use waits on a registry pull.
+- Sandboxes made while the default was Alpine cannot run commands on the
+  Wolfi image. `enclo pull` still copies their files out.
 - Output written by a background process after its starting command returns is
   discarded unless redirected to a file.
 - A sandbox shuts down after 15 minutes with no active command, even if a

@@ -588,8 +588,8 @@ manifest is compiled into the CLI. A hash of the tarball could not be
 compiled in, because the Linux tarball contains the Linux CLI.
 
 A release is self-contained. It holds `enclo`, `enclo-shim`, the project's
-own builds of the VMM and the guest kernel library, the system image, a
-small Alpine root image that doctor and the smoke tests boot, a pinned
+own builds of the VMM and the guest kernel library, the system image, the
+Wolfi root image that sandboxes and doctor boot, a pinned
 `mkfs.erofs`, and a writable-disk template. An install pulls in no other
 package, so it trusts one download and one signature. The VMM, the guest
 kernel library, and `erofs-utils` are pinned by version and hash. The guest

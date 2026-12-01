@@ -1510,3 +1510,75 @@ manager to reach its mirror; when it cannot, deploy says so and goes on.
 A release built by hand signs with a key of its own, so a client deploys
 it only when built to trust that key, which is what `ENCLO_RELEASE_PUBLIC_KEY`
 with both halves given to `scripts/release.sh` is for.
+
+## D40. The default root image is Wolfi, built with apko from a pinned package list
+
+**Decision.** The root image a release carries, and that every sandbox
+boots unless it names another image, is [Wolfi](https://wolfi.dev) in
+place of the Alpine minirootfs. It is still `share/enclo/rootfs.erofs`, and
+`wolfi` and `default` name it. `alpine` no longer does: it is Docker Hub's
+`alpine`, pulled like any reference, as D37 pulls them. This reverses the
+Alpine root image of D29 and D37's "leaving `image` out means the bundled
+Alpine".
+
+The image is built from two files. `guest/wolfi.yaml` names the packages,
+Wolfi's repository and its signing key, and is the one people edit.
+`guest/wolfi.lock` holds every package those names pull in, at an exact
+version, for aarch64 and x86-64, and `guest/mkimage.sh lock` writes it with
+`apko lock`, along with a hash of `wolfi.yaml` that the build checks.
+`guest/mkimage.sh wolfi` runs `apko build-minirootfs` with each locked
+package asked for at its exact version, which apko's solver either meets
+or refuses, and apko checks each package's signature against Wolfi's key.
+The tar it writes goes through `mkimage.sh rootfs` into EROFS with the
+settings every root image gets. A release carries the built image, so an
+install downloads nothing and needs neither apko nor Wolfi's server.
+`share/licenses/wolfi/PACKAGES` lists every package with its version and
+licence, read from the image's own package database.
+
+The packages are `wolfi-base`, which is busybox, `apk-tools`, glibc and the
+CA certificates, and two groups on top. Networking: `wget`, `curl`,
+`iproute2`, `bind-tools` and `netcat-openbsd`, because Wolfi's busybox has
+no `wget`, `ip`, `nc` or `nslookup`, which Alpine's had and the end to end
+tests use. Development: `git`, `bash`, `coreutils`, `openssh-client`,
+`make` and `jq`. That is 87 packages and 57 MiB on aarch64, against 8 MiB
+for `wolfi-base` alone and 5.5 MB for Alpine.
+
+**Considered.** Pulling `cgr.dev/chainguard/wolfi-base` as an ordinary
+image on first use. It needs no build tooling, but the first sandbox would
+wait on a registry, `enclo doctor` could not boot without one, and every
+create would resolve the tag over the network. Shipping the pulled image,
+pinned by digest. Its eleven layers need D37's flattener at build time,
+Chainguard's free registry does not promise to keep old digests, and the
+package set would be Chainguard's choice, not ours. Keeping Alpine and
+adding Wolfi beside it for new sandboxes, so that sandboxes made on Alpine
+keep working. It means two bundled roots and a marker in every sandbox's
+metadata, for sandboxes that are cheap to make again.
+
+**Why.** Wolfi uses glibc, so the prebuilt Linux binaries that agents
+download from release pages and installers run as they are, where on
+Alpine's musl they did not. Its packages follow upstream releases and
+security fixes closely, and its repository is the one a sandbox's `apk add`
+installs from. apko builds a root filesystem from a list of packages with no
+container runtime and no root, on macOS and on Linux, so the list is ours
+to choose and review in a diff, and the lock makes a build repeatable until
+the lock is changed on purpose. Measured on an M4 Max, a sandbox on the
+57 MiB image booted in 196 ms by `enclo doctor`, as it did on Alpine: the
+image is read-only, shared and read on demand.
+
+**Cost.** A sandbox boots the root image of the release that runs it, so
+one made on Alpine finds Alpine's `/bin` and `/lib` on its disk hiding
+Wolfi's, and cannot start `sh`. `enclo pull` still copies its files out,
+since the agent reads them itself. Such sandboxes have to be made again.
+Building the image needs apko: Homebrew's on macOS, and on Linux the
+release binary `scripts/install-apko.sh` installs with a pinned checksum.
+It needs Wolfi's repository to still serve the locked versions; when it
+stops, the lock has to move forward. The image is about 52 MiB larger than
+Alpine's, and the release carries it. The licence duties of D29 now cover
+more GPL packages, which `PACKAGES` lists.
+The Linux build of the image has not run yet: only macOS arm64 has built
+and booted it.
+
+**Revisit if.** Wolfi's repository drops versions faster than releases
+move the lock, the image grows enough to matter for the release download,
+or a sandbox needs a package set per project, which would make the list a
+setting rather than a file in the repository.

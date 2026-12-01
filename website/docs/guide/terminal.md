@@ -12,7 +12,7 @@ starts.
 ```sh
 enclo doctor                    # checks the install and boots a sandbox
 enclo new --name dev            # prints an id such as sb_k3m9x2pq
-enclo exec dev "apk add git && git --version"
+enclo exec dev "apk add python3 && python3 --version"
 enclo exec dev -- ls -la /root
 enclo push dev ~/code/app       # to /root/app, without what .gitignore leaves out
 enclo pull dev /root/app/dist . # back out, as cp would
@@ -35,7 +35,7 @@ Pass a command either as a single string argument (executed via
 `sh -c COMMAND`) or as separate arguments after `--`:
 
 ```sh
-enclo exec current "apk add git && git --version"
+enclo exec current "apk add python3 && python3 --version"
 enclo exec current -- ls -la /root
 ```
 

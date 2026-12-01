@@ -8,7 +8,7 @@ import { Tab, Tabs } from '@rspress/core/theme';
 # Quickstart
 
 Enclo runs sandboxes for AI agent harnesses on your own machine. Each sandbox
-is a microVM running Alpine Linux. Claude Code or Codex can clone
+is a microVM running Wolfi Linux. Claude Code or Codex can clone
 repositories, install packages, and run code in it without access to your host
 files.
 
@@ -24,8 +24,8 @@ brew install nsttt/enclo/enclo
 ```
 
 Installation requires internet access and does not need sudo. Homebrew
-installs the VMM, and the installer downloads the Alpine Linux root filesystem
-and builds the guest image.
+installs the release, which carries the VMM and the Wolfi root image, so
+the first sandbox downloads nothing.
 
   </Tab>
   <Tab label="Linux">
@@ -72,7 +72,7 @@ tests through the enclo tools.
 
 | Property | Value |
 | --- | --- |
-| Type | A microVM running Alpine Linux 3.24.4, matching your host architecture |
+| Type | A microVM running Wolfi Linux with glibc, matching your host architecture. [Sandboxes](./sandboxes#the-image) has what is in it |
 | Size | Defaults to 2 vCPUs, 2048 MiB of memory, and a 64 GiB sparse disk (about 5.5 MB on disk when empty) |
 | Network | Outbound internet access. Connections to loopback, private IP ranges, and the cloud metadata address are blocked |
 | Lifetime | Boots on the first command (about 0.2 s on Apple silicon) and stays running. Shuts down after 15 minutes with no command running, and boots again on the next command |

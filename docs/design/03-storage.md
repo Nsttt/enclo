@@ -12,7 +12,7 @@ flowchart TD
     registry["OCI registry<br/>manifest, config<br/>and layer blobs"]
     blobs["blobs/<br/>addressed by sha256"]
     images["images/<br/>one EROFS root image<br/>per manifest digest"]
-    rel_alpine["Release<br/>Alpine root image, EROFS"]
+    rel_wolfi["Release<br/>Wolfi root image, EROFS"]
     rel_system["Release<br/>system image, EROFS"]
     rel_template["Release<br/>disk template,<br/>compressed ext4"]
     templates["templates/<br/>pre-formatted<br/>empty ext4 disk"]
@@ -31,7 +31,7 @@ flowchart TD
     registry -->|"resolve the tag, pull,<br/>verify each digest"| blobs
     blobs -->|"flatten with mkfs.erofs,<br/>publish by rename"| images
     images -->|"shared by every sandbox<br/>of the image"| vdb
-    rel_alpine -->|"the root image for doctor<br/>and the smoke tests"| vdb
+    rel_wolfi -->|"the default root image,<br/>and doctor's"| vdb
     rel_system -->|"pinned when the sandbox<br/>is created"| vda
     rel_template -->|"unpack on first need"| templates
     templates -->|"clone on create, no mkfs"| upper
@@ -81,7 +81,8 @@ them. A daemon reads them from the release it runs from.
 
 - The system image that holds the agent. A sandbox pins the system image of
   the release it was created with, next to its shim.
-- The [Alpine root image](#the-bundled-alpine-image) that doctor boots.
+- The [Wolfi root image](#the-bundled-wolfi-image) that a new sandbox boots
+  unless it names another image, and that doctor boots.
 - The disk template, which ships compressed. The daemon unpacks it into
   `templates/` the first time it needs it, so that a clone stays on the
   filesystem the sandbox directories are on.
@@ -92,9 +93,12 @@ versioned directory `enclo deploy` installed. The install script of milestone
 release installs through Homebrew. There the daemon copies the files a
 sandbox pins, which are the shim, both libraries and the system image, to
 `~/.enclo/dist/<version>/` on first use, so a later `brew upgrade` cannot
-remove a file that a running sandbox pinned. The Alpine image and the disk
-template are read from Homebrew's copy. No sandbox that lasts depends on
-either. The template is unpacked into the data directory, and doctor's test
+remove a file that a running sandbox pinned. The disk template is read from
+Homebrew's copy. The root image is copied with the rest, since every
+sandbox that names no image boots it. A sandbox boots the root image of the
+release that runs it, not of the one that made it, which is why sandboxes
+made on the Alpine image stop working when the root image becomes Wolfi
+(D40). The template is unpacked into the data directory, and doctor's test
 sandbox ends with the check. [Operations](06-operations.md#install) has the
 install paths.
 
@@ -182,11 +186,15 @@ call after 60 seconds by default. `enclo setup` therefore pulls and builds the
 default image before any harness asks for it, and `enclo deploy` does the same
 on the host it installs to.
 
-### The bundled Alpine image
+### The bundled Wolfi image
 
-A release carries one root image that nobody pulls. Release CI builds it from
-the pinned Alpine minirootfs tarball, the way milestone 0 built its own. That
-one is 5.5 MB.
+A release carries one root image that nobody pulls, and it is the default:
+a sandbox that names no image boots it. It is [Wolfi](https://wolfi.dev),
+built with apko from the packages `guest/wolfi.yaml` lists at the versions
+`guest/wolfi.lock` pins, then packed into EROFS with the settings below.
+With `wolfi-base` and the networking and development packages it holds
+now, it is 57 MiB. Until D40 this image was the Alpine minirootfs, 5.5 MB,
+and it was there only for the checks below.
 
 `enclo doctor` boots it for its test sandbox, and so do the smoke tests at the
 end of `enclo setup` and `enclo deploy`. The system image holds the agent and
@@ -195,8 +203,12 @@ boot nothing until a registry pull had worked. With the bundled image they run
 on a host that has no route to a registry, and they do not wait on the
 flattening question above.
 
-It is there for those checks. It is not a second source of images. A harness
-that asks for a sandbox gets one built from an OCI pull.
+Being the default also means a harness's first sandbox needs no pull, so
+the first tool call does not wait on a registry, and the pull that
+[The first pull](#the-first-pull) plans for the default image is not
+needed. Any other image still comes from an OCI pull.
+[Building from source](../building.md#the-sandbox-image) says how to change
+what it holds.
 
 ### Build settings
 

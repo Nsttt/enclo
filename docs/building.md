@@ -17,7 +17,7 @@ the root of your clone.
 With [Homebrew](https://brew.sh) and Rust from [rustup](https://rustup.rs):
 
 ```
-brew install libkrun libkrunfw erofs-utils e2fsprogs
+brew install libkrun libkrunfw erofs-utils e2fsprogs apko
 rustup target add aarch64-unknown-linux-musl
 make m0
 ```
@@ -34,18 +34,23 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/install-libkrun.sh ~/.local/enclo
 export LIBKRUN_LIB_DIR=~/.local/enclo/lib64
+scripts/install-apko.sh
+export PATH="$HOME/.local/bin:$PATH"
 make m0
 ```
 
 The second and third lines install Rust from rustup, so skip them if you have
-it. The `export` lasts for this shell, and every later build needs it, so add
-it to your shell profile. Fedora and openSUSE need fewer steps, and Debian 12
+it. `install-apko.sh` puts [apko](https://github.com/chainguard-dev/apko),
+which builds the Wolfi root image, in `~/.local/bin`, from the binary its
+project publishes and checked against a pinned checksum. The two `export`
+lines last for this shell, and every later build needs them, so add them to
+your shell profile. Fedora and openSUSE need fewer steps, and Debian 12
 and Ubuntu 22.04 need one more. [Linux in detail](#linux-in-detail) has those.
 
 ## What the build gives you
 
-`make m0` builds the guest images and `enclo-shim`, then boots a sandbox: an
-Alpine guest that runs `uname -a`, writes a file, fetches a public URL and
+`make m0` builds the guest images and `enclo-shim`, then boots a sandbox: a
+Wolfi guest that runs `uname -a`, writes a file, fetches a public URL and
 shuts down. It needs internet access, and it ends with:
 
 ```
@@ -92,6 +97,10 @@ These passed `make m0` and `make test` on 27 November 2026:
 | Debian 12 | arm64, in a container in a VM | `install-libkrun.sh` | `erofs-utils` built from source |
 | Ubuntu 22.04 | arm64, in a container in a VM | `install-libkrun.sh` | `erofs-utils` built from source |
 
+Every row ran before the root image moved from Alpine to Wolfi, so none of
+them has run `install-apko.sh` or built the Wolfi image. The Wolfi build has
+run on macOS arm64 only so far.
+
 x86-64 has run on Debian 13 only, on bare metal. Every arm64 row comes from
 one Ubuntu 24.04 VM under nested virtualization on an Apple Silicon Mac.
 Ubuntu 24.04 is that VM, and the other five ran inside it in containers, as
@@ -119,8 +128,8 @@ sudo dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl      # Fedora
 sudo zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl   # openSUSE
 ```
 
-Run that line first, since it installs curl, then the three Rust lines from
-[On Linux](#on-linux), then `make m0`. Both lines ran on arm64 only, in
+Run that line first, since it installs curl, then the three Rust lines and
+the two apko lines from [On Linux](#on-linux), then `make m0`. Both lines ran on arm64 only, in
 containers as root, so without `sudo`. The `dnf` line pulls about 130
 packages, 633 MiB on a minimal system, because Fedora builds the VMM with GPU
 and sound support. `install-libkrun.sh` is untested on both.
@@ -137,8 +146,9 @@ tar -xzf erofs-utils-1.8.6.tar.gz && cd erofs-utils-1.8.6
 ./autogen.sh && ./configure --prefix=/usr/local --disable-fuse && make && sudo make install
 ```
 
-`zlib1g-dev` is required. Without it `mkfs.erofs` builds and cannot read a
-`.tar.gz`, and the guest build refuses it. `uuid-dev` is optional. If the
+`zlib1g-dev` was required while the root image came from Alpine's
+`.tar.gz`. The Wolfi build and image pulls both give `mkfs.erofs` a plain
+tar, so a build without zlib now works too. `uuid-dev` is optional. If the
 build still calls `mkfs.erofs` too old, its message names the binary it
 found.
 
@@ -150,8 +160,7 @@ it, and minimal and container images do not have it. `make m0` and
 ### Three things to check on Linux
 
 Your user must be able to open `/dev/kvm`, which on most distributions means
-being in the `kvm` group. `erofs-utils` must be 1.7 or newer and built with
-zlib. The build looks for `mkfs.erofs` in `/usr/sbin` and `/sbin` as well as
+being in the `kvm` group. `erofs-utils` must be 1.7 or newer. The build looks for `mkfs.erofs` in `/usr/sbin` and `/sbin` as well as
 on `PATH`, because openSUSE installs it in `/usr/sbin` and keeps that off a
 regular user's `PATH`. And Rust has to come from rustup, because the guest
 agent needs the musl target.
@@ -273,7 +282,7 @@ The version is the workspace's, in `Cargo.toml`. It uploads nothing.
 | `bin/enclo` | The `enclo` command |
 | `libexec/enclo-shim` | The shim, signed ad hoc with the hypervisor entitlement |
 | `lib/libkrun.1.dylib`, `lib/libkrunfw.5.dylib` | The project's own builds of the VMM and the guest kernel library |
-| `share/enclo/system.erofs`, `share/enclo/rootfs.erofs` | The guest agent, and Alpine |
+| `share/enclo/system.erofs`, `share/enclo/rootfs.erofs` | The guest agent, and Wolfi |
 | `share/enclo/sandbox-template.ext4.sparse` | The writable-disk template, packed |
 | `share/enclo/files.sha256` and `.sig` | Every file in the tree, signed |
 | `share/licenses/` | The licences of what is bundled, and where the kernel's source is |
@@ -293,6 +302,56 @@ It needs Rust and the Command Line Tools, nothing from Homebrew, and about
 15 seconds on an M1 Max. On Linux it builds the same libkrun and takes the
 project's prebuilt libkrunfw.
 
+## The sandbox image
+
+Every sandbox boots `rootfs.erofs`, a read-only image of
+[Wolfi](https://wolfi.dev) that `guest/build.sh` builds and a release
+carries. Two files in `guest/` decide what is in it:
+
+| File | What it holds |
+| --- | --- |
+| `guest/wolfi.yaml` | The packages, by name, and Wolfi's repository and signing key. This is the file people edit |
+| `guest/wolfi.lock` | Every package those names pull in, at an exact version, for aarch64 and x86-64. `guest/mkimage.sh lock` writes it |
+
+`guest/mkimage.sh wolfi` builds the root filesystem with
+[apko](https://github.com/chainguard-dev/apko), asking for each locked
+package at its exact version, so a build gives the same packages until the
+lock changes. apko checks every package's signature against Wolfi's key.
+`mkimage.sh rootfs` then packs the tree into EROFS with `mkfs.erofs`, the
+same way as before. The tarball is kept in `guest/out/cache` and built
+again only when the lock changes.
+
+To change what a new sandbox comes with:
+
+```
+$EDITOR guest/wolfi.yaml    # add or remove a package name
+guest/mkimage.sh lock       # resolve the names again, into guest/wolfi.lock
+make install                # build the image and install it
+enclo run "COMMAND THAT USES THE NEW PACKAGE"
+```
+
+Then commit both files. A build refuses a lock made from another version of
+`wolfi.yaml`, so the two cannot drift apart. `apk search NAME` in a sandbox
+finds a package's name, and so does https://github.com/wolfi-dev/os, where
+each package is a YAML recipe. To take Wolfi's newer versions of the same
+packages, run `guest/mkimage.sh lock` with no edit.
+
+The image is shared read-only by every sandbox, so a larger one costs the
+release download and the copy under `~/.enclo/dist`, not each sandbox's
+disk, and it did not change the boot time we measured. `wolfi-base` alone
+was 8 MiB. With the networking and development packages `wolfi.yaml` lists
+now it is 57 MiB, and a sandbox still booted in about 0.2 s on an M4 Max.
+Wolfi's busybox has fewer commands than Alpine's: no `wget`, `ip`, `nc`,
+`nslookup`, `mount` or `fdisk`, among others. `wolfi.yaml` brings the
+networking ones back as their own packages, which is also what the end to
+end tests use.
+
+A sandbox made by an enclo that booted Alpine cannot run commands on this
+image, because its disk holds Alpine's `/bin` and `/lib`, which hide
+Wolfi's. `enclo pull` still copies its files out. D40 in the
+[decision log](design/09-decisions.md) has why the image is Wolfi and how it
+is built.
+
 ## Commands
 
 The pieces of `make m0` and of `make install`, the tests, and the
@@ -305,7 +364,9 @@ measurements:
 | `make cli` | Builds `target/release/enclo`, the `enclo` command |
 | `make install` | Builds the guest images, the shim and the `enclo` command, and installs them under `ENCLO_HOME`. Safe to run again |
 | `make uninstall` | Removes what `make install` wrote and nothing else. Sandboxes stay |
-| `guest/mkimage.sh all MKFS_EROFS MKE2FS DIR` | Downloads the pinned Alpine tarball and leaves `rootfs.erofs` and `sandbox-template.ext4` in `DIR`. `make guest` and the Homebrew install both build those two images with this script |
+| `guest/mkimage.sh lock` | Resolves `guest/wolfi.yaml` with apko and writes `guest/wolfi.lock`. [The sandbox image](#the-sandbox-image) has when to run it |
+| `guest/mkimage.sh wolfi TARBALL` | Builds the Wolfi root filesystem the lock pins, for this machine's architecture, unless `TARBALL` was built from the same lock |
+| `scripts/install-apko.sh [PREFIX]` | Linux only. Installs the pinned apko release in `PREFIX/bin`, `~/.local/bin` by default |
 | `scripts/release.sh` | macOS arm64 only. Builds the self-contained `target/dist/enclo-<version>-darwin-arm64.tar.gz` from a clean tree and prints its SHA-256. [Making a release](#making-a-release) has the rest |
 | `scripts/build-vmm.sh [OUTDIR]` | Builds the release's libkrun and libkrunfw into `guest/out/vmm/<os>-<arch>/lib`, with install names relative to an rpath |
 | `./target/release/enclo-shim run examples/m0/spec.json` | Boots the spec. It needs a writable disk at `guest/out/upper.ext4`, which is a copy of the template |
@@ -359,8 +420,8 @@ crates/
   enclo-net     the userspace network stack
   enclo-proto   the protocol between shim and agent
   enclo-agent   guest init, a static Linux binary
-guest/          builds the guest disk images. `mkimage.sh` is the part a
-                release carries
+guest/          builds the guest disk images. `wolfi.yaml` and `wolfi.lock`
+                say what the root image holds
 examples/       spec files
 scripts/        the installer behind `make install`, the release build,
                 the end to end tests of the command and its MCP server,

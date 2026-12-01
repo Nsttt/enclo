@@ -189,7 +189,7 @@ A release is one self-contained tarball,
 | `libexec/enclo-shim` | The binary both processes of a sandbox run from. On macOS, release CI signs it with the hypervisor entitlement |
 | `lib/` | The project's own builds of the VMM library and the guest kernel library, with the block and network devices and nothing else |
 | The system image | The read-only image that holds the agent, one per release |
-| A small Alpine root image | Doctor and the smoke tests boot it, so neither waits on a registry. The one milestone 0 builds is 5.5 MB. It is not a second source of images for general use |
+| The Wolfi root image | The image every sandbox boots unless it names another, and the one doctor and the smoke tests boot, so none of them waits on a registry. 57 MiB, from the packages `guest/wolfi.lock` pins (D40) |
 | `mkfs.erofs` | Pinned, and built with LZ4 only, since the guest kernel reads nothing else. On Linux it can be a static binary. On macOS it links lz4 statically and the system library dynamically, because Apple does not support static binaries |
 | A writable-disk template | One pre-formatted ext4 disk, compressed |
 
@@ -355,7 +355,7 @@ compromised release host, since the script came from the same place.
 
 `enclo setup` is the second and last command of a local install.
 
-1. It runs the doctor checks. They boot the bundled Alpine image, so they
+1. It runs the doctor checks. They boot the bundled Wolfi image, so they
    need no registry.
 2. It creates `~/.enclo` with mode 0700.
 3. It starts the per-user daemon, the way any client does. On the first
@@ -466,7 +466,7 @@ Each step prints one line.
    `/run/enclo/enclod.sock`, mode 0660, group `enclo`. No TCP port opens and
    no firewall rule changes.
 6. **Gate.** It runs `enclo doctor` on the host, which boots the bundled
-   Alpine image. A non-zero exit stops the deploy and shows the report.
+   Wolfi image. A non-zero exit stops the deploy and shows the report.
 7. **Credential.** It generates `~/.enclo/keys/<name>` on your machine, an
    ed25519 key with mode 0600 and no passphrase, and appends one line to the
    login user's `~/.ssh/authorized_keys` on the host. `--no-key` skips this
@@ -961,7 +961,7 @@ On every machine:
 - The data directory is writable, supports sparse files, and whether clones
   work.
 - The guest kernel has the features the system image needs.
-- A test sandbox boots from the bundled Alpine image, resolves a name,
+- A test sandbox boots from the bundled Wolfi image, resolves a name,
   reaches a public address, and is refused a private one. On a laptop the
   refused addresses are `127.0.0.1`, the machine's own LAN address and the
   default gateway. On a deployed host they include the host's own public

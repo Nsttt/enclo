@@ -17,7 +17,7 @@ come back to it when an agent hits a sandbox limit. (Confirmed 2026-11-29.)
 ## Product Purpose
 
 Enclo gives an agent harness sandboxes on the user's own machine: each one a
-microVM running Alpine Linux, reached through an MCP server that
+microVM running Wolfi Linux, reached through an MCP server that
 `enclo setup` registers with the harness. Success is a user who installs it,
 runs one setup command, starts a new session, and has an agent that uses
 sandboxes without further thought.
@@ -48,10 +48,12 @@ with no directory shared and no daemon, is the supporting fact.
 - Default size 2 vCPUs, 2048 MiB, a 64 GiB sparse disk.
 - Internet access; loopback, private ranges and the cloud metadata address
   refused. No directory of the user's machine is shared.
-- No Docker inside a sandbox, Alpine only, musl.
+- No Docker inside a sandbox. Wolfi by default, with glibc, `apk` and a
+  pinned set of networking and development tools; any public OCI image on
+  request.
 - Version 0.2.0 has run only on macOS arm64; its Linux host code is compiled
   and not yet run. Linux x86-64 has not run the `enclo` command.
-- A daemon, OCI images and remote deploy are designed and not built.
+- The daemon, OCI images and remote deploy are built.
 
 ## Brand Commitments
 

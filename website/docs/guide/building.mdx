@@ -33,12 +33,15 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 rustup target add "$(uname -m)-unknown-linux-musl"
 scripts/install-libkrun.sh ~/.local/enclo
 export LIBKRUN_LIB_DIR=~/.local/enclo/lib64
+scripts/install-apko.sh
+export PATH="$HOME/.local/bin:$PATH"
 make install
 ```
 
 Skip the second and third lines if you already have Rust installed via rustup.
-The `export` line applies only to the current shell, and subsequent builds
-require it, so add it to your shell profile.
+`install-apko.sh` installs apko, which builds the Wolfi root image. The
+`export` lines apply only to the current shell, and subsequent builds
+require them, so add them to your shell profile.
 
   </Tab>
   <Tab label="Fedora and openSUSE">
@@ -52,10 +55,13 @@ sudo zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl   # openSU
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/install-apko.sh
+export PATH="$HOME/.local/bin:$PATH"
 make install
 ```
 
-Both commands have only been run on arm64 inside containers as root.
+Both commands have only been run on arm64 inside containers as root, and
+before the image needed apko.
 
   </Tab>
   <Tab label="macOS">
@@ -63,7 +69,7 @@ Both commands have only been run on arm64 inside containers as root.
 With [Homebrew](https://brew.sh) and Rust from [rustup](https://rustup.rs):
 
 ```sh
-brew install libkrun libkrunfw erofs-utils e2fsprogs
+brew install libkrun libkrunfw erofs-utils e2fsprogs apko
 rustup target add aarch64-unknown-linux-musl
 make install
 ```
@@ -84,7 +90,7 @@ boots a single sandbox to verify the boot path, ending with
 
 - Your user must be able to open `/dev/kvm`, which on most distributions
   means being in the `kvm` group.
-- `erofs-utils` must be version 1.7 or newer and built with zlib support.
+- `erofs-utils` must be version 1.7 or newer.
   Debian 12 and Ubuntu 22.04 ship older versions that must be built from
   source.
 - Rust must be installed via rustup so you can add the musl target required by

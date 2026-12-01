@@ -131,7 +131,7 @@ const PARTS = [
   {
     qty: '1×',
     name: 'microVM per sandbox',
-    what: 'Alpine Linux 3.24 with root and internet access. Boots in about 0.2 s on Apple silicon.',
+    what: 'Wolfi Linux with glibc, git and curl, root and internet access. Boots in about 0.2 s on Apple silicon.',
     Icon: PartVm,
   },
   {
