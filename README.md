@@ -228,15 +228,22 @@ commands and records their results, and the VM stays up until it is stopped
 or has had nothing to do for its idle timeout. On an Apple M1 Max a cold
 command takes about 0.25 s with the boot, and a warm one about 5 ms. Moving
 a 70 MiB file in takes about 0.3 s. `enclo mcp` is an MCP server on stdio
-that does the same for a harness. There is no daemon: each sandbox that is
-up has its own supervisor, and nothing runs for a sandbox that is down.
+that does the same for a harness.
+
+Both talk to a daemon of your own, on a socket in `~/.enclo` that only your
+user can open. The first command starts it, and it exits after ten minutes
+with nothing to do. It keeps track of the sandboxes, removes an unnamed one
+a day after it was made, and refuses to boot more than the machine has
+memory for. Killing it interrupts nothing: each sandbox that is up has its
+own supervisor, and the next command starts a daemon that finds it.
+`enclo status` says whether the daemon runs, `enclo node` what the machine
+has and holds, and `enclo uninstall` takes everything off again.
 
 ## Where this is going
 
 This is an interim shape. The [design documents](docs/design/README.md)
-describe a daemon, images from OCI registries and deploy to a remote
-machine, and none of that is built. Sandboxes that stay up are built,
-without the daemon. The
+describe images from OCI registries, network policies and deploy to a
+remote machine, and none of that is built. The daemon and its API are. The
 [roadmap](docs/design/08-roadmap.md) says what comes first.
 
 ## Development

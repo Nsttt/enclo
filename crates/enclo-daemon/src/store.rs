@@ -152,6 +152,14 @@ impl State {
     }
 }
 
+/// A sandbox's state for a table: `running (2)` for one with two commands.
+pub fn state_word(state: State, commands: usize) -> String {
+    match state {
+        State::Running if commands > 0 => format!("running ({commands})"),
+        other => other.as_str().to_owned(),
+    }
+}
+
 /// One row of `enclo ls`.
 #[derive(Clone, Debug, Serialize)]
 pub struct Info {
@@ -833,7 +841,9 @@ pub struct PruneOptions {
     /// requirement.
     pub older_than_days: u64,
     /// Remove only sandboxes with one of these labels.
-    pub labels: Vec<&'static str>,
+    pub labels: Vec<String>,
+    /// Never remove these, as if each were `current`.
+    pub keep: Vec<SandboxId>,
     pub dry_run: bool,
     /// Remove at most this many.
     pub limit: Option<usize>,
@@ -864,13 +874,13 @@ pub fn prune_candidates(
             continue;
         };
         let label = info.meta.label.as_deref();
-        let why = if !label.is_some_and(|l| opts.labels.contains(&l)) {
+        let why = if !label.is_some_and(|l| opts.labels.iter().any(|x| x == l)) {
             Some("it was not made by a tool for one use")
         } else if info.meta.name.is_some() {
             Some("it has a name")
         } else if base == Some(&id) {
             Some("it is the session base")
-        } else if info.current {
+        } else if info.current || opts.keep.contains(&id) {
             Some("it is the current sandbox")
         } else if info.state != State::Stopped {
             Some("it is running")
@@ -1318,7 +1328,8 @@ mod tests {
         let base = SandboxId::parse("sb_aaaaaaad").unwrap();
         let opts = PruneOptions {
             older_than_days: 14,
-            labels: PRUNABLE_LABELS.to_vec(),
+            labels: PRUNABLE_LABELS.map(str::to_owned).to_vec(),
+            keep: Vec::new(),
             dry_run: false,
             limit: None,
         };
@@ -1339,7 +1350,8 @@ mod tests {
         );
         // Only the MCP server's, as its start-up prune asks.
         let mcp_only = PruneOptions {
-            labels: vec!["mcp"],
+            labels: vec!["mcp".to_owned()],
+            keep: Vec::new(),
             ..opts.clone()
         };
         assert_eq!(

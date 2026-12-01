@@ -204,6 +204,12 @@ impl SandboxPaths {
 
     /// The supervisor's run directory: its sockets, its state files, the
     /// console log.
+    /// When the sandbox's time to live runs out, in Unix seconds, written
+    /// by the daemon and read when its VM boots. Absent for none.
+    pub fn expires(&self) -> PathBuf {
+        self.dir.join("expires")
+    }
+
     pub fn run_dir(&self) -> PathBuf {
         self.dir.join("run")
     }

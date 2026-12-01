@@ -59,7 +59,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::tools::{self, Backend, Local, Tools};
+use crate::api::Api;
+use crate::tools::{self, Backend, Tools};
 
 /// The protocol revisions this server speaks, newest first. They differ in
 /// parts it does not have, so one implementation serves all three.
@@ -104,7 +105,7 @@ exits: `enclo ls` lists them and `enclo rm` removes them.
 ";
 
 /// What the model is told about this server before it uses a tool.
-pub(crate) const INSTRUCTIONS: &str = "\
+pub const INSTRUCTIONS: &str = "\
 enclo runs commands in sandboxes. A sandbox is an Alpine Linux microVM with its own disk. It \
 has internet access, and no access to the user's machine, its files or private networks, so it \
 is a safe place to run code you do not trust yet. Commands run as root. A sandbox stays up \
@@ -814,7 +815,14 @@ pub fn run(args: &[String]) -> ExitCode {
              harness: `enclo setup` registers it, and `enclo mcp --help` says more."
         );
     }
-    let server = Arc::new(Server::new(Local, tools::RUN_WAIT));
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(err) => {
+            eprintln!("enclo mcp: cannot find its own program, to start the daemon: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let server = Arc::new(Server::new(Api::new(program), tools::RUN_WAIT));
     match serve(server, io::stdin().lock(), output) {
         Ok(()) => ExitCode::SUCCESS,
         // The client went away without closing stdin first. Not an error.

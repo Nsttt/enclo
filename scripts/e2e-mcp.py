@@ -375,6 +375,15 @@ def main():
             if os.path.isdir(os.path.join(each, "sandboxes")):
                 subprocess.run([built, "stop", "--all", "--grace", "0"],
                                env={**env, "ENCLO_HOME": each}, capture_output=True, check=False)
+        # Each home's daemon, which the servers started, is asked to exit.
+        subprocess.run(["pkill", "-TERM", "-f", "enclo daemon --home " + tmp + "/"],
+                       capture_output=True, check=False)
+        for _ in range(100):
+            daemons = subprocess.run(["pgrep", "-f", "enclo daemon --home " + tmp + "/"],
+                                     capture_output=True, text=True).stdout
+            if not daemons.strip():
+                break
+            time.sleep(0.1)
         time.sleep(0.5)
         left = subprocess.run(["pgrep", "-fl", tmp + "/"], capture_output=True, text=True).stdout
         check("no process names the temporary directory", left.strip() == "", left)
@@ -491,6 +500,26 @@ def run_checks(tmp, home, enclo, env, start):
           helped.returncode == 0 and "JSON-RPC" in helped.stdout, helped.stdout + helped.stderr)
     same("mcp with an argument is a usage error",
          subprocess.run([enclo, "mcp", "now"], env=env, capture_output=True).returncode, 2)
+
+    print("==> the daemon")
+    # The commands above started this home's daemon. Without one, a new
+    # server answers initialize and tools/list and starts none, and its
+    # first tool call starts it.
+    pattern = f"enclo daemon --home {home}$"
+    daemons = lambda: subprocess.run(["pgrep", "-f", pattern],
+                                     capture_output=True, text=True).stdout.split()
+    subprocess.run(["pkill", "-TERM", "-f", pattern], capture_output=True, check=False)
+    for _ in range(100):
+        if not daemons():
+            break
+        time.sleep(0.1)
+    check("the daemon of the commands above exits when asked", not daemons())
+    quiet = start()
+    quiet.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
+    quiet.request("tools/list")
+    check("initialize and tools/list start no daemon", not daemons())
+    holds("the first tool call works", quiet.text("list", {}), r"sandbox")
+    check("and has started the daemon", len(daemons()) == 1)
 
     print("==> the protocol")
     server = start()

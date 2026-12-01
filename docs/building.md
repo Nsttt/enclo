@@ -223,8 +223,10 @@ other exit statuses.
 
 ## The spec file
 
-You write the spec by hand for milestone 0, and the `enclo` command writes
-one for every command it runs. The daemon will write it when there is one.
+You write the spec by hand for milestone 0, and the daemon writes one
+whenever it boots a sandbox. Its `serve` table, for a supervisor that stays
+up, also carries `expires_at_unix` for a sandbox with a time to live: the
+supervisor stops the VM then, with or without a daemon.
 
 | Field | Meaning | Default |
 | --- | --- | --- |

@@ -1230,6 +1230,7 @@ fn serve_in(
         Arc::new(Instant::now),
         Box::new(move || free_space(&space_of).or_else(|_| free_space(&space_fallback))),
     );
+    jobs.set_deadline(serve_spec.expires_at_unix);
 
     // Whatever goes wrong from here to the agent's ready is a boot that
     // failed, and ends the way every failed boot does: the waiters told,

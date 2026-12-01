@@ -9,10 +9,11 @@ deployed host the `enclod` systemd unit serves it. Both are the daemon role of
 the one `enclo` binary. What differs is who is let in and what carries the
 bytes, and [Authentication](#authentication) covers both.
 
-None of it is built as described. There is no daemon and no API. An interim
-`enclo` command and MCP server exist without them, and [Clients](#clients)
-says how they differ from this design. Each part below names the milestone
-it arrives in.
+Part of it is built. The per-user daemon serves `/v1` on its socket, with
+the sandboxes, exec, files, logs and node routes of milestone 1, and the
+`enclo` command and `enclo mcp` are its clients. [What is built](#what-is-built)
+says where it differs from this document. Each part below names the
+milestone it arrives in.
 
 ## Resources
 
@@ -536,16 +537,12 @@ The CLI, the MCP server, and the daemon are one `enclo` binary. They find the
 daemon the same way, so a harness, a person at a terminal, and a script all
 talk to the same sandboxes.
 
-The `enclo` command that exists today is an interim one and differs from
-this section. No API and no daemon stand behind it. A sandbox is a disk
-under `~/.enclo`, and each command boots a VM on it, runs and shuts the VM
-down, so no process outlives a command. Its MCP `run` tool already has the
-bounded wait and the exec ID described under [MCP server](#mcp-server). It
-has a seventh tool, stop, which ends a running command. `enclo new` and
-`enclo exec` are names this design does not have, and its `enclo run` takes
-a command and no image, because the guest is always Alpine. D32 in the
-decision log has the reasons, and the
-[roadmap](08-roadmap.md#the-interim-command) says what was checked.
+The `enclo` command keeps the terminal commands of the interim one, D32
+and D34 in the decision log, and they now go through the daemon. `enclo
+new` and `enclo exec` are names this design does not have, and `enclo run`
+takes a command and no image, because the guest is always Alpine. The MCP
+server keeps its nine tools. [What is built](#what-is-built) lists the
+rest.
 
 ### Contexts and endpoint resolution
 
@@ -766,6 +763,47 @@ Until the SDKs exist, a program has three options. `enclo run --json` and
 `curl --unix-socket ~/.enclo/run/enclod.sock http://enclo/v1/sandboxes`. An
 agent SDK that accepts a stdio MCP server as a command and arguments takes
 the entry that `enclo setup --print` prints.
+
+### What is built
+
+The daemon of D24 and its clients, D35 in the decision log, on macOS arm64.
+Where they differ from the sections above:
+
+- **Routes.** Beyond the list under [API shape](#api-shape): `POST
+  /v1/sandboxes/prune`, `POST /v1/node/exit`, which a newer client sends
+  to an older daemon, and `GET .../execs`. Snapshots, ports, events,
+  images, templates, volumes, secrets, policies and usage are not served.
+  `crates/enclo-api/openapi.json` is the generated document, and a test
+  fails when it is stale.
+- **Create.** It boots and waits as described, unless `?start=false`, which
+  `enclo new` and the MCP `create` tool send: their sandboxes boot on the
+  first command, as the interim command's did. `image` takes only the
+  bundled Alpine root, `network.policy` only `public` and `none`, and
+  `disk_mib` only the one size, 64 GiB. `secrets` and `volumes` must be
+  empty. `from` copies another sandbox's disk, which the design does
+  through snapshots. Each of these refuses with `not_supported`, and so
+  does any field the daemon does not know.
+- **Time to live.** A sandbox with no name gets 24 hours unless it asks,
+  and one with a name gets none unless it asks. There is no project
+  default and no ceiling, and the config file has no key for either.
+- **Exec output** does not wrap. Each stream keeps the first 16 MiB the
+  process wrote and counts the rest, so there is no gap marker. `ends=true`
+  keeps the start and the end of a long stretch, and `until_exit=true`
+  holds the request for the process's end and not for its next bytes.
+- **IDs** are the interim command's: `sb_` and eight characters, and an
+  exec's id is its number in the sandbox. Idempotency keys and pagination
+  are not built.
+- **Versions.** A client newer than the daemon replaces it. A client older
+  than the daemon uses it as it is, which answers the question the
+  [roadmap](08-roadmap.md#open-questions) had listed.
+- **Clients.** `enclo status`, `enclo node` and `enclo uninstall` exist.
+  Contexts, `enclo use`, `enclo deploy` and `enclo dial-stdio` do not, so
+  the endpoint is always the per-user socket. `enclo setup` does not pull
+  an image, since there is one, bundled. `enclo uninstall` takes the
+  harness entries out only for the default home, and refuses a home that
+  holds anything enclo did not make.
+- **Not run.** The peer check against a second user, the `host_restarted`
+  path on a real reboot, and any of it on Linux.
 
 ### Web console
 

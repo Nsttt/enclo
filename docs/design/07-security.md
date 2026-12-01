@@ -656,10 +656,12 @@ can run today. So these gaps are open now, and not in a later milestone.
 - **The unconfined shim on macOS is in use.** The interim command boots the
   milestone 0 shim as the user with no profile. A guest escape on macOS
   lands in the user's account, and a harness can run code there today.
-- **Nothing checks the caller.** There is no daemon and no API socket, so
-  not even a peer's user ID is checked. Every process of the user can run
-  `enclo` against any sandbox. It protects the machine from code in a
-  sandbox, not from the harness.
+- **The caller is checked by user ID only.** The daemon of D35 accepts a
+  connection to its socket only from its own user, and a sandbox's
+  supervisor does the same on its control socket. Every process of that
+  user can still run `enclo` against any sandbox. It protects the machine
+  from code in a sandbox, not from the harness. No test has connected as a
+  second user.
 - **One egress mode.** A sandbox has milestone 0's `public` mode, which
   refuses loopback, private ranges and the cloud metadata address, or it has
   no network device. There is no floor computed from the host's interfaces

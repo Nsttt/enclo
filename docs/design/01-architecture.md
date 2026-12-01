@@ -23,11 +23,12 @@ hypervisor entitlement. `enclo` does not link the VMM, so a broken VMM
 install cannot stop the CLI from starting and saying what is wrong. The
 library boundary is `enclo-vmm`, the only crate that links the VMM.
 
-Of the three programs, milestone 0 built `enclo-shim` and `enclo-agent` as a
-spike. An interim `enclo` binary exists too, with a CLI and an MCP server
-and no daemon. It boots a VM for each command and is not the binary this
-document describes. The [roadmap](08-roadmap.md#the-interim-command) has
-what it does.
+Milestone 0 built `enclo-shim` and `enclo-agent` as a spike. The `enclo`
+binary now holds the three roles on macOS arm64: the per-user daemon, and
+the CLI and MCP server as its clients. Its sandboxes are still those of the
+interim command, D34 in the [decision log](09-decisions.md), a directory
+and a supervisor each, and D35 says how the daemon came to drive them. The
+[roadmap](08-roadmap.md#the-interim-command) has what came before.
 
 A **context** is a named place where sandboxes run. `local` is the user's own
 machine and is the default. The other kind is a deployed host, a Linux
@@ -232,6 +233,11 @@ confinement.
 | Client to daemon | HTTP on a Unix socket, reached directly or through SSH. HTTPS on TCP when a listener is configured, from milestone 3. WebSocket for streams from milestone 2 | JSON, described by OpenAPI 3.1 | Public, versioned under `/v1` |
 | Daemon to shim | Unix socket in the sandbox directory, held by the supervisor | Length-prefixed protobuf | Private, daemon supports the current and previous version |
 | Shim to agent | virtio-vsock, mapped by the VMM to a Unix socket the supervisor listens on | Length-prefixed protobuf, multiplexed streams | Private, capability negotiation at connect |
+
+Daemon to shim is built, as the control socket of D34: frames of one JSON
+object or raw bytes, defined in `enclo-ctl`, not protobuf. Its `status` and
+`shutdown` requests are frozen, so a newer daemon still stops a supervisor
+an older one started.
 
 The public API is JSON because operators debug with `curl` and because SDK
 generators handle OpenAPI well. The two private links use protobuf because both
@@ -484,8 +490,13 @@ WebSocket stream of milestone 2. A harness can skip the create call, because
 ```
 crates/
   enclo-api       request and response types, generated OpenAPI, client connector
-  enclo-daemon    the daemon role, enclod, as a library
+  enclo-daemon    the daemon role, enclod, as a library, and the sandboxes
+                  of one machine it runs: their directories, supervisors,
+                  execs and file transfers
   enclo-store     SQLite schema, migrations, queries
+  enclo-ctl       the control protocol between a client of a sandbox and
+                  its supervisor
+  enclo-tar       tar streams, and the extractor that trusts nothing in them
   enclo-shim      the per-sandbox supervisor and VM process, its own binary
   enclo-vmm       the only crate that links the VMM
   enclo-net       network stack, policy engine, DNS gateway, TLS proxy
@@ -505,11 +516,19 @@ scripts/          exit tests and benchmarks
 docs/
 ```
 
-After milestone 0 the workspace holds `enclo-shim`, `enclo-vmm`, `enclo-net`,
-`enclo-proto`, and `enclo-agent`. The others arrive with the milestone that
-needs them. Each of the five says in its top-level comment what the spike
-left out. `enclo-cli` is there already as the interim command of D32. It
-holds the CLI and the MCP server in one crate and talks to no daemon.
+After milestone 0 the workspace held `enclo-shim`, `enclo-vmm`, `enclo-net`,
+`enclo-proto`, and `enclo-agent`. Each of the five says in its top-level
+comment what the spike left out. The interim command of D32 and D34 added
+`enclo-cli`, `enclo-ctl` and `enclo-tar`. The others arrive with the
+milestone that needs them.
+
+The code that runs a sandbox on this machine was written for the interim
+command, inside `enclo-cli`: the sandbox directories, booting and stopping a
+supervisor, execs and their output, tar in and out. The daemon runs
+sandboxes the same way, so that code moved into `enclo-daemon` as it was,
+one module per file, and the MCP server moved into `enclo-mcp`. A separate
+crate for it alone would have been a seventh crate in the one binary with
+no user but the daemon.
 
 `enclo-cli`, `enclo-daemon`, `enclo-mcp`, `enclo-api`, `enclo-store` and
 `enclo-image` link into the one `enclo` binary. A client that starts the

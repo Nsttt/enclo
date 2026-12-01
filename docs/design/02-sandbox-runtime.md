@@ -150,10 +150,15 @@ shim that is gone is `failed` unless the supervisor said the guest was
 stopping, over the control socket or in `report.json`. The report is for the
 case where no daemon was running when the sandbox ended.
 
-There is no daemon yet. `enclo-shim run` plays that part for one-shot runs,
-and `enclo-shim serve` for a sandbox that stays up: each starts
-`enclo-shim vm` as a child and writes the report or `run/last.json` itself,
-so a result is recorded however the child ends.
+`enclo-shim run` plays that part for one-shot runs, and `enclo-shim serve`
+for a sandbox that stays up: each starts `enclo-shim vm` as a child and
+writes the report or `run/last.json` itself, so a result is recorded however
+the child ends. The daemon of D35 reads `run/last.json`. A row that should
+have a VM and has none becomes `stopped` with the reason there for a stop
+that was asked for, an idle timeout, a time to live or a shutdown from
+inside, and `failed` for `vm_died`, `boot_failed` and `lost`. With no
+`last.json` written since the row last changed, it becomes `failed` with
+`host_restarted` when the host booted since, and `shim_exited` when not.
 
 The console log deserves the same suspicion. In milestone 0 the VMM writes it
 straight from the guest's console with no limit, so a guest can make it as
@@ -489,6 +494,15 @@ Rules that keep this honest:
 - An ephemeral sandbox skips `stopped` and goes straight to `removing`.
 - Pause needs the VMM's builder API, which is on its main branch and not in
   1.19. Until we pin a release that has it, the API returns `not_supported`.
+
+As built, D35, the states a client sees are `creating`, `starting`,
+`running`, `stopping`, `stopped`, `failed`, `removing` and `busy`, which is
+a disk held by a copy or a removal. What runs wins over the row: a
+supervisor that is up makes a sandbox `running` whatever the row said, and
+the reconciler brings the row in line within five seconds. `paused` and
+`removed` do not occur, since a removed sandbox's row is deleted at once,
+with an event. A command sent to a `stopped` or `failed` sandbox boots it,
+as the interim command did, after admission.
 
 ## Resources
 

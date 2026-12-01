@@ -63,6 +63,9 @@ impl Timer {
     /// moment.
     pub fn tick(&mut self, now: Instant, wall: SystemTime) {
         self.ticks += 1;
+        if self.jobs.deadline_check(wall) {
+            say!("enclo-shim: the sandbox's time to live ran out, so the VM is stopped");
+        }
         self.jobs.idle_check(now);
         self.jobs.freeze_check(now);
 

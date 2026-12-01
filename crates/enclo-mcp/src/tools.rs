@@ -28,8 +28,8 @@
 //! means its own.
 //!
 //! Everything a tool needs from the machine goes through [`Backend`], so the
-//! tests run every tool against a stand-in and boot nothing. [`Local`] is
-//! the real one.
+//! tests run every tool against a stand-in and boot nothing. The real one
+//! is `api::Api`, the daemon's `/v1`.
 //!
 //! What this file leaves out: the JSON-RPC around a tool call, which is
 //! `mcp.rs`, and any cleaning up. Sandboxes outlive the server on purpose,
@@ -48,16 +48,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::cli::{human_bytes, state_word};
 use crate::error::{Code, code_of, coded, is_retry};
 use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Offsets, Progress, Request, Status};
-use crate::home::{Dist, Home};
+use crate::home::Home;
 use crate::id::{Name, SandboxId};
 use crate::output::{Window, cap_middle};
 use crate::push::{PushOptions, PushSummary};
-use crate::store::{self, CreateOptions, Info, Meta};
+use crate::store::{self, CreateOptions, Info, Meta, state_word};
 use crate::transfer;
-use crate::vm::{self, Stopped};
+use crate::units::human_bytes;
+use crate::vm::Stopped;
 
 /// How long one call waits for a command. Codex ends a tool call after 60
 /// seconds, so this leaves room for the boot and the answer.
@@ -72,7 +72,7 @@ const OUTPUT_CAP: usize = 30_000;
 /// How much of a failed transfer's error output is passed on.
 const ERROR_CAP: usize = 2_000;
 /// The label of a sandbox this server made, kept in its `meta.json`.
-const LABEL: &str = "mcp";
+pub(crate) const LABEL: &str = "mcp";
 /// How long a call whose sandbox asked it to come back waits before it
 /// does: a sandbox that is shutting down, or that is being copied.
 const BUSY_PAUSE: Duration = Duration::from_millis(50);
@@ -147,195 +147,46 @@ pub trait Backend: Send + Sync {
         options: &PushOptions,
         deadline: Instant,
     ) -> Result<PushJob>;
+    /// Writes one file and returns its size after the write. `None` means
+    /// this backend has no way of its own, and the tools write it with the
+    /// commands of `transfer.rs`.
+    fn write_file(&self, _id: &SandboxId, _path: &str, _content: &[u8]) -> Option<Result<u64>> {
+        None
+    }
+    /// Reads the first `max_bytes` of one file, with `None` as for
+    /// [`Backend::write_file`].
+    fn read_file(
+        &self,
+        _id: &SandboxId,
+        _path: &str,
+        _max_bytes: u64,
+    ) -> Option<Result<transfer::FileContent>> {
+        None
+    }
 }
 
-/// The sandboxes of this machine, under `ENCLO_HOME`.
-///
-/// It holds nothing. The home and the dist are looked up on every call, which
-/// costs a few `stat` calls, so the server starts on a machine with no
-/// install and works as soon as there is one.
-pub struct Local;
-
-impl Local {
-    fn home() -> Result<Home> {
-        Home::from_env()
-    }
-}
-
-impl Backend for Local {
-    fn create(&self, options: &CreateOptions) -> Result<Meta> {
-        let home = Local::home()?;
-        let dist = Dist::find(&home)?;
-        store::create(&home, &dist, options)
-    }
-
-    fn resolve_name(&self, name: &Name) -> Result<Option<SandboxId>> {
-        store::named(&Local::home()?, name)
-    }
-
-    fn session_options(&self) -> Result<CreateOptions> {
-        let home = Local::home()?;
-        let config = crate::config::load(&home)?;
-        let from = match &config.base {
-            None => None,
-            Some(base) => Some(store::resolve(&home, base).map_err(|_| {
-                coded(
-                    Code::NotFound,
-                    format!(
-                        "the session base {base:?}, which {} names, does not exist. Make it again, \
-                         or remove the setting with `enclo config unset {}`",
-                        crate::config::BASE,
-                        crate::config::BASE
-                    ),
-                )
-            })?),
-        };
-        let (cpus, memory_mib) = store::sizes_set(&home)?;
-        Ok(CreateOptions {
-            cpus,
-            memory_mib,
-            from,
-            label: Some(LABEL.to_owned()),
-            ..CreateOptions::default()
-        })
-    }
-
-    fn prune(&self) -> Result<()> {
-        let home = Local::home()?;
-        // A machine where enclo was never used has nothing to prune, and
-        // is not made to have a home by this.
-        if !home.sandboxes().is_dir() {
-            return Ok(());
-        }
-        let days = match crate::config::load(&home)?.prune_days {
-            Some(0) => return Ok(()),
-            Some(days) => days,
-            None => crate::config::DEFAULT_PRUNE_DAYS,
-        };
-        store::prune(
-            &home,
-            &store::PruneOptions {
-                older_than_days: days,
-                labels: vec![LABEL],
-                dry_run: false,
-                limit: Some(20),
-            },
-        )
-        .map(|_| ())
-    }
-
-    fn exists(&self, id: &SandboxId) -> Result<bool> {
-        Ok(Local::home()?.sandbox(id).meta().is_file())
-    }
-
-    fn limits(&self) -> Limits {
-        let (max_cpus, max_memory_mib) = (store::max_cpus(), store::max_memory_mib());
-        // Read without creating the home: `tools/list` comes before any
-        // install, and a missing home is the defaults.
-        let home = Local::home().ok();
-        Limits {
-            max_cpus,
-            max_memory_mib,
-            // What `store::create` will use, so the schema states the size a
-            // sandbox really gets when ENCLO_CPUS or ENCLO_MEMORY_MIB is
-            // set. A value it would refuse cannot be shown as a default, so
-            // the schema falls back and `create` is the one to say why.
-            default_cpus: home
-                .as_ref()
-                .and_then(|home| store::default_cpus(home).ok())
-                .unwrap_or(store::DEFAULT_CPUS.min(max_cpus)),
-            default_memory_mib: home
-                .as_ref()
-                .and_then(|home| store::default_memory_mib(home).ok())
-                .unwrap_or(store::DEFAULT_MEMORY_MIB.min(max_memory_mib)),
-        }
-    }
-
-    fn list(&self) -> Result<Vec<Info>> {
-        store::list(&Local::home()?)
-    }
-
-    fn remove(&self, id: &SandboxId, force: bool) -> Result<()> {
-        store::remove(&Local::home()?, id, force)
-    }
-
-    fn start(&self, id: &SandboxId, request: &Request, deadline: Instant) -> Result<u64> {
-        let home = Local::home()?;
-        let dist = Dist::find(&home)?;
-        exec::start_by(&home, &dist, id, request, deadline)
-    }
-
-    fn wait(
-        &self,
-        id: &SandboxId,
-        exec: u64,
-        from: Offsets,
-        deadline: Instant,
-        max_bytes: usize,
-    ) -> Result<Progress> {
-        exec::wait_with_output(&Local::home()?, id, exec, from, deadline, max_bytes)
-    }
-
-    fn kill(&self, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>> {
-        exec::kill(&Local::home()?, id, exec)
-    }
-
-    fn push(
-        &self,
-        id: &SandboxId,
-        dir: &Path,
-        dest: Option<&str>,
-        options: &PushOptions,
-        deadline: Instant,
-    ) -> Result<PushJob> {
-        let home = Local::home()?;
-        let dist = Dist::find(&home)?;
-        let (started_tx, started) = mpsc::channel();
-        let (done_tx, done) = mpsc::channel();
-        let (id, dir, dest, options) = (
-            id.clone(),
-            dir.to_owned(),
-            dest.map(str::to_owned),
-            options.clone(),
-        );
-        thread::Builder::new()
-            .name("push".to_owned())
-            .spawn(move || {
-                let mut began = false;
-                let pushed = crate::push::push(
-                    &home,
-                    &dist,
-                    &id,
-                    &dir,
-                    dest.as_deref(),
-                    &options,
-                    deadline,
-                    &mut |exec| {
-                        began = true;
-                        let _ = started_tx.send(Ok(exec));
-                    },
-                );
-                match pushed {
-                    // Failed before it had a number: the caller is still
-                    // waiting for one.
-                    Err(err) if !began => {
-                        let _ = started_tx.send(Err(err));
-                    }
-                    pushed => {
-                        let _ = done_tx.send(pushed);
-                    }
-                }
-            })
-            .map_err(|e| anyhow!("starting the push: {e}"))?;
-        match started.recv() {
-            Ok(Ok(exec)) => Ok(PushJob { exec, done }),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(anyhow!("the push ended before it started")),
-        }
-    }
-
-    fn shutdown(&self, id: &SandboxId) -> Result<Stopped> {
-        vm::shutdown(&Local::home()?, id, 5000, enclo_ctl::Reason::Stop)
+/// The largest sandbox the machine takes, and the size of one that asks for
+/// none. Reads the machine and the config file and nothing else:
+/// `tools/list` asks for it before anything is installed or running.
+pub fn machine_limits() -> Limits {
+    let (max_cpus, max_memory_mib) = (store::max_cpus(), store::max_memory_mib());
+    // Read without creating the home: a missing home is the defaults.
+    let home = Home::from_env().ok();
+    Limits {
+        max_cpus,
+        max_memory_mib,
+        // What a create will use, so the schema states the size a sandbox
+        // really gets when ENCLO_CPUS or ENCLO_MEMORY_MIB is set. A value it
+        // would refuse cannot be shown as a default, so the schema falls
+        // back and `create` is the one to say why.
+        default_cpus: home
+            .as_ref()
+            .and_then(|home| store::default_cpus(home).ok())
+            .unwrap_or(store::DEFAULT_CPUS.min(max_cpus)),
+        default_memory_mib: home
+            .as_ref()
+            .and_then(|home| store::default_memory_mib(home).ok())
+            .unwrap_or(store::DEFAULT_MEMORY_MIB.min(max_memory_mib)),
     }
 }
 
@@ -1132,6 +983,12 @@ impl<B: Backend> Tools<B> {
         let request = transfer::write_request(path, content.as_bytes())?;
 
         let (id, note) = self.target(args.text("sandbox")?)?;
+        if let Some(written) = self.backend.write_file(&id, path, content.as_bytes()) {
+            let size = written?;
+            let mut text = note.map(|note| note + "\n").unwrap_or_default();
+            text.push_str(&format!("sandbox {id}: wrote {size} bytes to {path}"));
+            return Ok(Reply::text(text));
+        }
         let done = self.transfer(&id, &request, "writing the file")?;
         let incomplete = "The file may be missing or incomplete";
         if !done.result.succeeded() {
@@ -1169,18 +1026,25 @@ impl<B: Backend> Tools<B> {
         let request = transfer::read_request(path, max_bytes)?;
 
         let (id, note) = self.target(args.text("sandbox")?)?;
-        let done = self.transfer(&id, &request, "reading the file")?;
-        if !done.result.succeeded() {
-            let why = match done.result.status {
-                Status::Exited => transfer::read_failure(done.result.exit_code, path, id.as_str()),
-                _ => None,
-            };
-            bail!(why.unwrap_or_else(|| format!(
-                "{path} could not be read in sandbox {id}: {}",
-                done.why()
-            )));
-        }
-        let mut file = transfer::parse_read(&done.stdout, max_bytes)?;
+        let mut file = match self.backend.read_file(&id, path, max_bytes) {
+            Some(read) => read?,
+            None => {
+                let done = self.transfer(&id, &request, "reading the file")?;
+                if !done.result.succeeded() {
+                    let why = match done.result.status {
+                        Status::Exited => {
+                            transfer::read_failure(done.result.exit_code, path, id.as_str())
+                        }
+                        _ => None,
+                    };
+                    bail!(why.unwrap_or_else(|| format!(
+                        "{path} could not be read in sandbox {id}: {}",
+                        done.why()
+                    )));
+                }
+                transfer::parse_read(&done.stdout, max_bytes)?
+            }
+        };
         let size = file.size.max(file.bytes.len() as u64);
         let partial = (file.bytes.len() as u64) < size;
         if base64 {

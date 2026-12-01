@@ -51,7 +51,7 @@ if [ -d "$home" ]; then
     for entry in "$home"/* "$home"/.[!.]* "$home"/..?*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         case ${entry##*/} in
-            dist | bin | sandboxes | current | current.tmp* | config.json | config.json.tmp* | names.lock | doctor.log | .DS_Store) ;;
+            dist | bin | sandboxes | current | current.tmp* | config.json | config.json.tmp* | names.lock | doctor.log | run | log | data | .DS_Store) ;;
             *) foreign="$foreign ${entry##*/}" ;;
         esac
     done

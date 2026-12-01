@@ -233,8 +233,11 @@ second process, so it measures them again.
 
 Since 27 November 2026 the repository holds more than milestone 0. It has
 an `enclo` command, in `crates/enclo-cli`, that an agent harness can use.
-It is not milestone 1, and no daemon stands behind it. D32 in the
-[decision log](09-decisions.md) records why it was built first.
+It is not milestone 1. D32 in the [decision log](09-decisions.md) records
+why it was built first. Since 1 December 2026 the per-user daemon of
+milestone 1 stands behind it, D35, and [The daemon](#the-daemon) below says
+what that changed. The rest of this section describes the command as it
+was before.
 
 A sandbox is a private disk under `~/.enclo`. Since version 0.2.0, D34 in
 the decision log, its first command boots a microVM on that disk and the VM
@@ -342,6 +345,21 @@ The harness task is the one in milestone 1's exit test, and passing
 it here does not pass that test. Nothing came from a release, setup did not
 connect the harness, and the Claude Code session was over in 41 seconds,
 where that test needs a suite that runs past 60.
+
+### The daemon
+
+On 1 December 2026 the daemon and clients items of milestone 1 were built
+for macOS arm64, D35 in the decision log. `enclo daemon` is the per-user
+daemon: started on demand under a lock, idle exit, the peer's user ID
+checked, `state.db` with its migrations, the reconciler with adoption of
+running supervisors and `host_restarted`, admission against capacity
+computed at start, a time to live the supervisor enforces with no daemon
+running, and the handoff from an older daemon to a newer client. The CLI
+and `enclo mcp` are its clients, and `enclo status`, `enclo node` and
+`enclo uninstall` exist. The sandboxes are those of the interim command.
+Images, network policies, the release, contexts and every Linux item are
+still to come. [What is built](05-control-plane-api.md#what-is-built) lists
+how the API differs from its design.
 
 ## Milestone 1: local, from a release
 
@@ -751,9 +769,9 @@ These need an answer before the milestone that depends on them.
     is 1 GiB. The interim command uses a 64 GiB sparse one since version
     0.2.0, D34, and a fresh sandbox on it takes about 5.5 MB on the host.
     Milestone 1.
-11. What does a client do when the daemon is newer than it is? The
-    one-minor-back rule covers the other direction. A `brew upgrade` under a
-    running `enclo mcp` produces this case, so milestone 1.
+11. What does a client do when the daemon is newer than it is? Answered
+    by D35: it uses the daemon as it is, since `/v1` only adds fields. The
+    one-minor-back rule covers the other direction.
 12. Can a hosted Apple Silicon CI runner boot a VM? Unverified. If not, the
     VM tests need a self-hosted Mac. Milestone 1.
 13. Does one Linux tarball run across the distributions we name, given the

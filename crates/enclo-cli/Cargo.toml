@@ -17,14 +17,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+enclo-api.workspace = true
 enclo-ctl.workspace = true
-enclo-tar.workspace = true
+enclo-daemon.workspace = true
+enclo-mcp.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-# Only to check, in a test, that the largest command this crate accepts fits
-# in one frame of the agent protocol.
-enclo-proto.workspace = true
-prost.workspace = true
+enclo-daemon = { workspace = true, features = ["testing"] }

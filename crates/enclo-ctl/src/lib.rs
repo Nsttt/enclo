@@ -323,6 +323,10 @@ pub enum Request {
     Thaw {},
     /// Powers the VM off. Replied to at the very end.
     Shutdown(ShutdownRequest),
+    /// Sets when the VM stops for good, in Unix seconds, or with `None`
+    /// that it never does. A supervisor older than this request refuses it,
+    /// and the daemon then stops the sandbox at the deadline itself.
+    Deadline { expires_at_unix: Option<u64> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -667,6 +671,8 @@ pub enum Reason {
     HostDiskLow,
     /// The supervisor lost track of the VM.
     Lost,
+    /// The sandbox's time to live ran out.
+    Expired,
 }
 
 impl Reason {
@@ -684,6 +690,7 @@ impl Reason {
             Reason::BootFailed => "boot_failed",
             Reason::HostDiskLow => "host_disk_low",
             Reason::Lost => "lost",
+            Reason::Expired => "expired",
         }
     }
 }

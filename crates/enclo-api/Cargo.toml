@@ -1,0 +1,16 @@
+[package]
+name = "enclo-api"
+description = "The /v1 API of the enclo daemon: its types, its OpenAPI document, and the client that reaches it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+enclo-ctl.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+utoipa.workspace = true

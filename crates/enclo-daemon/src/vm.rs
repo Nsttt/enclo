@@ -529,7 +529,7 @@ fn network_block() -> Value {
 
 /// The boot spec of a sandbox, as `enclo-shim serve` reads it.
 pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs: u64) -> Value {
-    json!({
+    let mut spec = json!({
         "vcpus": meta.cpus,
         "memory_mib": meta.memory_mib,
         "system_image": dist.system_image,
@@ -549,7 +549,36 @@ pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs
             "kill_grace_ms": 5000,
             "min_free_bytes": exec::MIN_FREE_BYTES,
         },
-    })
+    });
+    // Only when there is one, so a shim from before deadlines still boots
+    // a sandbox that has none.
+    if let Some(at) = expires_at(paths) {
+        spec["serve"]["expires_at_unix"] = json!(at);
+    }
+    spec
+}
+
+/// The deadline in the sandbox's `expires` file, if it has one.
+pub fn expires_at(paths: &SandboxPaths) -> Option<u64> {
+    let bytes = files::read_capped(&paths.expires(), 64).ok()??;
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
+}
+
+/// Tells a running supervisor its new deadline. `Ok(false)` when there is
+/// none running, or it is too old to know deadlines, and then the daemon's
+/// reconciler keeps it.
+pub fn send_deadline(home: &Home, id: &SandboxId, expires_at_unix: Option<u64>) -> Result<bool> {
+    let request = Request::Deadline { expires_at_unix };
+    match call(
+        home,
+        id,
+        &request,
+        Start::Never,
+        Instant::now() + Duration::from_secs(5),
+    ) {
+        Ok(called) => Ok(called.is_some()),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Writes `run/spec.json` for the next boot and returns its path.

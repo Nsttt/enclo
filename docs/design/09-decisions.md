@@ -1200,3 +1200,122 @@ branch's commit messages.
 **Revisit if.** The daemon exists. It takes over starting and adopting
 supervisors, its API replaces the control socket for clients, and a new
 entry closes this one.
+
+## D35. The daemon drives the interim runtime, and every client moves onto `/v1`
+
+**Decision.** The per-user daemon of D24 exists. `enclo daemon` serves
+`/v1` as HTTP/1.1 with JSON on `~/.enclo/run/enclod.sock`, and the CLI and
+`enclo mcp` are its clients. A client that finds nothing answering takes
+`run/enclod.lock`, starts `enclo daemon --home <home>` in a session of its
+own, and waits for `GET /v1/node`. The daemon exits after ten minutes with
+no request and no sandbox up, `ENCLO_DAEMON_IDLE_EXIT_SECS` to change it.
+
+The daemon runs sandboxes the way the interim command of D34 did. A
+sandbox is still a directory under `~/.enclo/sandboxes` with its disk, its
+`meta.json` and its lock, and its VM is still an `enclo-shim serve`
+supervisor reached on its control socket with the protocol of `enclo-ctl`.
+That code moved from `enclo-cli` into `enclo-daemon` unchanged.
+`state.db` sits beside the directories and holds what they do not: labels,
+the time to live, the image and policy, and the last state seen with its
+reason. The reconciler adopts every directory with no row, which is how
+sandboxes the interim command left running come under the daemon, running.
+
+Further choices this makes:
+
+- **The time to live.** A sandbox with no name gets 24 hours unless it asks
+  for another, and one with a name gets none unless it asks. A name is the
+  form the design's `persistent` flag already had in D34, so a person's
+  named sandboxes do not disappear, and the ones tools make for one use do.
+  A sandbox adopted from before the daemon counts its time from adoption.
+  The supervisor holds the deadline, from the sandbox's `expires` file at
+  boot and from a `deadline` control request after a change, and stops the
+  VM at it by the wall clock with reason `expired`, daemon or no daemon. The
+  next reconciler pass removes it.
+- **Admission.** Budgets come from the machine at start: four vCPUs a core,
+  and the machine's memory, by what each running guest was given.
+  `ENCLO_MEMORY_OVERCOMMIT` scales the memory. Only a boot is admitted: a
+  stopped sandbox is a disk and holds nothing. Boots under way hold a
+  reservation. A refused boot is `host_full`.
+- **Create does not always boot.** `POST /v1/sandboxes` boots and waits, as
+  05 says, unless `?start=false`. `enclo new` and the MCP `create` tool ask
+  for that and keep their D34 behaviour: the first command boots.
+- **A client older than the daemon** uses it as it is. Fields are added to
+  `/v1` and never repurposed, so an older client reads a newer daemon's
+  answers and ignores what it does not know. A client newer than the
+  daemon asks it to exit and starts its own version, as 05 says. This
+  answers open question 11 of the roadmap.
+- **Routes beyond the list in 05**: `POST /v1/sandboxes/prune`, which
+  removes the unnamed sandboxes tools made and nobody used for a number of
+  days, with a list of ids to keep; `POST /v1/node/exit`, for the handoff
+  to a newer client and for `enclo uninstall`; and `GET .../execs` to list a
+  sandbox's execs. Output is read with `until_exit` to wait for the end
+  instead of the next bytes, which is what the MCP `run` tool does.
+- **Two read modes for output.** By default `output` returns the first
+  `max_bytes` from the offset, which is what a terminal follows. With
+  `ends=true` it keeps the start and the end of a longer stretch and
+  counts the middle, which is what a tool result needs. Output does not
+  wrap, since each stream keeps its first 16 MiB and counts the rest, so no
+  gap marker is needed.
+- **Ids stay those of D34**: `sb_` and eight characters, and an exec's id is
+  its number in the sandbox. Idempotency keys and pagination are not built.
+- **The client is written by hand**: about 250 lines of HTTP/1.1 on a Unix
+  socket, one request per connection, so `enclo mcp` and the CLI start
+  without an async runtime. The daemon uses axum and tokio, and the OpenAPI
+  document is generated from the Rust types with utoipa.
+- **`enclo uninstall` takes out harness entries only for the default
+  home.** With `ENCLO_HOME` set it leaves them and says so, because a test's
+  home must never edit the user's harness configuration.
+
+**Considered.** Rewriting the sandbox runtime inside the daemon, with
+in-memory supervision and a ring buffer as 02 draws it. It would have thrown
+away the D34 code that `make e2e` already checks, and the supervisors
+interim installs leave running would not be adoptable.
+
+A daemon default for the time to live that applies to every sandbox,
+named or not, as 05 reads. It would remove a person's `enclo new --name
+dev` a day after it was made.
+
+Booting on `enclo new`. It is what 05 says of create, but every `enclo new`
+in a script would hold a VM for its idle timeout, and admission would refuse
+boots that the interim command made in turn.
+
+**Why.** Every user-visible behaviour of D34 survives, and the e2e suites
+that check it pass through the daemon. The parts only a daemon can do,
+state, admission, the time to live and adoption, sit on top.
+
+**Cost.** `state.db` and the directories can disagree between two passes of
+the reconciler, five seconds apart. The interim layout is the daemon's
+storage, so the image builder and volumes have to fit around it.
+
+The daemon finds a push's exec, for the MCP `push` tool to report while
+the copy goes on, by looking for a new running exec once the upload has
+started. Two pushes started at the same moment in one sandbox could each
+report the other's number.
+
+The peer check refuses another user's connection. No test has run as a
+second user.
+
+**What was run and what was not.** On an Apple M1 Max with macOS 27, on
+1 December 2026: 523 unit tests, among them every route served on a real
+socket against a home with stand-in images, and `make e2e`, which passed
+the serve smoke test (74 checks), `scripts/e2e-cli.sh` (394) and
+`scripts/e2e-mcp.py` (185), every command and tool going through the
+daemon. The CLI suite checks that the daemon starts on demand with a
+socket of mode 0600, that six clients racing to start it get one, that it
+exits by itself when idle, that no enclo process listens on TCP, that
+killing it under a running command interrupts nothing and the next one
+finds the sandbox running, that an older daemon is replaced by a newer
+client which adopts what runs, and that a sandbox past its time to live
+stops with no daemon and is removed by the next. The MCP suite checks that
+`initialize` and `tools/list` start no daemon and the first tool call does.
+On Linux x86-64, on `enclo-dev`, the unit tests of the five crates of this
+work passed, the peer check and the host's boot time included. No VM was
+booted there.
+
+Not run: a connection from a second user, a real reboot for
+`host_restarted`, a host that slept with a sandbox up, and a harness session
+through the daemon.
+
+**Revisit if.** Supervision moves into the daemon, which ends the interim
+layout. Also when the system daemon of milestone 2 needs a time to live
+policy that names cannot opt out of.

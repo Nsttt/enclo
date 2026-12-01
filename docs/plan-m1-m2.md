@@ -61,7 +61,7 @@ Each step names the design sections it implements.
 
 ### Milestone 1
 
-1. [ ] **Daemon core.** `enclo daemon`: per-user Unix socket in `~/.enclo`,
+1. [x] **Daemon core.** `enclo daemon`: per-user Unix socket in `~/.enclo`,
    started on demand under a lock by any client, idle exit, peer UID check,
    SQLite state store and schema, reconciler, adoption of running shims,
    `host_restarted`, capacity and admission, TTL and idle timeout, version
@@ -69,7 +69,7 @@ Each step names the design sections it implements.
    `run`, output by offset, signal, files (read, list, tar in and out,
    write, delete), logs, node. OpenAPI document generated and checked in.
    (05 API shape, Authentication, State store, Quotas; 01; D24.)
-2. [ ] **Clients on the API.** CLI and MCP server talk to the daemon through
+2. [x] **Clients on the API.** CLI and MCP server talk to the daemon through
    a `Backend` over HTTP. `enclo mcp` answers `initialize` and `tools/list`
    without the daemon. `enclo status`, `enclo node`, `enclo uninstall`.
    (05 Clients, CLI, MCP server; D30.)
@@ -134,3 +134,7 @@ Each step names the design sections it implements.
   `35e7881` (signed manifests, the dist copy, the Seatbelt profile; the
   signing key is the `ENCLO_RELEASE_SIGNING_KEY` Actions secret).
   `feat/deploy-images` had pushed nothing.
+- 2026-12-01: steps 1 and 2 done on `feat/deploy-daemon`, D35. The daemon
+  drives the interim sandboxes; `make e2e` passes 653 checks through it.
+  Images and Network plug in at `enclo_daemon::images::resolve` and
+  `enclo_daemon::policy::resolve`.

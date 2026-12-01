@@ -1,0 +1,20 @@
+[package]
+name = "enclo-mcp"
+description = "The MCP server of enclo, as a library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+enclo-api.workspace = true
+enclo-ctl.workspace = true
+enclo-daemon.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+enclo-daemon = { workspace = true, features = ["testing"] }
+enclo-tar.workspace = true

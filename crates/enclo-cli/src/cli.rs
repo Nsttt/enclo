@@ -26,18 +26,21 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use enclo_ctl::Reason;
+use enclo_api::client::Client;
+use enclo_api::query::OutputQuery;
+use enclo_api::types::{PruneRequest, SandboxState, StartExec, StopSandbox};
+use enclo_daemon::views;
 use serde_json::{Value, json};
 
 use crate::doctor;
 use crate::error::{Code, code_of, coded};
 use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Followed, Offsets, Request, Status};
-use crate::home::{Dist, Home};
+use crate::home::Home;
 use crate::id::SandboxId;
 use crate::mcp;
 use crate::setup;
-use crate::store::{self, CreateOptions, State};
-use crate::units;
+use crate::store::{self, CreateOptions, state_word};
+use crate::units::{self, human_bytes};
 use crate::vm::{self, INTERRUPTED};
 
 const USAGE: &str = "\
@@ -47,7 +50,7 @@ processes persist until it is stopped or has had no command for 15 minutes.
 
 usage:
   enclo new [--cpus N] [--memory MIB] [--from ID] [--idle-timeout DUR]
-            [--name NAME] [--no-network]
+            [--name NAME] [--no-network] [--ttl DUR]
   enclo exec ID [--timeout SECS] [--cwd DIR] [--env K=V]... COMMAND
   enclo run [--cpus N] [--memory MIB] [--no-network] [--timeout SECS]
             [--push DIR] COMMAND
@@ -59,8 +62,8 @@ usage:
   enclo stop ID... | --all [--grace SECS]
   enclo ls
   enclo rm ID... | --all [--force]
-  enclo doctor
-  enclo setup [claude-code|codex] [--print] [--remove]
+  enclo doctor | status | node
+  enclo setup [claude-code|codex] [--print] [--remove] | uninstall [--yes]
   enclo mcp
   enclo version | help
 
@@ -122,6 +125,8 @@ pub enum Invocation {
         json: bool,
         /// A name for it, checked against the grammar.
         name: Option<String>,
+        /// Its time to live, in seconds. Zero means none.
+        ttl_secs: Option<u64>,
     },
     Exec {
         /// An id or `current`, not yet checked.
@@ -189,6 +194,18 @@ pub enum Invocation {
         action: ConfigAction,
     },
     Doctor,
+    /// The daemon role. Clients start it; people do not.
+    Daemon {
+        check_config: bool,
+        /// The home to serve, which clients put on the command line so a
+        /// process listing says whose daemon it is.
+        home: Option<String>,
+    },
+    Status,
+    Node,
+    Uninstall {
+        yes: bool,
+    },
     Setup(Vec<String>),
     Mcp(Vec<String>),
     Version,
@@ -344,7 +361,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let scan = scan(
                 "new",
                 rest,
-                &["cpus", "memory", "from", "idle-timeout", "name"],
+                &["cpus", "memory", "from", "idle-timeout", "name", "ttl"],
                 &["no-network", "json"],
             )?;
             no_arguments("new", &scan)?;
@@ -365,6 +382,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                     .transpose()?,
                 no_network: scan.switch("no-network"),
                 json: scan.switch("json"),
+                ttl_secs: scan
+                    .value("ttl")
+                    .map(|text| {
+                        units::parse_duration_secs(text).map_err(|why| format!("--ttl: {why}"))
+                    })
+                    .transpose()?,
             })
         }
         "exec" => {
@@ -566,6 +589,29 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             no_arguments("doctor", &scan("doctor", rest, &[], &[])?)?;
             Ok(Invocation::Doctor)
         }
+        "status" => {
+            no_arguments("status", &scan("status", rest, &[], &[])?)?;
+            Ok(Invocation::Status)
+        }
+        "node" => {
+            no_arguments("node", &scan("node", rest, &[], &[])?)?;
+            Ok(Invocation::Node)
+        }
+        "uninstall" => {
+            let scan = scan("uninstall", rest, &[], &["yes"])?;
+            no_arguments("uninstall", &scan)?;
+            Ok(Invocation::Uninstall {
+                yes: scan.switch("yes"),
+            })
+        }
+        "daemon" => {
+            let scan = scan("daemon", rest, &["home"], &["check-config"])?;
+            no_arguments("daemon", &scan)?;
+            Ok(Invocation::Daemon {
+                check_config: scan.switch("check-config"),
+                home: scan.value("home").map(str::to_owned),
+            })
+        }
         "setup" => Ok(Invocation::Setup(rest.to_vec())),
         "mcp" => Ok(Invocation::Mcp(rest.to_vec())),
         "version" | "--version" | "-V" => Ok(Invocation::Version),
@@ -674,6 +720,7 @@ pub fn main(args: &[String]) -> ExitCode {
             no_network,
             json,
             name,
+            ttl_secs,
         } => new(
             cpus,
             memory_mib,
@@ -682,6 +729,7 @@ pub fn main(args: &[String]) -> ExitCode {
             no_network,
             json,
             name,
+            ttl_secs,
         ),
         Invocation::Exec {
             target,
@@ -721,6 +769,10 @@ pub fn main(args: &[String]) -> ExitCode {
             grace_secs,
         } => stop(&targets, all, grace_secs),
         Invocation::Doctor => doctor_command(),
+        Invocation::Daemon { check_config, home } => daemon_command(check_config, home),
+        Invocation::Status => status_command(),
+        Invocation::Node => node_command(),
+        Invocation::Uninstall { yes } => crate::uninstall::run(yes),
         Invocation::Prune {
             older_than_days,
             dry_run,
@@ -745,6 +797,7 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new(
     cpus: Option<u8>,
     memory_mib: Option<u32>,
@@ -753,10 +806,12 @@ fn new(
     no_network: bool,
     json: bool,
     name: Option<String>,
+    ttl_secs: Option<u64>,
 ) -> Result<u8> {
-    let home = Home::from_env()?;
-    let dist = Dist::find(&home)?;
-    let from = from.map(|text| store::resolve(&home, &text)).transpose()?;
+    let (home, client) = connect()?;
+    let from = from
+        .map(|text| resolve(&home, &client, &text))
+        .transpose()?;
     let options = CreateOptions {
         cpus,
         memory_mib,
@@ -768,7 +823,17 @@ fn new(
         name: name.map(|text| crate::id::Name::parse(&text)).transpose()?,
         make_current: true,
     };
-    let meta = store::create(&home, &dist, &options)?;
+    let mut request = enclo_mcp::api::create_request(&home, &options)?;
+    request.ttl = ttl_secs.map(|secs| secs.to_string());
+    let sandbox = client.create(&request, true, false)?;
+    let id = SandboxId::parse(&sandbox.id)?;
+    store::set_current(&home, &id)?;
+    let mut meta = views::meta_of(&sandbox);
+    // As the sandbox's meta.json has it: the timeout it asked for, if any.
+    meta.idle_timeout_secs = request
+        .idle_timeout
+        .as_ref()
+        .map(|_| sandbox.idle_timeout_secs);
     if json {
         println!("{}", serde_json::to_string_pretty(&meta)?);
     } else {
@@ -809,34 +874,25 @@ fn exec_in(
     json_stream: bool,
 ) -> Result<u8> {
     let command = command_spec(line, timeout_secs, cwd, env);
-    let mut target_id = None;
-    let started = (|| -> Result<_> {
-        let home = Home::from_env()?;
-        let dist = Dist::find(&home)?;
-        let id = store::resolve(&home, target)?;
-        target_id = Some(id.clone());
-        catch_signals();
-        let number = exec::start(&home, &dist, &id, &Request::one(command.clone()))?;
-        Ok((home, id, number))
-    })();
-    let (home, id, number) = match started {
-        Ok(started) => started,
-        // Ctrl-C while the sandbox was booting or shutting down: nothing
-        // was started, and there is nothing to end.
-        Err(err) if err.is::<vm::Interrupted>() && target_id.is_some() => {
-            return Ok(interrupted_status(target_id.as_ref().unwrap(), None));
-        }
-        // `main` prints the JSON of a failure.
-        Err(err) => return Err(err),
-    };
+    Request::one(command.clone()).check()?;
+    let (home, client) = connect()?;
+    let id = resolve(&home, &client, target)?;
+    catch_signals();
+    let number = client.start_exec(id.as_str(), &start_of(&command))?.id;
+    // Ctrl-C while the sandbox was booting: the command started all the
+    // same, so it is ended at once.
+    if INTERRUPTED.load(Ordering::Relaxed) {
+        let _ = client.signal(id.as_str(), number);
+        return Ok(interrupted_status(&id, None));
+    }
     match (json, json_stream) {
-        (true, true) => stream_json(&home, &id, number),
+        (true, true) => stream_json(&home, &client, &id, number),
         (true, false) => {
-            let (doc, status) = collect(&home, &id, number)?;
+            let (doc, status) = collect(&client, &id, number)?;
             print_json(&doc);
             Ok(status)
         }
-        _ => stream(&home, &id, number, command.timeout_secs),
+        _ => stream(&home, &client, &id, number, command.timeout_secs),
     }
 }
 
@@ -855,12 +911,12 @@ fn failed_exec_doc(message: &str, code: Code) -> Value {
 /// `exec --json --stream`: JSON Lines as the output comes. A started line,
 /// then stdout and stderr lines, then the result with its output left out,
 /// since it was all sent already.
-fn stream_json(home: &Home, id: &SandboxId, number: u64) -> Result<u8> {
+fn stream_json(_home: &Home, client: &Client, id: &SandboxId, number: u64) -> Result<u8> {
     print_json(&json!({ "type": "started", "sandbox": id.as_str(), "exec": number }));
     let followed = {
         let mut out = JsonLines::new("stdout");
         let mut err = JsonLines::new("stderr");
-        let followed = exec::follow(home, id, number, &mut out, &mut err, &INTERRUPTED)?;
+        let followed = follow(client, id, number, &mut out, &mut err)?;
         out.finish();
         err.finish();
         followed
@@ -950,6 +1006,17 @@ impl Write for JsonLines {
     }
 }
 
+/// How many times one command's reading starts a new daemon.
+const MAX_RECONNECTS: u32 = 3;
+
+/// Whether an error is the daemon's going away, and not an answer of it.
+fn lost_daemon(err: &anyhow::Error) -> bool {
+    (code_of(err) == Code::Unavailable && crate::error::is_retry(err))
+        || err
+            .chain()
+            .any(|cause| cause.downcast_ref::<io::Error>().is_some())
+}
+
 fn run(
     cpus: Option<u8>,
     memory_mib: Option<u32>,
@@ -958,8 +1025,6 @@ fn run(
     line: CommandLine,
     push: Option<String>,
 ) -> Result<u8> {
-    let home = Home::from_env()?;
-    let dist = Dist::find(&home)?;
     // Where the pushed directory lands, which is where the command runs.
     let pushed = match &push {
         Some(dir) => {
@@ -983,8 +1048,8 @@ fn run(
         Vec::new(),
     );
     // Checked before the sandbox is made, so a bad timeout costs nothing.
-    let request = Request::one(command.clone());
-    request.check()?;
+    Request::one(command.clone()).check()?;
+    let (home, client) = connect()?;
     let options = CreateOptions {
         cpus,
         memory_mib,
@@ -997,19 +1062,16 @@ fn run(
     // Caught before the sandbox exists, so a signal at any moment from here
     // on still leads to the removal below.
     catch_signals();
-    let meta = store::create(&home, &dist, &options)?;
-    let id = SandboxId::parse(&meta.id)?;
+    let request = enclo_mcp::api::create_request(&home, &options)?;
+    let id = SandboxId::parse(&client.create(&request, true, false)?.id)?;
 
     let copied = match &pushed {
-        Some((dir, dest)) if !INTERRUPTED.load(Ordering::Relaxed) => crate::push::push(
-            &home,
-            &dist,
+        Some((dir, dest)) if !INTERRUPTED.load(Ordering::Relaxed) => enclo_mcp::api::push(
+            &client,
             &id,
             dir,
-            Some(dest),
+            dest,
             &crate::push::PushOptions::default(),
-            Instant::now() + vm::START_WAIT,
-            &mut |_| {},
         )
         .map(|_| ()),
         _ => Ok(()),
@@ -1020,19 +1082,20 @@ fn run(
     } else if let Err(err) = copied {
         Err(err)
     } else {
-        match exec::start(&home, &dist, &id, &request) {
-            Err(err) if err.is::<vm::Interrupted>() => Ok(interrupted_status(&id, None)),
-            started if json_mode() => started.and_then(|number| {
-                let (doc, status) = collect(&home, &id, number)?;
+        match client.start_exec(id.as_str(), &start_of(&command)) {
+            Ok(_) if INTERRUPTED.load(Ordering::Relaxed) => Ok(interrupted_status(&id, None)),
+            started if json_mode() => started.and_then(|exec| {
+                let (doc, status) = collect(&client, &id, exec.id)?;
                 document = Some(doc);
                 Ok(status)
             }),
-            started => started.and_then(|number| stream(&home, &id, number, command.timeout_secs)),
+            started => {
+                started.and_then(|exec| stream(&home, &client, &id, exec.id, command.timeout_secs))
+            }
         }
     };
     // The VM goes at once, with its disk unmounted, and then the sandbox.
-    let removed =
-        vm::shutdown(&home, &id, 0, Reason::Run).and_then(|_| store::remove(&home, &id, true));
+    let removed = client.delete(id.as_str(), true);
     if let Err(err) = &removed {
         eprintln!("enclo: the sandbox {id} was left behind: {err:#}");
     }
@@ -1050,23 +1113,23 @@ fn push_dir(
     excludes: Vec<String>,
     no_ignore: bool,
 ) -> Result<u8> {
-    let home = Home::from_env()?;
-    let dist = Dist::find(&home)?;
-    let id = store::resolve(&home, target)?;
+    let (home, client) = connect()?;
+    let id = resolve(&home, &client, target)?;
     let options = crate::push::PushOptions {
         excludes,
         no_ignore,
     };
-    let done = crate::push::push(
-        &home,
-        &dist,
-        &id,
-        Path::new(dir),
-        dest,
-        &options,
-        Instant::now() + vm::START_WAIT,
-        &mut |_| {},
-    )?;
+    let dir =
+        std::fs::canonicalize(dir).map_err(|e| coded(Code::NotFound, format!("{dir}: {e}")))?;
+    if !dir.is_dir() {
+        return Err(coded(
+            Code::InvalidArgument,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    let dest = dest.map_or_else(|| crate::push::default_dest(&dir), str::to_owned);
+    crate::push::check_guest_path(&dest, "the destination")?;
+    let done = enclo_mcp::api::push(&client, &id, &dir, &dest, &options)?;
     for (path, why) in done.host_skipped.iter().take(20) {
         eprintln!("enclo: skipped {}: {why}", path.display());
     }
@@ -1095,18 +1158,15 @@ fn push_dir(
 }
 
 fn pull_path(target: &str, path: &str, dest: Option<&str>) -> Result<u8> {
-    let home = Home::from_env()?;
-    let dist = Dist::find(&home)?;
-    let id = store::resolve(&home, target)?;
+    let (home, client) = connect()?;
+    let id = resolve(&home, &client, target)?;
     catch_signals();
-    let done = crate::pull::pull(
-        &home,
-        &dist,
-        &id,
-        path,
-        Path::new(dest.unwrap_or(".")),
-        Instant::now() + vm::START_WAIT,
-    )?;
+    crate::push::check_guest_path(path, "the path to pull")?;
+    let dest = Path::new(dest.unwrap_or("."));
+    // Checked before anything is asked of the sandbox.
+    crate::pull::check_landing(path, dest)?;
+    let mut stream = client.get_tar(id.as_str(), path)?;
+    let done = crate::pull::unpack(stream.body(), path, dest)?;
     for (member, why) in done.skipped.iter().take(20) {
         eprintln!("enclo: skipped {}: {why}", String::from_utf8_lossy(member));
     }
@@ -1153,39 +1213,34 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
             None => crate::config::DEFAULT_PRUNE_DAYS,
         },
     };
-    // What each one was, for the JSON: they are gone once pruned.
-    let before = store::list(&home)?;
-    let report = store::prune(
-        &home,
-        &store::PruneOptions {
-            older_than_days,
-            labels: store::PRUNABLE_LABELS.to_vec(),
-            dry_run,
-            limit: None,
-        },
-    )?;
+    let (home, client) = connect()?;
+    let report = client.prune(&PruneRequest {
+        older_than_days,
+        made_by: store::PRUNABLE_LABELS.map(str::to_owned).to_vec(),
+        dry_run,
+        limit: None,
+        keep: store::current(&home)
+            .ok()
+            .flatten()
+            .map(|id| id.to_string())
+            .into_iter()
+            .collect(),
+    })?;
     if json_mode() {
         let removed: Vec<Value> = report
             .removed
             .iter()
-            .map(|id| {
-                let info = before.iter().find(|info| info.meta.id == id.as_str());
-                json!({
-                    "id": id.as_str(),
-                    "label": info.and_then(|info| info.meta.label.clone()),
-                    "last_used": info.and_then(|info| info.last_used.clone()),
-                })
-            })
+            .map(|r| json!({ "id": r.id, "label": r.made_by, "last_used": r.last_used_at }))
             .collect();
         let kept: Vec<Value> = report
             .kept
             .iter()
-            .map(|(id, why)| json!({ "id": id.as_str(), "reason": why }))
+            .map(|k| json!({ "id": k.id, "reason": k.reason }))
             .collect();
         print_doc(&json!({ "removed": removed, "kept": kept, "dry_run": dry_run }));
-        if let Some((id, why)) = report.failed.first() {
+        if let Some(failed) = report.failed.first() {
             print_doc(&error_doc(
-                &format!("could not remove {id}: {why}"),
+                &format!("could not remove {}: {}", failed.id, failed.reason),
                 Code::Internal,
             ));
         }
@@ -1196,11 +1251,11 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
         });
     }
     let verb = if dry_run { "would remove" } else { "removed" };
-    for id in &report.removed {
-        println!("{verb} {id}");
+    for removed in &report.removed {
+        println!("{verb} {}", removed.id);
     }
-    for (id, why) in &report.failed {
-        eprintln!("enclo: could not remove {id}: {why}");
+    for failed in &report.failed {
+        eprintln!("enclo: could not remove {}: {}", failed.id, failed.reason);
     }
     let age = match older_than_days {
         0 => String::new(),
@@ -1341,11 +1396,17 @@ fn interrupted_status(id: &SandboxId, number: Option<u64>) -> u8 {
 
 /// Follows a running exec on this process's stdout and stderr, then reports
 /// what enclo has to add and returns the exit status.
-fn stream(home: &Home, id: &SandboxId, number: u64, timeout_secs: u64) -> Result<u8> {
+fn stream(
+    home: &Home,
+    client: &Client,
+    id: &SandboxId,
+    number: u64,
+    timeout_secs: u64,
+) -> Result<u8> {
     let followed = {
         let mut out = io::stdout().lock();
         let mut err = io::stderr().lock();
-        exec::follow(home, id, number, &mut out, &mut err, &INTERRUPTED)?
+        follow(client, id, number, &mut out, &mut err)?
     };
     let result = match followed {
         Followed::Finished(result) => result,
@@ -1388,36 +1449,54 @@ fn stream(home: &Home, id: &SandboxId, number: u64, timeout_secs: u64) -> Result
 }
 
 /// Waits for an exec without printing, then prints one JSON object.
-fn collect(home: &Home, id: &SandboxId, number: u64) -> Result<(Value, u8)> {
+fn collect(client: &Client, id: &SandboxId, number: u64) -> Result<(Value, u8)> {
     let result = loop {
-        let soon = Instant::now() + Duration::from_millis(100);
-        if let Some(result) = exec::wait(home, id, number, Some(soon))? {
+        let output = client.output(
+            id.as_str(),
+            number,
+            &OutputQuery {
+                wait_ms: Some(100),
+                max_bytes: Some(1),
+                until_exit: Some(true),
+                ..OutputQuery::default()
+            },
+        )?;
+        if let Some(result) = views::result_of(&output.exec) {
             break result;
         }
         if INTERRUPTED.load(Ordering::Relaxed) {
-            exec::kill(home, id, Some(number))?;
-            let _ = exec::wait(
-                home,
-                id,
-                number,
-                Some(Instant::now() + Duration::from_secs(10)),
-            );
+            client.signal(id.as_str(), number)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let exec = client.exec(id.as_str(), number)?;
+                if exec.result.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let status = interrupted_status(id, Some(number));
             return Ok((failed_exec_doc("interrupted", Code::Internal), status));
         }
     };
-    // Both files are bounded by the output limit, so they fit in memory.
-    let limit = exec::DEFAULT_OUTPUT_LIMIT as usize;
-    let far = Instant::now();
-    let output = exec::wait_with_output(home, id, number, Offsets::default(), far, limit)?;
+    // Both streams are bounded by the output limit, so they fit in memory.
+    let output = client.output(
+        id.as_str(),
+        number,
+        &OutputQuery {
+            max_bytes: Some(exec::DEFAULT_OUTPUT_LIMIT),
+            ends: Some(true),
+            ..OutputQuery::default()
+        },
+    )?;
+    let progress = views::progress_of(&output)?;
     let doc = json!({
         "sandbox": result.sandbox,
         "exec": result.exec,
         "exit_code": result.exit_code,
         "signal": result.signal,
         "timed_out": result.timed_out,
-        "stdout": output.stdout.to_text(),
-        "stderr": output.stderr.to_text(),
+        "stdout": progress.stdout.to_text(),
+        "stderr": progress.stderr.to_text(),
         "duration_ms": result.duration_ms,
         "stdout_truncated": result.stdout_truncated,
         "stderr_truncated": result.stderr_truncated,
@@ -1444,8 +1523,13 @@ fn exit_status(result: &ExecResult) -> u8 {
 }
 
 fn ls(json: bool) -> Result<u8> {
-    let home = Home::from_env()?;
-    let all = store::list(&home)?;
+    let (home, client) = connect()?;
+    let current = store::current(&home).ok().flatten();
+    let all: Vec<store::Info> = client
+        .list()?
+        .iter()
+        .map(|sandbox| views::info_of(sandbox, current.as_ref().map(SandboxId::as_str)))
+        .collect();
     if json {
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(0);
@@ -1482,35 +1566,12 @@ fn ls(json: bool) -> Result<u8> {
     Ok(0)
 }
 
-/// A sandbox's state for a table: `running (2)` for one with two commands.
-pub(crate) fn state_word(state: State, commands: usize) -> String {
-    match state {
-        State::Running if commands > 0 => format!("running ({commands})"),
-        other => other.as_str().to_owned(),
-    }
-}
-
-/// A size in binary units with one decimal, for a table.
-pub(crate) fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["K", "M", "G", "T"];
-    if bytes < 1024 {
-        return format!("{bytes}B");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1}{}", UNITS[unit])
-}
-
 fn rm(targets: &[String], all: bool, force: bool) -> Result<u8> {
-    let home = Home::from_env()?;
+    let (home, client) = connect()?;
     let mut failed: Option<anyhow::Error> = None;
     let mut removed = Vec::new();
     let mut remove = |id: Result<SandboxId>| match id
-        .and_then(|id| store::remove(&home, &id, force).map(|()| id))
+        .and_then(|id| client.delete(id.as_str(), force).map(|()| id))
     {
         Ok(id) => {
             if !json_mode() {
@@ -1524,12 +1585,12 @@ fn rm(targets: &[String], all: bool, force: bool) -> Result<u8> {
         }
     };
     if all {
-        for info in store::list(&home)? {
-            remove(SandboxId::parse(&info.meta.id));
+        for sandbox in client.list()? {
+            remove(SandboxId::parse(&sandbox.id));
         }
     } else {
         for target in targets {
-            remove(store::resolve(&home, target));
+            remove(resolve(&home, &client, target));
         }
     }
     if json_mode() {
@@ -1563,13 +1624,45 @@ fn doctor_command() -> Result<u8> {
     Ok(if passed { 0 } else { EXIT_FAILURE })
 }
 
+/// `enclo daemon`: runs the daemon of this home until it exits, or with
+/// `--check-config` reads the config file and says whether it loads.
+fn daemon_command(check_config: bool, home: Option<String>) -> Result<u8> {
+    let home = match home {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            if !dir.is_absolute() {
+                return Err(coded(
+                    Code::InvalidArgument,
+                    format!("--home must be an absolute path, got {}", dir.display()),
+                ));
+            }
+            Home::at(dir)
+        }
+        None => Home::from_env()?,
+    };
+    if check_config {
+        crate::config::load(&home)?;
+        if !json_mode() {
+            println!("{} loads", home.config_file().display());
+        }
+        return Ok(0);
+    }
+    enclo_daemon::daemon::run(home)?;
+    Ok(0)
+}
+
 fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {
-    let home = Home::from_env()?;
-    let id = store::resolve(&home, target)?;
-    let which = match (number, all) {
-        (Some(number), _) => Some(number),
-        (None, true) => None,
-        (None, false) => match exec::running(&home, &id)?.as_slice() {
+    let (home, client) = connect()?;
+    let id = resolve(&home, &client, target)?;
+    let running: Vec<u64> = client
+        .execs(id.as_str(), true)?
+        .iter()
+        .map(|exec| exec.id)
+        .collect();
+    let which: Vec<u64> = match (number, all) {
+        (Some(number), _) => vec![number],
+        (None, true) => running,
+        (None, false) => match running.as_slice() {
             [] => {
                 if json_mode() {
                     print_doc(&json!({ "sandbox": id.as_str(), "ended": [], "pending": [] }));
@@ -1578,7 +1671,7 @@ fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {
                 }
                 return Ok(0);
             }
-            [only] => Some(*only),
+            [only] => vec![*only],
             several => {
                 let list: Vec<String> = several.iter().map(u64::to_string).collect();
                 return Err(coded(
@@ -1593,48 +1686,73 @@ fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {
             }
         },
     };
-    let reply = exec::kill_reply(&home, &id, which)?;
+    let (mut ended, mut pending) = (Vec::new(), Vec::new());
+    for number in which {
+        let signalled = client.signal(id.as_str(), number)?;
+        if signalled.ended {
+            ended.push(number);
+        }
+        if signalled.pending {
+            pending.push(number);
+        }
+    }
     if json_mode() {
         print_doc(&json!({
-            "sandbox": id.as_str(), "ended": reply.ended, "pending": reply.pending,
+            "sandbox": id.as_str(), "ended": ended, "pending": pending,
         }));
-        return Ok(if reply.pending.is_empty() {
-            0
-        } else {
-            EXIT_FAILURE
-        });
+        return Ok(if pending.is_empty() { 0 } else { EXIT_FAILURE });
     }
-    if reply.ended.is_empty() && reply.pending.is_empty() {
+    if ended.is_empty() && pending.is_empty() {
         println!("sandbox {id} is not running a command");
     }
-    for number in &reply.ended {
+    for number in &ended {
         println!("ended exec {number} in {id}");
     }
-    for number in &reply.pending {
+    for number in &pending {
         eprintln!("enclo: exec {number} in {id} was still running when enclo stopped waiting");
     }
-    Ok(if reply.pending.is_empty() {
-        0
-    } else {
-        EXIT_FAILURE
-    })
+    Ok(if pending.is_empty() { 0 } else { EXIT_FAILURE })
 }
 
 fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
-    let home = Home::from_env()?;
-    let grace_ms = grace_secs.saturating_mul(1000);
+    let (home, client) = connect()?;
+    let request = StopSandbox {
+        grace_secs: Some(grace_secs),
+        if_idle: false,
+    };
     let outcomes: Vec<(String, Result<vm::Stopped>)> = if all {
-        vm::stop_all(&home, grace_ms)
+        // The ones that are up, all at once, as the interim command did.
+        let up: Vec<String> = client
+            .list()?
             .into_iter()
-            .map(|(id, outcome)| (id.to_string(), outcome))
+            .filter(|s| !matches!(s.state, SandboxState::Stopped | SandboxState::Failed))
+            .map(|s| s.id)
+            .collect();
+        let threads: Vec<_> = up
+            .into_iter()
+            .map(|id| {
+                let (client, request) = (client.clone(), request.clone());
+                std::thread::spawn(move || {
+                    let outcome = client
+                        .stop(&id, &request)
+                        .map(|stopped| views::stopped_of(&stopped));
+                    (id, outcome)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().ok())
             .collect()
     } else {
         targets
             .iter()
-            .map(|target| match store::resolve(&home, target) {
+            .map(|target| match resolve(&home, &client, target) {
                 Ok(id) => (
                     id.to_string(),
-                    vm::shutdown(&home, &id, grace_ms, Reason::Stop),
+                    client
+                        .stop(id.as_str(), &request)
+                        .map(|stopped| views::stopped_of(&stopped)),
                 ),
                 Err(err) => (target.clone(), Err(err)),
             })
@@ -1684,9 +1802,238 @@ fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
     Ok(if failed { EXIT_FAILURE } else { 0 })
 }
 
+/// A client of this home's daemon, which is started when none answers.
+fn connect() -> Result<(Home, Client)> {
+    let home = Home::from_env()?;
+    let program = std::env::current_exe().context("finding this program, to start the daemon")?;
+    let client = enclo_api::connect::local(home.root(), &program)?;
+    Ok((home, client))
+}
+
+/// The id of a sandbox that exists, from what was typed: `current`, which
+/// is this client's own, an id, or a name, which the daemon looks up.
+fn resolve(home: &Home, client: &Client, text: &str) -> Result<SandboxId> {
+    if text == store::CURRENT {
+        let id = store::current(home)?.ok_or_else(|| {
+            anyhow::anyhow!("there is no current sandbox. Create one with `enclo new`")
+        })?;
+        return match client.find(id.as_str())? {
+            Some(_) => Ok(id),
+            None => Err(coded(
+                Code::NotFound,
+                format!("the current sandbox {id} no longer exists. Create one with `enclo new`"),
+            )),
+        };
+    }
+    SandboxId::parse(&client.get(text)?.id)
+}
+
+/// What the daemon is asked to start for a command line.
+fn start_of(command: &CommandSpec) -> StartExec {
+    views::start_of(command)
+}
+
+/// Copies an exec's output to `out` and `err` as the daemon has it, until
+/// the exec is over. Memory use is one read's worth, however much the
+/// command prints. When the caller's flag is raised the exec is ended and
+/// the sandbox is left as it is. A sink that stops accepting data is
+/// dropped and the command runs on.
+fn follow(
+    client: &Client,
+    id: &SandboxId,
+    number: u64,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<Followed> {
+    let mut at = Offsets::default();
+    let mut reconnects = 0;
+    let (mut out_open, mut err_open) = (true, true);
+    let mut ended: Option<Instant> = None;
+    loop {
+        let read = client.output(
+            id.as_str(),
+            number,
+            &OutputQuery {
+                stdout: Some(at.stdout),
+                stderr: Some(at.stderr),
+                wait_ms: Some(250),
+                // Small, so this process stays small however much it
+                // copies: a read is JSON, and a byte can take six there.
+                max_bytes: Some(128 * 1024),
+                ..OutputQuery::default()
+            },
+        );
+        let output = match read {
+            Ok(output) => output,
+            // The daemon went away under the command, which runs on in its
+            // sandbox. A new daemon adopts it, and the reading goes on from
+            // where it was.
+            Err(e) if lost_daemon(&e) && reconnects < MAX_RECONNECTS => {
+                reconnects += 1;
+                eprintln!("enclo: the daemon went away, so a new one is started: {e:#}");
+                let home = Home::from_env()?;
+                let program = std::env::current_exe()?;
+                enclo_api::connect::local(home.root(), &program)?;
+                continue;
+            }
+            Err(e) if code_of(&e) == Code::NotFound => {
+                return Err(coded(
+                    Code::Unavailable,
+                    format!("sandbox {id} was removed while the command ran"),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let stdout = views::bytes_of(&output.stdout.head)?;
+        let stderr = views::bytes_of(&output.stderr.head)?;
+        if out_open && !stdout.is_empty() {
+            out_open = out.write_all(&stdout).and_then(|()| out.flush()).is_ok();
+        }
+        if err_open && !stderr.is_empty() {
+            err_open = err.write_all(&stderr).and_then(|()| err.flush()).is_ok();
+        }
+        at = Offsets {
+            stdout: output.stdout.next,
+            stderr: output.stderr.next,
+        };
+        let moved = !stdout.is_empty() || !stderr.is_empty();
+        // With a result in hand, keep reading until both files are read to
+        // the end.
+        if let Some(result) = views::result_of(&output.exec) {
+            if !moved {
+                return Ok(match ended {
+                    Some(_) => Followed::Interrupted(Some(result)),
+                    None => Followed::Finished(result),
+                });
+            }
+            continue;
+        }
+        match ended {
+            None if INTERRUPTED.load(Ordering::Relaxed) => {
+                client.signal(id.as_str(), number)?;
+                ended = Some(Instant::now());
+            }
+            Some(at) if at.elapsed() >= Duration::from_secs(10) => {
+                return Ok(Followed::Interrupted(None));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `enclo status`: where sandboxes run and what holds the daemon there. It
+/// starts nothing: a daemon that is not running is reported as such.
+fn status_command() -> Result<u8> {
+    let home = Home::from_env()?;
+    let socket = enclo_api::connect::run_dir(home.root()).join(enclo_api::connect::SOCKET);
+    let endpoint = format!("unix://{}", socket.display());
+    let running = enclo_api::connect::running(home.root())?;
+    let (node, sandboxes) = match &running {
+        Some(client) => (Some(client.node()?), Some(client.list()?)),
+        None => (None, None),
+    };
+    let up = |sandboxes: &[enclo_api::types::Sandbox]| {
+        sandboxes
+            .iter()
+            .filter(|s| !matches!(s.state, SandboxState::Stopped | SandboxState::Failed))
+            .count()
+    };
+    if json_mode() {
+        print_doc(&json!({
+            "context": "local",
+            "endpoint": endpoint,
+            "client_version": env!("CARGO_PKG_VERSION"),
+            "daemon": node.as_ref().map(|n| json!({
+                "version": n.version, "pid": n.pid, "started_at": n.started_at,
+            })),
+            "sandboxes": sandboxes.as_ref().map(Vec::len),
+            "running": sandboxes.as_deref().map(up),
+            "committed_memory_mib": node.as_ref().map(|n| n.capacity.committed_memory_mib),
+            "memory_mib": node.as_ref().map(|n| n.capacity.memory_mib),
+        }));
+        return Ok(0);
+    }
+    println!("context    local");
+    println!("endpoint   {endpoint}");
+    println!("client     {}", env!("CARGO_PKG_VERSION"));
+    match (&node, &sandboxes) {
+        (Some(node), Some(sandboxes)) => {
+            println!(
+                "daemon     {}, pid {}, up since {}",
+                node.version, node.pid, node.started_at
+            );
+            println!("sandboxes  {}, {} running", sandboxes.len(), up(sandboxes));
+            println!(
+                "memory     {} of {} MiB committed",
+                node.capacity.committed_memory_mib, node.capacity.memory_mib
+            );
+        }
+        _ => println!("daemon     not running. The next command that needs it starts it"),
+    }
+    Ok(0)
+}
+
+/// `enclo node`: the host's capacity, what running sandboxes hold of it,
+/// and the one size a sandbox's disk has.
+fn node_command() -> Result<u8> {
+    let (_, client) = connect()?;
+    let node = client.node()?;
+    if json_mode() {
+        print_doc(&serde_json::to_value(&node)?);
+        return Ok(0);
+    }
+    let c = &node.capacity;
+    println!(
+        "host       {} {}, {} cores, {} MiB",
+        node.os, node.arch, c.host_cpus, c.host_memory_mib
+    );
+    println!(
+        "vcpus      {} of {} committed, {} per core",
+        c.committed_cpus,
+        c.cpus,
+        c.cpus / c.host_cpus.max(1)
+    );
+    println!(
+        "memory     {} of {} MiB committed",
+        c.committed_memory_mib, c.memory_mib
+    );
+    println!(
+        "running    {} sandbox{}",
+        c.running_sandboxes,
+        if c.running_sandboxes == 1 { "" } else { "es" }
+    );
+    println!(
+        "sandbox    at most {} vCPUs and {} MiB, by default {} and {} MiB",
+        c.max_sandbox_cpus, c.max_sandbox_memory_mib, c.default_cpus, c.default_memory_mib
+    );
+    println!(
+        "disk       {} MiB per sandbox, the one size there is; {} free",
+        node.disk.sandbox_disk_mib,
+        human_bytes(node.disk.free_bytes)
+    );
+    println!("images     {}", node.images.join(", "));
+    println!("policies   {}", node.policies.join(", "));
+    println!("daemon     {}, pid {}", node.version, node.pid);
+    let failing: Vec<String> = node
+        .health
+        .checks
+        .iter()
+        .filter(|check| !check.ok)
+        .map(|check| format!("{}: {}", check.name, check.detail))
+        .collect();
+    if failing.is_empty() {
+        println!("health     ok");
+        Ok(0)
+    } else {
+        println!("health     {}", failing.join("; "));
+        Ok(EXIT_FAILURE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::State;
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| (*w).to_owned()).collect()
@@ -1860,6 +2207,24 @@ mod tests {
     }
 
     #[test]
+    fn status_node_uninstall_and_daemon_parse() {
+        assert_eq!(parsed(&["status"]), Invocation::Status);
+        assert_eq!(parsed(&["node"]), Invocation::Node);
+        assert_eq!(
+            parsed(&["uninstall", "--yes"]),
+            Invocation::Uninstall { yes: true }
+        );
+        assert_eq!(
+            parsed(&["daemon", "--home", "/h"]),
+            Invocation::Daemon {
+                check_config: false,
+                home: Some("/h".to_owned())
+            }
+        );
+        assert!(refused(&["status", "now"]).contains("takes no argument"));
+    }
+
+    #[test]
     fn new_takes_its_options_in_any_form() {
         assert_eq!(
             parsed(&["new"]),
@@ -1871,6 +2236,7 @@ mod tests {
                 no_network: false,
                 json: false,
                 name: None,
+                ttl_secs: None,
             }
         );
         assert_eq!(
@@ -1886,7 +2252,9 @@ mod tests {
                 "--idle-timeout",
                 "15m",
                 "--name",
-                "dev-2"
+                "dev-2",
+                "--ttl",
+                "4h"
             ]),
             Invocation::New {
                 cpus: Some(4),
@@ -1896,8 +2264,10 @@ mod tests {
                 no_network: true,
                 json: true,
                 name: Some("dev-2".to_owned()),
+                ttl_secs: Some(4 * 3600),
             }
         );
+        assert!(refused(&["new", "--ttl", "later"]).contains("--ttl"));
         assert!(refused(&["new", "--name", "Dev"]).contains("--name"));
         assert!(refused(&["new", "--name", "current"]).contains("--name"));
         for (text, secs) in [("0", 0), ("3", 3), ("2h", 7200)] {

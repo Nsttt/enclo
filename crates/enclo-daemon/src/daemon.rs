@@ -1,0 +1,258 @@
+//! `enclo daemon`: the per-user daemon, from start to exit.
+//!
+//! A client starts it when nothing answers on `run/enclod.sock`, in a
+//! session of its own with its output in `log/enclod.log`. Then:
+//!
+//! 1. It takes `run/enclod.pid` with `flock` for its whole life, so two
+//!    daemons never share a home and its `state.db`. One that finds the
+//!    lock held exits at once.
+//! 2. It removes a socket nobody answers on, left by a daemon that crashed,
+//!    and binds its own with mode 0600. A path too long for `sockaddr_un`
+//!    is bound from inside `run/`.
+//! 3. It opens `state.db`, and the reconciler adopts what runs: see
+//!    `service/reconcile.rs`.
+//! 4. It serves `/v1` and accepts a connection only from a peer whose user
+//!    id is its own. Everyone it lets in is an administrator of every
+//!    sandbox of this home.
+//! 5. Every few seconds the reconciler runs again. The daemon exits when it
+//!    was asked to, on SIGTERM or SIGINT, when its socket is gone or is no
+//!    longer the one it bound, and when it is idle: no request for the idle
+//!    period, `ENCLO_DAEMON_IDLE_EXIT_SECS`, ten minutes by default, and no
+//!    sandbox that is up or changing state.
+//!
+//! Sandboxes outlive it. Exiting stops none of them, and the next daemon
+//! adopts them.
+//!
+//! What this file leaves out: the system daemon of milestone 2, with its
+//! socket for the `enclo` group and its systemd unit.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use enclo_api::connect::{self, SOCKET};
+
+use crate::home::Home;
+use crate::server;
+use crate::service::{Daemon, VERSION, reconcile};
+
+/// The lock the daemon holds for its life, with its pid in it.
+pub const PID_FILE: &str = "enclod.pid";
+/// How often the reconciler runs.
+const TICK: Duration = Duration::from_secs(5);
+
+/// Runs the daemon of `home` until it exits.
+pub fn run(home: Home) -> Result<()> {
+    home.ensure()?;
+    let run_dir = connect::run_dir(home.root());
+    crate::files::ensure_private_dir(&run_dir)
+        .with_context(|| format!("creating {}", run_dir.display()))?;
+    let pid = match take_pid_lock(&run_dir)? {
+        Some(lock) => lock,
+        None => bail!(
+            "another enclo daemon holds {}",
+            run_dir.join(PID_FILE).display()
+        ),
+    };
+    let socket = run_dir.join(SOCKET);
+    clear_stale(&run_dir, &socket)?;
+    let listener = enclo_api::unix::bind(&run_dir, SOCKET)
+        .with_context(|| format!("binding {}", socket.display()))?;
+    listener.set_nonblocking(true)?;
+    let bound = inode(&socket).context("reading the socket it bound")?;
+
+    let daemon = Arc::new(Daemon::open(home)?);
+    eprintln!(
+        "enclod: version {VERSION}, pid {}, serving {}",
+        std::process::id(),
+        socket.display()
+    );
+    match reconcile::pass(&daemon) {
+        Ok(found) => eprintln!("enclod: {} sandboxes at start", found.sandboxes),
+        Err(err) => eprintln!("enclod: reconciling at start: {err:#}"),
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("enclod")
+        .build()
+        .context("starting the runtime")?;
+    let outcome = runtime.block_on(serve(daemon.clone(), listener, socket.clone(), bound, pid));
+    // Removed only while it is still this daemon's: a newer one may have
+    // bound its own in its place.
+    if inode(&socket) == Some(bound) {
+        let _ = fs::remove_file(&socket);
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    eprintln!("enclod: exited");
+    outcome
+}
+
+/// Takes the pid lock, or `None` when another daemon holds it.
+fn take_pid_lock(run_dir: &Path) -> Result<Option<fs::File>> {
+    let path = run_dir.join(PID_FILE);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| format!("locking {}", path.display()));
+    }
+    file.set_len(0)?;
+    writeln!(file, "{}", std::process::id())?;
+    Ok(Some(file))
+}
+
+/// Removes a socket nobody answers on. One that answers belongs to a
+/// daemon this one must not replace.
+fn clear_stale(run_dir: &Path, socket: &Path) -> Result<()> {
+    if fs::symlink_metadata(socket).is_err() {
+        return Ok(());
+    }
+    if enclo_api::unix::connect(run_dir, SOCKET, Duration::from_secs(1))?.is_some() {
+        bail!("a daemon already answers on {}", socket.display());
+    }
+    fs::remove_file(socket).with_context(|| format!("removing the stale {}", socket.display()))
+}
+
+fn inode(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// A Unix listener that lets in only this user.
+struct PeerChecked {
+    inner: tokio::net::UnixListener,
+    uid: u32,
+}
+
+impl axum::serve::Listener for PeerChecked {
+    type Io = tokio::net::UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == self.uid => return (stream, addr),
+                    Ok(cred) => eprintln!(
+                        "enclod: refused a connection from user {}, not this daemon's",
+                        cred.uid()
+                    ),
+                    // A client that only looked whether the daemon is there
+                    // has hung up already, and there is nothing to refuse.
+                    Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
+                    Err(e) => eprintln!("enclod: refused a connection whose peer is unknown: {e}"),
+                },
+                Err(e) => {
+                    eprintln!("enclod: accepting: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// How long requests under way may take once the daemon is exiting.
+const DRAIN: Duration = Duration::from_secs(65);
+
+async fn serve(
+    daemon: Arc<Daemon>,
+    listener: std::os::unix::net::UnixListener,
+    socket: PathBuf,
+    bound: (u64, u64),
+    pid: fs::File,
+) -> Result<()> {
+    let listener = PeerChecked {
+        inner: tokio::net::UnixListener::from_std(listener)?,
+        // SAFETY: getuid cannot fail.
+        uid: unsafe { libc::getuid() },
+    };
+    let watcher = daemon.clone();
+    let watched = socket.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(TICK);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let d = watcher.clone();
+            let found = tokio::task::spawn_blocking(move || reconcile::pass(&d)).await;
+            match found {
+                Ok(Ok(found)) if !found.busy && watcher.quiet() => {
+                    eprintln!("enclod: idle, so exiting");
+                    watcher.exit();
+                }
+                Ok(Err(err)) => eprintln!("enclod: reconciling: {err:#}"),
+                _ => {}
+            }
+            if !watcher.is_exiting() && inode(&watched) != Some(bound) {
+                eprintln!(
+                    "enclod: {} is gone or replaced, so exiting",
+                    watched.display()
+                );
+                watcher.exit();
+            }
+        }
+    });
+    let stopper = daemon.clone();
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    let notify = stopped.clone();
+    let stop = async move {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut int =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        let mut look = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = look.tick() => {}
+                _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {
+                    eprintln!("enclod: SIGTERM");
+                    break;
+                }
+                _ = async { match int.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {
+                    eprintln!("enclod: SIGINT");
+                    break;
+                }
+            }
+            if stopper.is_exiting() {
+                break;
+            }
+        }
+        // From here a client finds no daemon and starts one, which must be
+        // able to bind and lock while this one finishes what is under way.
+        stopper.exit();
+        if inode(&socket) == Some(bound) {
+            let _ = fs::remove_file(&socket);
+        }
+        drop(pid);
+        notify.notify_one();
+    };
+    let serving = axum::serve(listener, server::router(daemon)).with_graceful_shutdown(stop);
+    tokio::select! {
+        served = serving => served.context("serving"),
+        () = async {
+            stopped.notified().await;
+            tokio::time::sleep(DRAIN).await;
+        } => {
+            eprintln!("enclod: requests still under way after {}s", DRAIN.as_secs());
+            Ok(())
+        }
+    }
+}
