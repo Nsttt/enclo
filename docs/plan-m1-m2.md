@@ -125,4 +125,12 @@ Each step names the design sections it implements.
   KVM inside KVM on x86-64 (Xeon E3-1245 v5 under Proxmox, VM with
   `cpu: host`): 748.11 ms to hello, 776.95 ms to ready, guest kernel to
   agent 315.88 ms, default m0 spec. One run. Step 13 measures it properly.
-- 2026-12-01: the four milestone 1 tracks started.
+- 2026-12-01: the four milestone 1 tracks started. Four at once ran into
+  the model provider's rate limits, so the Images, Network and Release
+  tracks were stopped and the tracks now run one at a time, Daemon first.
+  What the stopped tracks had pushed stays on their branches:
+  `feat/deploy-network` at `4ab75b3` (the three policies, the floor, the
+  rebinding filter, doctor naming the resolver), `feat/deploy-release` at
+  `35e7881` (signed manifests, the dist copy, the Seatbelt profile; the
+  signing key is the `ENCLO_RELEASE_SIGNING_KEY` Actions secret).
+  `feat/deploy-images` had pushed nothing.
