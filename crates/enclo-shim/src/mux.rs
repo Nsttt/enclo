@@ -318,7 +318,11 @@ impl Mux {
     /// Writes one frame, by `deadline` at most. A frame that could not be
     /// written in time marks the agent unhealthy.
     pub fn write(&self, deadline: Instant, frame: &Frame) -> io::Result<()> {
-        let written = lock(&self.writer).write(deadline, frame);
+        self.write_with(&mut lock(&self.writer), deadline, frame)
+    }
+
+    fn write_with(&self, writer: &mut Link, deadline: Instant, frame: &Frame) -> io::Result<()> {
+        let written = writer.write(deadline, frame);
         if let Err(e) = &written
             && session::timed_out(e)
         {
@@ -331,8 +335,24 @@ impl Mux {
         self.write(Instant::now() + WRITE_DEADLINE, &Frame::on(stream, body))
     }
 
+    /// Hands a command to the agent, unless a power-off was sent first.
+    /// The check is made under the writer's lock, which `poweroff` takes
+    /// after it sets the flag, so a start goes out before the power-off,
+    /// which then ends the command, or not at all. An agent that is
+    /// powering off is never asked to start something.
     pub fn exec_start(&self, stream: u32, start: ExecStart, deadline: Instant) -> io::Result<()> {
-        self.write(deadline, &Frame::on(stream, Body::ExecStart(start)))
+        let mut writer = lock(&self.writer);
+        if self.powering_off() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the sandbox is powering off",
+            ));
+        }
+        self.write_with(
+            &mut writer,
+            deadline,
+            &Frame::on(stream, Body::ExecStart(start)),
+        )
     }
 
     pub fn signal(&self, stream: u32, signal: i32) -> io::Result<()> {
@@ -813,6 +833,26 @@ pub(crate) mod tests {
         assert_eq!(
             asked.try_iter().collect::<Vec<_>>(),
             [Frame::control(Body::Poweroff(Poweroff { grace_ms: 5000 }))]
+        );
+    }
+
+    #[test]
+    fn a_start_after_poweroff_is_refused_and_never_sent() {
+        let (mux, asked) = mux_with_agent(|frame| match frame.body {
+            Some(Body::Poweroff(_)) => vec![bye(true)],
+            _ => Vec::new(),
+        });
+        let (out, err) = counting();
+        let (stream, _) = mux.open(out, err, None);
+        mux.poweroff(0, Duration::from_secs(5)).unwrap();
+        let far = Instant::now() + Duration::from_secs(5);
+        let refused = mux
+            .exec_start(stream, ExecStart::default(), far)
+            .unwrap_err();
+        assert!(!session::timed_out(&refused), "{refused}");
+        assert_eq!(
+            asked.try_iter().collect::<Vec<_>>(),
+            [Frame::control(Body::Poweroff(Poweroff { grace_ms: 0 }))]
         );
     }
 
