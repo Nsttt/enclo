@@ -227,8 +227,8 @@ export function Home() {
             <h2 className="bk-visually-hidden">Step 1: install</h2>
             <CopyCommand command={INSTALL} label="install" />
             <p className="bk-note">
-              For Apple silicon Macs with Homebrew. On Linux,{' '}
-              <Link href="/guide/building">build from source</Link>.
+              For Apple silicon Macs with Homebrew. On Linux x86-64,{' '}
+              <Link href="/guide/quickstart">install the release tarball</Link>.
             </p>
           </div>
         </div>

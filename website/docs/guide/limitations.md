@@ -8,18 +8,23 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
 ## Where it has run
 
 - The Homebrew package supports Apple silicon Macs, and `brew upgrade` installs
-  updates. On Linux, build from source.
-- The release was built on one Mac and tested via the Homebrew tap on two
-  machines: an M1 Max running macOS 27.0.1 and an M4 Max running macOS 27.2.1.
-  It has not been run on any other Mac or earlier macOS version.
+  updates. Linux x86-64 has a release tarball with an `install.sh`. Linux
+  arm64 builds from source.
+- Release 0.2.0 was tested via the Homebrew tap on two machines: an M1 Max
+  running macOS 27.0.1 and an M4 Max running macOS 27.2.1. Release 0.3.0 has
+  run from its tarball on the M4 Max, and not yet through `brew upgrade`.
+  Neither has been run on any other Mac or earlier macOS version.
 - Release 0.1.0 was tested on macOS arm64 and in a Linux arm64 VM. Version
-  0.2.0, which adds persistent running sandboxes, has run only on macOS arm64
-  so far; its Linux host code compiles but has not yet been run.
+  0.2.0, which added persistent running sandboxes, ran only on macOS arm64.
 - On a Linux host running inside a virtual machine, boot is slower and scales
   with sandbox memory: about 15 s at the default 2048 MiB and under 2 s at
   1024 MiB on the VM we tested. `enclo doctor` warns when it detects this, and
   `enclo config set sandbox.defaults.memory 1024MiB` lowers the default.
-- The `enclo` binary has not been run on Linux x86-64.
+- Release 0.3.0 for Linux x86-64 was installed with its `install.sh` on one
+  machine, a Debian 13 virtual machine with nested KVM, where `enclo doctor`
+  passed and a sandbox booted in under a second. Bare metal and other
+  distributions have not run it yet, and neither has `enclo deploy` to a
+  fresh host.
 
 ## Trust and security
 

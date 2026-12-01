@@ -30,10 +30,23 @@ the first sandbox downloads nothing.
   </Tab>
   <Tab label="Linux">
 
-Linux packages are not available yet. Build from source on a machine with
-`/dev/kvm` by following [Building from source](./building), and run
-`make install` (instead of `make m0`) to install under `~/.enclo`. It prints
-the `PATH` line to add to your shell startup file.
+For Linux x86-64 with glibc 2.34 or newer (Debian 12, Ubuntu 22.04, RHEL 9
+and later) and a `/dev/kvm` your user can open:
+
+```sh
+curl -fLO https://github.com/Nsttt/homebrew-enclo/releases/download/v0.3.0/enclo-0.3.0-linux-x86_64.tar.gz
+tar -xzf enclo-0.3.0-linux-x86_64.tar.gz
+./enclo-0.3.0-linux-x86_64/install.sh
+```
+
+`install.sh` installs into `~/.local`, or `/usr/local` when run as root, and
+needs no sudo. It prints the `PATH` line to add if `~/.local/bin` is not on
+your `PATH`. The release is self-contained like the Mac one: the VMM, the
+guest kernel and the Wolfi image are all in the tarball.
+
+If your user cannot open `/dev/kvm`, run `sudo usermod -aG kvm "$USER"` and
+log in again. Linux arm64 has no release yet: build from source by
+following [Building from source](./building).
 
   </Tab>
 </Tabs>
