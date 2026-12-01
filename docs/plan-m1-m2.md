@@ -13,9 +13,30 @@ the same commit, with a decision log entry when a decision changes.
 
 ## Conventions every piece follows
 
-- Dependencies stay few, as now: threads, no async runtime, no HTTP
-  framework. A new crate needs a reason in its commit message. SQLite comes
-  through `rusqlite` with its bundled build.
+- Dependencies follow the technology choices in
+  [Architecture](design/01-architecture.md#technology-choices): tokio,
+  axum and hyper for the daemon's HTTP and WebSocket, rustls for TLS,
+  SQLite in WAL mode through `rusqlite` with its bundled build. The shim,
+  the agent and the guest stay as small as they are. Any other new crate
+  needs a reason in its commit message.
+- Crates follow the [repository layout](design/01-architecture.md#repository-layout).
+  Where building needs a different split, the layout section is corrected
+  in the same commit.
+
+## Tracks
+
+Steps 1 to 5 run as four parallel tracks, each on its own branch cut from
+`feat/deploy`, merged back into `feat/deploy` as they finish:
+
+| Track | Branch | Steps | Owns |
+| --- | --- | --- | --- |
+| Daemon | `feat/deploy-daemon` | 1, 2 | `enclo-api`, `enclo-store`, `enclo-daemon`, `enclo-mcp`, `enclo-cli` |
+| Images | `feat/deploy-images` | 3 | `enclo-image`, `guest/` image tooling |
+| Network | `feat/deploy-network` | 4 | `enclo-net`, the network parts of `enclo-shim` |
+| Release | `feat/deploy-release` | 5 | `packaging/`, `scripts/release*`, `.github/`, the Seatbelt parts of `enclo-shim` |
+
+A track that needs a change in a crate another track owns keeps that change
+small and says so in its commit message, so the merge stays easy.
 - Every piece ships with unit tests, and with checks in `scripts/e2e-cli.sh`
   or `scripts/e2e-mcp.py` when it changes what a user sees.
   `make test`, `cargo clippy --all-targets -- -D warnings` and `make e2e`
