@@ -735,6 +735,17 @@ mod tests {
                 }
             })
         };
+        // The output has to be flowing before settle starts listening. On a
+        // slow host the printer can take longer than QUIET to write its
+        // first line, and settle then rightly calls the command quiet.
+        let flowing = Instant::now();
+        while output_of(&wire.frames(), 1).is_empty() {
+            assert!(
+                flowing.elapsed() < Duration::from_secs(5),
+                "no output arrived"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
 
         let started = Instant::now();
         output.settle(None);
