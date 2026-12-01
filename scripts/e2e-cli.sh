@@ -480,8 +480,8 @@ run "$enclo" exec current -- sh -c 'echo "$0|$1"' "a b" 'c"d'
 same "arguments after -- reach the command untouched" "$out" 'a b|c"d'
 run "$enclo" exec current --cwd /tmp --env GREETING="hi there" 'echo "$GREETING from $PWD as $HOME"'
 same "--cwd and --env are applied, HOME defaults to /root" "$out" "hi there from /tmp as /root"
-run "$enclo" exec current "pwd; uname -s; cat /etc/alpine-release | cut -d. -f1"
-same "the default directory is /root, in Alpine Linux" "$(echo $out)" "/root Linux 3"
+run "$enclo" exec current "pwd; uname -s; . /etc/os-release; echo \$ID"
+same "the default directory is /root, in Wolfi Linux" "$(echo $out)" "/root Linux wolfi"
 run "$enclo" exec current -- /no/such/program
 same "a program that does not exist gives 127" "$status" 127
 run "$enclo" exec current --cwd /root/no-such-dir "echo hi"
@@ -517,10 +517,11 @@ echo "==> persistence"
 run "$enclo" exec current "echo kept > /root/note && mkdir -p /srv/data && echo more > /srv/data/file"
 run "$enclo" exec current "cat /root/note /srv/data/file"
 same "a file written by one exec is read by the next" "$(echo $out)" "kept more"
-run "$enclo" exec current "apk add --no-cache jq"
+# tree is not in the image, so it has to come from Wolfi's repository.
+run "$enclo" exec current "apk add --no-cache tree"
 same "apk add installs a package from the network" "$status" 0
-run "$enclo" exec current "echo '{\"answer\": 42}' | jq .answer"
-same "the package is still there in the next exec" "$out" 42
+run "$enclo" exec current "tree -i --noreport /srv/data"
+same "the package is still there in the next exec" "$(echo $out)" "/srv/data file"
 
 echo "==> network policy"
 # The host's own address on its network, its default gateway, and a
@@ -555,8 +556,9 @@ port=$(cat "$listener_port_file")
 same "the host's listener answers the host on $lan:$port" \
     "$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=5).read().decode().strip())' "http://$lan:$port/")" host
 # What the guest's wget says of a connection the stack refused at the SYN.
+# It is GNU wget, which -q would silence, so -nv: errors and nothing else.
 refused='Connection refused'
-fetch() { "$enclo" exec current "wget -T 5 -q -O - $1 2>&1; echo status=\$?"; }
+fetch() { "$enclo" exec current "wget -T 5 -nv -O - $1 2>&1; echo status=\$?"; }
 run "$enclo" exec current "wget -T 10 -q -O /dev/null https://example.org/ && echo loaded"
 same "a public URL loads from inside the sandbox" "$out" loaded
 run fetch "http://127.0.0.1:$port/"
@@ -569,7 +571,7 @@ if [ -n "$gateway" ]; then
 else
     echo "  skip  the host has no default gateway to try"
 fi
-run "$enclo" exec current "wget -T 5 -q -O - http://1.1.1.1:53/ 2>&1; wget -T 5 -q -O - http://1.1.1.1:853/ 2>&1"
+run "$enclo" exec current "wget -T 5 -nv -O - http://1.1.1.1:53/ 2>&1; wget -T 5 -nv -O - http://1.1.1.1:853/ 2>&1"
 same "DNS and DNS over TLS to a resolver of the guest's choosing are refused" \
     "$(printf '%s\n' "$out" | grep -c "$refused")" 2
 # A public name that resolves to a private address: DNS rebinding. The host
@@ -613,7 +615,7 @@ same "a sandbox with the policy open is made" "$status" 0
 printf '%s\n' "$current_before" >"$ENCLO_HOME/current"
 run "$enclo" exec wide "wget -T 10 -q -O /dev/null https://example.org/ && echo loaded"
 same "it reaches a public URL" "$out" loaded
-run "$enclo" exec wide "wget -T 5 -q -O - http://$lan:$port/ 2>&1; echo status=\$?"
+run "$enclo" exec wide "wget -T 5 -nv -O - http://$lan:$port/ 2>&1; echo status=\$?"
 holds "and the floor still refuses the host's own address, $lan, under it" "$out" "$refused"
 check "the open sandbox is removed" "$enclo" rm --force wide
 check "and network.open is unset again" "$enclo" config unset network.open
@@ -696,15 +698,16 @@ if [ -n "$dumpe2fs" ]; then
 else
     echo "  skip  the disk was unmounted: dumpe2fs not found"
 fi
-run "$enclo" exec current "cat /root/note; jq --version >/dev/null && echo jq-ok"
-same "the sandbox boots again, with its files and packages" "$(echo $out)" "kept jq-ok"
+run "$enclo" exec current "cat /root/note; tree --version >/dev/null && echo tree-ok"
+same "the sandbox boots again, with its files and packages" "$(echo $out)" "kept tree-ok"
 same "and that exec succeeds" "$status" 0
 
 echo "==> a mount left inside the sandbox"
 # A mount outlives the processes of the command that made it. Left inside
 # the workload's root it keeps the root busy, and the writable disk under
-# it, unless the guest takes it away before it unmounts.
-run "$enclo" exec current "mount -t tmpfs none /mnt && echo left > /root/mounted && cat /root/mounted"
+# it, unless the guest takes it away before it unmounts. Wolfi's busybox has
+# no mount, so it comes from its own package, and Wolfi has no /mnt.
+run "$enclo" exec current "apk add -q --no-cache mount >/dev/null && mkdir -p /mnt && mount -t tmpfs none /mnt && echo left > /root/mounted && cat /root/mounted"
 same "a command may mount a filesystem and leave it mounted" "$out$status" left0
 run "$enclo" stop "$id"
 same "the guest still shuts down cleanly" "$(ending_of "$id")" "stop clean"
@@ -918,8 +921,8 @@ same "new --from succeeds" "$status" 0
 fork=$(printf '%s\n' "$out" | sed -n 's/.*"id": "\(sb_[a-z0-9]*\)".*/\1/p')
 holds "--json describes the new sandbox" "$out" "\"forked_from\": \"$id\""
 check "the fork has an id of its own" test -n "$fork" -a "$fork" != "$id"
-run "$enclo" exec "$fork" "cat /root/note; jq --version >/dev/null && echo jq-ok; echo fork > /root/note"
-same "the fork starts with the parent's files and packages" "$(echo $out)" "kept jq-ok"
+run "$enclo" exec "$fork" "cat /root/note; tree --version >/dev/null && echo tree-ok; echo fork > /root/note"
+same "the fork starts with the parent's files and packages" "$(echo $out)" "kept tree-ok"
 run "$enclo" exec "$id" "cat /root/note"
 same "a write in the fork does not reach the parent" "$out" kept
 same "current now means the fork" "$(cat "$ENCLO_HOME/current")" "$fork"
@@ -975,7 +978,7 @@ if command -v mkfs.erofs >/dev/null || [ -x /opt/homebrew/bin/mkfs.erofs ]; then
     holds "enclo image pull pulls and builds an image" "$out$status" '^img_[0-9a-f]{12} +alpine:3\.21 .*0$'
     image_id=$(printf '%s\n' "$out" | awk '{ print $1 }')
     run "$enclo" image ls
-    holds "enclo image ls lists it beside the bundled one" "$out" 'img_bundled +alpine .*comes with enclo'
+    holds "enclo image ls lists it beside the bundled one" "$out" 'img_bundled +wolfi .*comes with enclo'
     holds "with its reference" "$out" "$image_id +alpine:3\\.21"
     run "$enclo" run --image alpine:3.21 "cat /etc/alpine-release; echo \$PATH"
     holds "a sandbox boots from it" "$out" '^3\.21\.'

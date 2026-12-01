@@ -1,8 +1,9 @@
 # Enclo
 
 Enclo gives an AI agent harness sandboxes on your own machine. Each sandbox
-is a microVM running Alpine Linux, so Claude Code or Codex can clone
-a repository, install packages and run code with no access to your files.
+is a microVM running [Wolfi](https://wolfi.dev) Linux, so Claude Code or
+Codex can clone a repository, install packages and run code with no access
+to your files.
 
 ## Quickstart
 
@@ -14,9 +15,9 @@ On an Apple Silicon Mac with [Homebrew](https://brew.sh):
 brew install nsttt/enclo/enclo
 ```
 
-This needs internet access and no sudo. Homebrew installs the VMM, and the
-install downloads Alpine's root filesystem from Alpine and builds the guest
-image from it.
+This needs internet access and no sudo. The release carries everything a
+sandbox boots, the VMM and the Wolfi root image included, so the first
+sandbox downloads nothing.
 
 On Linux there is no package yet, so you build from a clone on a machine
 with `/dev/kvm`. [Building from source](docs/building.md) has the steps for
@@ -68,7 +69,7 @@ unit tests through the enclo tools.
 
 | Property | Value |
 | --- | --- |
-| Type | A microVM running Alpine Linux 3.24.4, with your machine's architecture |
+| Type | A microVM running Wolfi Linux, with glibc and your machine's architecture. [The sandbox image](#the-sandbox-image) has what is in it |
 | Size | By default 2 vCPUs, 2048 MiB of memory and a 64 GiB sparse disk. A fresh one takes about 5.5 MB on your disk |
 | Network | The internet. Loopback, private ranges and the cloud metadata address are refused |
 | Lifetime | The first command boots it, in about 0.2 s on Apple silicon, and it stays up. It shuts down after 15 minutes with no command running, and the next command boots it again |
@@ -118,8 +119,8 @@ into `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code. `enclo setup
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is an Alpine Linux microVM and you are root. Install tools with
-  `apk add`. It uses musl, so binaries built for glibc do not run as they are.
+- A sandbox is a Wolfi Linux microVM and you are root. Install tools with
+  `apk add`. It uses glibc, so most prebuilt Linux binaries run as they are.
 - It has internet access and no access to this computer: no directory of it
   is shared. Copy a project in with `push`, which leaves out what .gitignore
   does, and read files back with `read_file`, with `encoding: "base64"` for
@@ -147,7 +148,7 @@ The same thing by hand, which helps when something goes wrong:
 ```
 enclo doctor                    # checks the install and boots a sandbox
 enclo new --name dev            # prints an id such as sb_k3m9x2pq
-enclo exec dev "apk add git && git --version"
+enclo exec dev "apk add python3 && python3 --version"
 enclo exec dev -- ls -la /root
 enclo push dev ~/code/app       # to /root/app, without what .gitignore leaves out
 enclo pull dev /root/app/dist . # back out, as cp would
@@ -163,6 +164,42 @@ Every command takes `--json` and prints one JSON document. A failure ends
 with a line `{"error": ..., "error_code": ...}`, and `enclo exec --json
 --stream` prints the output as JSON lines while it runs. `enclo help` has
 the rest.
+
+## The sandbox image
+
+Every sandbox boots [Wolfi](https://wolfi.dev) unless you ask for another
+image. Wolfi is the Linux distribution Chainguard builds its container
+images from. It uses glibc and `apk`, and its packages are rebuilt soon after
+upstream releases and security fixes. Since it is glibc, the prebuilt Linux
+binaries that release pages and installers hand out run as they are, which
+they did not on the Alpine that enclo booted before.
+
+The image that comes with enclo is small on purpose. It holds what Wolfi's
+`wolfi-base` package pulls in: busybox for the shell and the usual commands,
+`apk-tools`, glibc and the CA certificates, 19 packages and 9 MB in all.
+Anything else comes from Wolfi's repository, the same one Chainguard uses:
+
+```
+enclo exec dev "apk add python3 nodejs build-base"
+```
+
+`apk search NAME` finds a package. Wolfi names most packages the way Alpine
+and Debian do, and names versioned runtimes like `python-3.13` or
+`nodejs-22` when you need one version in particular.
+
+A sandbox can boot any public OCI image instead: `enclo new --image
+python:3.12`, `enclo run --image node:22-bookworm-slim COMMAND`, or the
+`image` argument of the MCP `create` tool. The first use pulls the image
+and builds a root image from it, which can take a minute. Commands then run
+with the image's environment. `enclo image ls` lists what is built,
+`enclo image pull REF` builds one ahead of time and `enclo image rm REF`
+removes it. `wolfi` and `default` name the image that comes with enclo, and
+`alpine` is Docker Hub's Alpine, pulled like any other.
+
+The packages of the default image and their versions are pinned in the
+repository, in `guest/wolfi.yaml` and `guest/wolfi.lock`, and a release
+holds the image built from them. [Building from source](docs/building.md#the-sandbox-image)
+says how to change what a new sandbox comes with.
 
 ## What to know
 
@@ -203,8 +240,11 @@ the rest.
   the version it booted with until it is stopped.
 - Docker and other container runtimes do not work inside a sandbox. Start
   services directly.
-- The guest is Alpine only, with no way yet to start from another image.
-  Tools built for glibc run only when installed in a compatible form.
+- A sandbox made before the default image became Wolfi cannot run commands
+  any more: its disk holds Alpine's `/bin` and `/lib`, which hide Wolfi's,
+  so a command fails with `cannot run sh`. `enclo pull` still copies its
+  files out, since it needs nothing from the image. Then remove it with
+  `enclo rm` and make a new one.
 - No directory of your machine is shared with a sandbox. Code gets in with
   `git clone`, `push` or `write_file`, and results come out through command
   output, `read_file` or `enclo pull`. The MCP tools cannot write to your
@@ -242,9 +282,9 @@ has and holds, and `enclo uninstall` takes everything off again.
 ## Where this is going
 
 This is an interim shape. The [design documents](docs/design/README.md)
-describe images from OCI registries, network policies and deploy to a
-remote machine, and none of that is built. The daemon and its API are. The
-[roadmap](docs/design/08-roadmap.md) says what comes first.
+describe where it is headed, and the
+[roadmap](docs/design/08-roadmap.md) says what comes first and what is
+built already.
 
 ## Development
 

@@ -1,42 +1,38 @@
 #!/usr/bin/env bash
-# Builds the two guest images that hold none of enclo's own code: the Alpine
+# Builds the two guest images that hold none of enclo's own code: the Wolfi
 # root image and an empty writable disk.
 #
 #   guest/mkimage.sh check  MKFS_EROFS
-#   guest/mkimage.sh alpine TARBALL
+#   guest/mkimage.sh lock
+#   guest/mkimage.sh wolfi  TARBALL
 #   guest/mkimage.sh rootfs MKFS_EROFS TARBALL OUT
 #   guest/mkimage.sh disk   MKE2FS OUT [SIZE]
-#   guest/mkimage.sh all    MKFS_EROFS MKE2FS DIR
 #
-# `alpine` makes TARBALL the pinned Alpine minirootfs for this machine's
-# architecture: it downloads it from Alpine unless the file is already there
-# with the right checksum. `rootfs` turns that tarball into the root image.
-# `all` does the three steps for an install: it leaves `rootfs.erofs` and
-# `sandbox-template.ext4` in DIR and keeps no tarball. It makes only what is
-# missing, and a template of another size again.
+# The root image is Wolfi, built with apko from the packages wolfi.yaml
+# lists, at the versions wolfi.lock pins. `lock` resolves wolfi.yaml again
+# and rewrites wolfi.lock: run it after editing wolfi.yaml, or to take
+# Wolfi's newer packages. `wolfi` makes TARBALL, an uncompressed root
+# filesystem tar for this machine's architecture, unless the one there was
+# built from the same lock. `rootfs` turns that tarball into the root image.
 #
-# `guest/build.sh` calls this, and a release carries a copy of it. So an
-# install from a release, such as the one Homebrew does, makes these images
-# from the same Alpine and with the same options as a build from source,
-# and the release itself holds no part of Alpine. The script reads nothing
-# else from this repository, and the caller names mkfs.erofs and mke2fs
-# because they are not always on PATH.
+# `guest/build.sh` calls this. A release carries the images it built, so
+# installing one downloads nothing and needs neither apko nor Wolfi's
+# server. The caller names mkfs.erofs and mke2fs because they are not
+# always on PATH.
 
 set -euo pipefail
 
-ALPINE_VERSION=3.24.4
-ALPINE_SHA256_aarch64=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de
-ALPINE_SHA256_x86_64=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+here=$(cd "$(dirname "$0")" && pwd)
+CONFIG=$here/wolfi.yaml
+LOCK=$here/wolfi.lock
 
 # mkfs.erofs defaults to the build host's page size, which is 16K on Apple
 # Silicon. The guest kernel uses 4K pages and cannot mount a larger block, so
 # the block size is pinned and an image built anywhere boots anywhere.
 EROFS_BLOCK_SIZE=4096
 # The size of a sandbox's disk. It is sparse, so this is a ceiling, not a
-# cost: an empty one takes about 5.5 MB on the host. SANDBOX_BYTES is the
-# same number, for checking a template that is already there.
+# cost: an empty one takes about 5.5 MB on the host.
 SANDBOX_SIZE=64G
-SANDBOX_BYTES=68719476736
 # The journal's size in MiB. mke2fs would give a 64 GiB filesystem a 512 MiB
 # journal, which the guest fills in on the host as it writes. 64 MiB is
 # what mke2fs gives an 8 GiB one.
@@ -60,8 +56,7 @@ sha256() {
     fi
 }
 
-# The block size option and tar mode both arrived in erofs-utils 1.7, and a
-# build without zlib has tar mode but cannot read a .tar.gz.
+# The block size option and tar mode both arrived in erofs-utils 1.7.
 check_erofs() {
     local mkfs_erofs=$1 help
     [ -x "$mkfs_erofs" ] || die "$mkfs_erofs is not an executable file"
@@ -72,10 +67,19 @@ check_erofs() {
         *--tar*) ;;
         *) die "$mkfs_erofs is too old, erofs-utils 1.7 or newer is needed. docs/building.md in the enclo repository says how to build one" ;;
     esac
-    # Without zlib the help lists neither spelling of the option.
-    case $help in
-        *gzip*) ;;
-        *) die "$mkfs_erofs was built without zlib and cannot read a .tar.gz. Rebuild erofs-utils with the zlib headers installed" ;;
+}
+
+need_apko() {
+    command -v apko >/dev/null ||
+        die "apko not found. On macOS: brew install apko. docs/building.md has Linux"
+}
+
+# The guest architecture is the host's: Wolfi's name for it.
+host_arch() {
+    case "$(uname -m)" in
+        arm64 | aarch64) echo aarch64 ;;
+        x86_64 | amd64) echo x86_64 ;;
+        *) die "unsupported host architecture $(uname -m)" ;;
     esac
 }
 
@@ -88,32 +92,51 @@ case $action in
         [ $# -eq 1 ] || usage
         check_erofs "$1"
         ;;
-    alpine)
+    lock)
+        [ $# -eq 0 ] || usage
+        need_apko
+        command -v jq >/dev/null || die "jq not found"
+        work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
+        apko lock "$CONFIG" --output "$work/lock.json" >&2
+        {
+            echo "# guest/mkimage.sh lock wrote this from guest/wolfi.yaml. Do not edit it."
+            echo "# wolfi.yaml $(sha256 "$CONFIG")"
+            jq -r '.contents.packages[] | "\(.architecture) \(.name)=\(.version)"' \
+                "$work/lock.json" | LC_ALL=C sort
+        } >"$LOCK.tmp"
+        mv "$LOCK.tmp" "$LOCK"
+        echo "==> $(grep -vc '^#' "$LOCK") packages pinned in $LOCK"
+        ;;
+    wolfi)
         [ $# -eq 1 ] || usage
         tarball=$1
-        case "$(uname -m)" in
-            arm64 | aarch64) arch=aarch64 ;;
-            x86_64 | amd64) arch=x86_64 ;;
-            *) die "unsupported host architecture $(uname -m)" ;;
-        esac
-        expected_var=ALPINE_SHA256_$arch
-        expected=${!expected_var}
-        if [ -f "$tarball" ] && [ "$(sha256 "$tarball")" = "$expected" ]; then
+        [ -f "$LOCK" ] || die "$LOCK is missing. Run guest/mkimage.sh lock"
+        # A lock made from another wolfi.yaml would leave out what was added
+        # to it, or keep what was taken out.
+        [ "$(sed -n 's/^# wolfi\.yaml //p' "$LOCK")" = "$(sha256 "$CONFIG")" ] ||
+            die "wolfi.yaml changed after wolfi.lock was made. Run guest/mkimage.sh lock"
+        if [ -f "$tarball" ] && cmp -s "$LOCK" "$tarball.lock"; then
             exit 0
         fi
-        command -v curl >/dev/null || die "curl not found"
-        name=alpine-minirootfs-$ALPINE_VERSION-$arch.tar.gz
-        echo "==> Alpine $ALPINE_VERSION $arch, from dl-cdn.alpinelinux.org"
-        rm -f "$tarball.tmp"
-        curl -fsSL --retry 3 -o "$tarball.tmp" \
-            "https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION%.*}/releases/$arch/$name" ||
-            die "downloading $name from dl-cdn.alpinelinux.org failed"
-        actual=$(sha256 "$tarball.tmp")
-        if [ "$actual" != "$expected" ]; then
-            rm -f "$tarball.tmp"
-            die "$name has sha256 $actual, expected $expected"
-        fi
+        need_apko
+        arch=$(host_arch)
+        pins=()
+        while read -r pin_arch pin; do
+            [ "$pin_arch" = "$arch" ] && pins+=(-p "$pin")
+        done < <(grep -v '^#' "$LOCK")
+        [ ${#pins[@]} -gt 0 ] || die "$LOCK pins nothing for $arch"
+        echo "==> Wolfi $arch, $((${#pins[@]} / 2)) packages from packages.wolfi.dev"
+        rm -f "$tarball.tmp" "$tarball.lock"
+        # Each locked package is asked for at its exact version, so the
+        # solver can only pick what the lock says. apko checks every
+        # package's signature against Wolfi's key. Its output is a plain
+        # tar, whatever the name says.
+        apko build-minirootfs --log-level error --build-arch "$arch" \
+            --build-date 1970-01-01T00:00:00Z "${pins[@]}" "$CONFIG" "$tarball.tmp" ||
+            die "apko could not build the Wolfi root filesystem"
         mv "$tarball.tmp" "$tarball"
+        cp "$LOCK" "$tarball.lock"
         ;;
     rootfs)
         [ $# -eq 3 ] || usage
@@ -123,11 +146,10 @@ case $action in
         # Tar mode reads the archive directly, so ownership, modes and device
         # nodes come from the tar headers and nothing is unpacked on the
         # host. The guest kernel has LZ4 only, so that is the one compressor
-        # we can use. `--gzip` is the spelling every release with tar mode
-        # accepts. Newer ones also call it `--ungzip`. The fixed timestamp
-        # and UUID make the same tarball give the same image on any host.
+        # we can use. The fixed timestamp and UUID make the same tarball
+        # give the same image on any host.
         rm -f "$out.tmp"
-        "$mkfs_erofs" --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f --gzip -T 0 \
+        "$mkfs_erofs" --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f -T 0 \
             -U 00000000-0000-0000-0000-000000000002 "$out.tmp" "$tarball"
         mv "$out.tmp" "$out"
         ;;
@@ -143,31 +165,6 @@ case $action in
             -E root_owner=0:0,lazy_itable_init=1,lazy_journal_init=1 \
             "$out.tmp" "$size"
         mv "$out.tmp" "$out"
-        ;;
-    all)
-        [ $# -eq 3 ] || usage
-        mkfs_erofs=$1 mke2fs=$2 dir=$3
-        [ -d "$dir" ] || die "$dir is not a directory"
-        # Each image is written under another name and renamed, so one that
-        # is there is whole. Homebrew runs this again when it puts an old
-        # version back after a failed upgrade, and that must not depend on
-        # Alpine's server answering.
-        # Only what is missing is made. A template of another size, from an
-        # older release, is made again, which needs no network.
-        # "$BASH" and not "$0" alone: a script started as `bash mkimage.sh`
-        # has a name bash would look up on PATH.
-        if [ ! -f "$dir/rootfs.erofs" ]; then
-            tarball=$dir/alpine-minirootfs.tar.gz
-            "$BASH" "$0" alpine "$tarball"
-            "$BASH" "$0" rootfs "$mkfs_erofs" "$tarball" "$dir/rootfs.erofs"
-            rm -f "$tarball"
-        fi
-        template=$dir/sandbox-template.ext4
-        length=
-        [ -f "$template" ] && length=$(ls -ln "$template" | awk '{print $5}')
-        if [ "$length" != "$SANDBOX_BYTES" ]; then
-            "$BASH" "$0" disk "$mke2fs" "$template"
-        fi
         ;;
     *)
         usage

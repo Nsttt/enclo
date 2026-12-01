@@ -46,7 +46,7 @@ use crate::vm::{self, View};
 
 pub const DEFAULT_CPUS: u8 = 2;
 pub const DEFAULT_MEMORY_MIB: u32 = 2048;
-/// Alpine boots in far less, but a shell and a package manager do not.
+/// Wolfi boots in far less, but a shell and a package manager do not.
 pub const MIN_MEMORY_MIB: u32 = 128;
 
 /// The environment variables that size a new sandbox when nothing else does:
@@ -91,8 +91,9 @@ pub struct Meta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
     /// The image it boots, as it was asked for: `python:3.12`. `None` is
-    /// the release's bundled Alpine, as for every sandbox made before
-    /// images existed.
+    /// the release's bundled root image. That was Alpine until D40 made it
+    /// Wolfi, so a sandbox made before then boots its Alpine disk on Wolfi
+    /// and should be made again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     /// The root image it boots from, when it is not the bundled one. The
@@ -150,7 +151,7 @@ pub struct CreateOptions {
     /// `None` keeps what a copy's source has, or `public`.
     pub policy: Option<Policy>,
     /// The image, built. `None` keeps what a copy's source has, or the
-    /// bundled Alpine.
+    /// bundled Wolfi.
     pub image: Option<ImageChoice>,
     /// The image as a client names it, `python:3.12`, for the daemon to
     /// pull and build into `image`. `store::create` does not read it.

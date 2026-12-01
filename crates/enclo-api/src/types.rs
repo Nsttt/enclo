@@ -127,8 +127,8 @@ pub enum Data {
 #[serde(deny_unknown_fields)]
 pub struct CreateSandbox {
     /// The image: an OCI reference such as `python:3.12`, pulled and built
-    /// when it is not built already, or `alpine`, the image that comes with
-    /// enclo. Absent means a copy's source's image, or `alpine`.
+    /// when it is not built already, or `wolfi`, the image that comes with
+    /// enclo. Absent means a copy's source's image, or `wolfi`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,7 +205,7 @@ pub struct ImageInfo {
     pub created_at: Option<String>,
     /// How many sandboxes boot from it.
     pub sandboxes: u64,
-    /// Whether it is the Alpine image that comes with enclo.
+    /// Whether it is the Wolfi image that comes with enclo.
     pub bundled: bool,
 }
 

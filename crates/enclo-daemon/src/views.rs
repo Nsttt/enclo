@@ -182,7 +182,7 @@ mod tests {
             name: Some("dev".into()),
             state: SandboxState::Failed,
             reason: Some("host_restarted".into()),
-            image: "alpine".into(),
+            image: "wolfi".into(),
             network: NetworkInfo {
                 policy: "none".into(),
             },

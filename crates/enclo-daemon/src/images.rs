@@ -3,10 +3,12 @@
 //! A create request's `image` is a reference such as `python:3.12`. The
 //! daemon pulls it from its registry and builds its root image with
 //! `enclo_image`, once per manifest digest, into the data directory, and
-//! the sandbox boots from that. Leaving it out, or naming `alpine` or
-//! `default`, means the Alpine root image that comes with the release,
-//! which needs no registry. A copy of a sandbox keeps the image of the one
-//! it copies, since its disk is an overlay on that image.
+//! the sandbox boots from that. Leaving it out, or naming `wolfi` or
+//! `default`, means the Wolfi root image that comes with the release,
+//! which needs no registry. `alpine` is no longer a name for it: it is a
+//! reference like any other, to Docker Hub's `alpine`. A copy of a sandbox
+//! keeps the image of the one it copies, since its disk is an overlay on
+//! that image.
 //!
 //! Each built image is a row in `state.db` too, named `img_` and twelve
 //! hex digits of its digest, so a sandbox's row says what it runs.
@@ -25,12 +27,12 @@ use crate::home::{Dist, Home};
 use crate::service::Daemon;
 use crate::store::{self, ImageChoice, Meta};
 
-/// The image row of the dist's Alpine root, in `state.db`.
+/// The image row of the dist's Wolfi root, in `state.db`.
 pub const BUNDLED_ID: &str = "img_bundled";
 /// Its name, as the API reports it.
-pub const BUNDLED_NAME: &str = "alpine";
+pub const BUNDLED_NAME: &str = "wolfi";
 /// The names that mean it.
-const BUNDLED_NAMES: [&str; 2] = ["alpine", "default"];
+const BUNDLED_NAMES: [&str; 2] = ["wolfi", "default"];
 
 /// What a create request's `image` names: the bundled root, or a built
 /// image. `None` from [`resolve`] means it named nothing, so a copy keeps
@@ -110,7 +112,7 @@ pub fn remove(d: &Daemon, text: &str) -> Result<ImageInfo> {
     if text == BUNDLED_ID || BUNDLED_NAMES.contains(&text) {
         return Err(coded(
             Code::InvalidArgument,
-            "the bundled Alpine image comes with enclo and cannot be removed",
+            "the bundled Wolfi image comes with enclo and cannot be removed",
         ));
     }
     let store = enclo_image::Store::new(&data_dir(&d.home), Path::new("mkfs.erofs"));

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The milestone 0 exit test from docs/design/08-roadmap.md:
 #
-#   `enclo-shim run ./spec.json` boots Alpine from an EROFS image with a
+#   `enclo-shim run ./spec.json` boots Wolfi from an EROFS image with a
 #   writable overlay, runs `uname -a` through the agent, fetches a public
 #   URL, and exits cleanly.
 #

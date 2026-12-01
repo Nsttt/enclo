@@ -1526,7 +1526,7 @@ pub fn definitions(limits: Limits) -> Value {
             "name": "run",
             "title": "Run a command in a sandbox",
             "description": format!(
-                "Run a shell command in a sandbox, an Alpine Linux microVM with internet \
+                "Run a shell command in a sandbox, a Wolfi Linux microVM with internet \
                  access and no access to the user's machine. Returns the exit code, stdout \
                  and stderr. The first call boots the sandbox and later ones start at once. \
                  It stays up between calls: files and installed packages persist, \
@@ -1610,7 +1610,7 @@ pub fn definitions(limits: Limits) -> Value {
                     },
                     "image": {
                         "type": "string",
-                        "description": "An OCI image to boot instead of the default Alpine, \
+                        "description": "An OCI image to boot instead of the default Wolfi, \
                                         such as python:3.12 or node:22-bookworm-slim, from \
                                         Docker Hub or another public registry. The first \
                                         use of an image downloads it, which can take a \

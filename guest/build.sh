@@ -2,13 +2,14 @@
 # Builds the guest disk images:
 #
 #   out/system.erofs            the agent, and the mount points its boot needs
-#   out/rootfs.erofs            Alpine, straight from the minirootfs tarball
+#   out/rootfs.erofs            Wolfi, the packages guest/wolfi.yaml lists at
+#                               the versions guest/wolfi.lock pins
 #   out/upper-template.ext4     an empty, pre-formatted writable disk for the
 #                               milestone 0 spike
 #   out/sandbox-template.ext4   the same, larger, for the sandboxes of the
 #                               `enclo` command
 #
-# Needs cargo, curl, mkfs.erofs (erofs-utils 1.7 or newer) and mke2fs
+# Needs cargo, apko, mkfs.erofs (erofs-utils 1.7 or newer) and mke2fs
 # (e2fsprogs). Runs
 # without root on macOS and Linux. The guest architecture is the host's.
 
@@ -84,9 +85,10 @@ install -m 0755 "$agent" "$staging/enclo-agent"
 mv "$out/system.erofs.tmp" "$out/system.erofs"
 
 echo "==> rootfs.erofs"
-# The version of Alpine and its checksum are pinned in mkimage.sh.
-tarball=$cache/alpine-minirootfs-$arch.tar.gz
-"$here/mkimage.sh" alpine "$tarball"
+# The packages and their versions are pinned in wolfi.lock. The tarball is
+# kept, and built again only when the lock changes.
+tarball=$cache/wolfi-rootfs-$arch.tar
+"$here/mkimage.sh" wolfi "$tarball"
 "$here/mkimage.sh" rootfs "$mkfs_erofs" "$tarball" "$out/rootfs.erofs"
 
 # Both writable disks are built with the same options, so a sandbox's disk
