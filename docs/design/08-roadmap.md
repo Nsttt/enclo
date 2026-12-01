@@ -26,18 +26,18 @@ a harness use sandboxes today, without a daemon. It is not a milestone, and
 
 ## Milestone 0: prove the boot path
 
-The design rests on a few assumptions about libkrun that nobody has tested in
-this shape. Test them before writing a daemon.
+The design rests on a few assumptions about the VMM library that nobody has
+tested in this shape. Test them before writing a daemon.
 
 Build a throwaway `enclo-shim` that boots one VM from three block devices with
 the agent as init, and an agent that answers one exec over vsock.
 
 Questions it must answer:
 
-- Does `krun_set_root_disk_remount` boot a block device root with our init, or
-  does libkrun's own init get in the way?
-- Does libkrunfw's stock kernel include EROFS, overlayfs, and ext4? If not,
-  how much work is our own build?
+- Does the VMM's root disk call boot a block device root with our init, or
+  does the VMM's own init get in the way?
+- Does the stock kernel in the guest kernel library include EROFS, overlayfs,
+  and ext4? If not, how much work is our own build?
 - Does virtio-net over a socket pair into smoltcp carry real traffic at a
   usable speed?
 - How long from process start to the agent's hello, on bare metal and nested?
@@ -63,17 +63,18 @@ Milestone 0 is no longer the only code that runs.
 [The interim command](#the-interim-command) says what was added.
 
 Two bare-metal machines produced the numbers in the table below, both with
-libkrun 1.19 and a guest kernel from the Linux 6.12 series, in a release
-build. `scripts/m0-bench.py` reproduces every one of them.
+the VMM's 1.19 release and a guest kernel from the Linux 6.12 series, in a
+release build. `scripts/m0-bench.py` reproduces every one of them.
 
-- **macOS arm64.** An Apple M4 Max with macOS 26, libkrun 1.19.4 and libkrunfw
-  5.5.0, whose guest kernel is Linux 6.12.91. An M1 Max with macOS 27.0.1 and
-  Homebrew's libkrun 1.19.8 and libkrunfw 5.6.4 passes the exit test too.
+- **macOS arm64.** An Apple M4 Max with macOS 26, the VMM at 1.19.4 and the
+  guest kernel library at 5.5.0, whose guest kernel is Linux 6.12.91. An M1
+  Max with macOS 27.0.1 and Homebrew's builds of the VMM at 1.19.8 and the
+  guest kernel library at 5.6.4 passes the exit test too.
 - **Linux x86-64.** A Xeon E3-1245 v5 from 2015, bare metal, Debian 13 with a
-  6.17 kernel, libkrun 1.19.8 built from source, libkrunfw 5.6.4 and
-  `erofs-utils` 1.8.6. Twenty more boots on 27 November 2026 gave a median
-  of 176.0 ms and 181.6 ms at the 90th percentile, which repeats the figure
-  in the table.
+  6.17 kernel, the VMM at 1.19.8 built from source, the guest kernel library
+  at 5.6.4 and `erofs-utils` 1.8.6. Twenty more boots on 27 November 2026
+  gave a median of 176.0 ms and 181.6 ms at the 90th percentile, which
+  repeats the figure in the table.
 
 A third host, a Linux arm64 VM under nested virtualization on Apple Silicon,
 ran the exit test and the boot benchmark. Its boot time is a nested one, so
@@ -82,8 +83,8 @@ it has a row of its own in the table and a section of its own,
 
 | Question | Answer | Detail |
 | --- | --- | --- |
-| Does `krun_set_root_disk_remount` boot a block root with our init? | Yes, on both. libkrun's own init still runs first, then execs ours as PID 1 | [Sandbox runtime](02-sandbox-runtime.md#boot-path) |
-| Does the stock libkrunfw kernel have EROFS, overlayfs, ext4? | Yes, all three built in, seen in running arm64 and x86-64 guests. No kernel build needed. EROFS has LZ4 only and needs 4 KiB blocks. The x86-64 kernel lacks squashfs and ext4 ACLs | [Storage](03-storage.md#what-the-guest-kernel-supports) |
+| Does the VMM's root disk call boot a block root with our init? | Yes, on both. The VMM's own init still runs first, then execs ours as PID 1 | [Sandbox runtime](02-sandbox-runtime.md#boot-path) |
+| Does the stock kernel in the guest kernel library have EROFS, overlayfs, ext4? | Yes, all three built in, seen in running arm64 and x86-64 guests. No kernel build needed. EROFS has LZ4 only and needs 4 KiB blocks. The x86-64 kernel lacks squashfs and ext4 ACLs | [Storage](03-storage.md#what-the-guest-kernel-supports) |
 | Does virtio-net over a socket pair into smoltcp carry real traffic? | Yes. On macOS, 1.4 GB/s each way to a server on the host, and about three quarters of the host's own rate on a 395 MB download over the internet. 350 MB/s down and 260 MB/s up on the older Linux machine, with the kernel's stock limit on socket buffers | [Networking](04-networking.md#measured) |
 | How long from process start to the agent's hello? | 91 ms median on the M4 Max, 101 ms at the 90th percentile. 176 ms median on the Xeon, 183 ms at the 90th percentile. 50 boots each, both on bare metal | [Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) |
 | And under nested virtualization? | One kind is measured. On a Linux arm64 VM run by Virtualization.framework on an Apple M4 Max, 1392.8 ms median and 1414.2 ms at the 90th percentile, over 20 boots. That is about fifteen times the 91 ms the same machine takes natively. KVM inside KVM on x86-64 is not measured | [The Linux arm64 run](#the-linux-arm64-run) |
@@ -93,10 +94,11 @@ it has a row of its own in the table and a section of its own,
 Three things came out differently from what these documents assumed. Each is
 recorded in the [decision log](09-decisions.md), entries D13 to D20.
 
-- The shim's exit status carries no information. libkrun ends the process with
-  status 0 when the guest stops, including when the guest died during boot.
-- `krun_get_shutdown_eventfd` only exists on macOS arm64 builds of libkrun.
-  A clean stop goes through the agent on every platform.
+- The shim's exit status carries no information. The VMM ends the process
+  with status 0 when the guest stops, including when the guest died during
+  boot.
+- The VMM's call that returns a shutdown event descriptor only exists on its
+  macOS arm64 builds. A clean stop goes through the agent on every platform.
 - A destination the policy refuses by address can be refused at the SYN, so
   the guest sees a connection refused, not one that opens and then resets.
 
@@ -106,17 +108,18 @@ The code that passed on macOS booted on Linux x86-64 after one change. The
 rest of what the run found is about failures that were hard to read. Entries
 D21 to D23 in the decision log have the reasoning.
 
-- **Finding libkrunfw.** libkrun opens libkrunfw by name while it runs. On
-  macOS a runtime search path on the shim covers that. On Linux the same
-  linker flag writes a kind of path the loader does not use for a library
-  that another library opens, so the boot failed with "Couldn't find or load
-  libkrunfw.so.5". The shim now asks for the older kind of path on Linux.
+- **Finding the guest kernel library.** The VMM opens the guest kernel
+  library by name while it runs. On macOS a runtime search path on the shim
+  covers that. On Linux the same linker flag writes a kind of path the loader
+  does not use for a library that another library opens, so the boot failed
+  with "Couldn't find or load libkrunfw.so.5". The shim now asks for the
+  older kind of path on Linux.
 - **A memory size that does not boot.** On x86-64, a guest with 3290 to 3328
-  MiB of memory restarts before it prints anything, because libkrun places
+  MiB of memory restarts before it prints anything, because the VMM places
   the last of that memory over its devices. `enclo-vmm` refuses the range.
-- **No KVM.** libkrun aborts the process when it cannot open `/dev/kvm`. The
+- **No KVM.** The VMM aborts the process when it cannot open `/dev/kvm`. The
   shim opens the device first and reports the error.
-- **Eleven devices.** This one was read in libkrun's source while preparing
+- **Eleven devices.** This one was read in the VMM's source while preparing
   the run, not hit. An x86-64 guest has eleven interrupt lines for virtio
   devices and a sandbox with a network uses nine. That leaves two for volumes
   and host mounts. arm64 has 128. [Storage](03-storage.md#volumes) says what
@@ -125,7 +128,7 @@ D21 to D23 in the decision log have the reasoning.
 `scripts/remote-run.sh` did the run. It copies the working tree to another
 machine over SSH, runs a command there, and brings the reports back, so a
 second architecture is one command away from the machine the code is written
-on. `scripts/install-libkrun.sh` installs libkrun where no package exists.
+on. `scripts/install-libkrun.sh` installs the VMM where no package exists.
 
 ### The Linux arm64 run
 
@@ -133,12 +136,12 @@ A Linux arm64 host booted a guest for the first time on 27 November 2026,
 and it was not a bare-metal host. It was an Ubuntu 24.04.4 VM with a 6.8
 kernel, 4 vCPUs and 8 GB, run by Apple's Virtualization.framework with
 nested virtualization on an Apple M4 Max under macOS 27.2.1. `/dev/kvm`
-exists in that VM. It had libkrun 1.19.8 built by
-`scripts/install-libkrun.sh`, the published aarch64 binary of libkrunfw
-5.6.4, and Ubuntu's `erofs-utils` 1.7.1. `make m0` passed the exit test and
-`make test` passed its 49 tests. The shim carries `DT_RPATH` to the library
-directory there, as it does on x86-64. No bare-metal Linux arm64 machine has
-run any of this.
+exists in that VM. It had the VMM at 1.19.8 built by
+`scripts/install-libkrun.sh`, the published aarch64 binary of the guest
+kernel library at 5.6.4, and Ubuntu's `erofs-utils` 1.7.1. `make m0` passed
+the exit test and `make test` passed its 49 tests. The shim carries
+`DT_RPATH` to the library directory there, as it does on x86-64. No
+bare-metal Linux arm64 machine has run any of this.
 
 `scripts/m0-bench.py boot --runs 20`, on that VM with nothing else running,
 gave the first boot time under nested virtualization. From the start of the
@@ -164,12 +167,12 @@ five each ran in their own container, started by nerdctl as root with
 table says nothing about x86-64, where Debian 13 is the only distribution
 that has run, and nothing about bare metal.
 
-| Distribution | glibc | `erofs-utils` | libkrun and libkrunfw | What it took beyond the building guide's steps |
+| Distribution | glibc | `erofs-utils` | VMM and guest kernel library | What it took beyond the building guide's steps |
 | --- | --- | --- | --- | --- |
-| Fedora 43 | 2.42 | 1.9.4 | Fedora's packages, libkrun 1.19.8 and libkrunfw 5.6.2 | Nothing. `dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl` was enough, with no `install-libkrun.sh` and no `LIBKRUN_LIB_DIR`. Fedora's libkrun has the block and network device functions. The install pulls about 130 packages, 633 MiB on a minimal system, because Fedora builds libkrun with GPU and sound support |
+| Fedora 43 | 2.42 | 1.9.4 | Fedora's packages, 1.19.8 and 5.6.2 | Nothing. `dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl` was enough, with no `install-libkrun.sh` and no `LIBKRUN_LIB_DIR`. Fedora's build of the VMM has the block and network device functions. The install pulls about 130 packages, 633 MiB on a minimal system, because Fedora builds the VMM with GPU and sound support |
 | Debian 13 | 2.41 | 1.8.6 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The Rust target is `aarch64-unknown-linux-musl`, which the building guide's target line picks from `uname -m` |
 | Ubuntu 24.04, the VM itself | 2.39 | 1.7.1 | `install-libkrun.sh`, 1.19.8 and 5.6.4 | Nothing. The same Rust target, and the building guide's apt line worked as written |
-| openSUSE Tumbleweed | 2.44 | 1.9.4 | openSUSE's packages, libkrun 1.19.7 and libkrunfw 5.5.0 | `zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl`. openSUSE installs `mkfs.erofs` in `/usr/sbin` and keeps that off a regular user's `PATH`, so `guest/build.sh` looks there and in `/sbin` too. That lookup was checked as a non-root user |
+| openSUSE Tumbleweed | 2.44 | 1.9.4 | openSUSE's packages, 1.19.7 and 5.5.0 | `zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl`. openSUSE installs `mkfs.erofs` in `/usr/sbin` and keeps that off a regular user's `PATH`, so `guest/build.sh` looks there and in `/sbin` too. That lookup was checked as a non-root user |
 | Debian 12 | 2.36 | 1.5 packaged, which is too old. 1.8.6 built from source | `install-libkrun.sh`, 1.19.8 and 5.6.4 | `erofs-utils` built from source. bookworm-backports has no newer package and the Debian 13 package does not install. The rest works with Debian 12's gcc 12.2 and libclang 14 |
 | Ubuntu 22.04 | 2.35 | 1.4 packaged, which is too old. 1.8.6 and 1.9.4 built from source | `install-libkrun.sh`, 1.19.8 and 5.6.4 | `erofs-utils` built from source. The rest works with gcc 11.4 and libclang 14 |
 
@@ -200,7 +203,7 @@ Not tested:
   Fedora.
 - `scripts/install-libkrun.sh` on Fedora and openSUSE, where the
   distribution's packages were used.
-- Windows and Intel Macs. Neither is supported. libkrun on macOS runs on
+- Windows and Intel Macs. Neither is supported. The VMM on macOS runs on
   Apple Silicon only, and the owner has said Windows is to be decided
   later.
 
@@ -266,7 +269,7 @@ What it does not do:
   does not run inside it.
 - On Linux the install is `make install` from source. On an Apple Silicon
   Mac it is a Homebrew cask, which D33 describes. That cask is not the
-  release of milestone 1: it bundles no libkrun and no CI builds it.
+  release of milestone 1: it bundles no VMM library and no CI builds it.
 - It has no daemon, API, context, deploy or confinement of the VM process.
   The two-process shim of D28 is built, as a supervisor per sandbox.
   Milestones 1 and 2 still build the rest.
@@ -359,15 +362,15 @@ confinement wait for later milestones so that it grows no further. The
 Three things are settled first, each with a time limit, because the rest of
 the milestone depends on the answers.
 
-1. **The Seatbelt spike.** Boot libkrun 1.19 in the VM process under a
-   deny-default Seatbelt profile, with the network end held by the parent,
-   and record every denial. A first run passed on macOS 27.0.1 with the
-   milestone 0 shim: the guest booted and ran commands under a profile with
-   no rule for IP sockets. The
+1. **The Seatbelt spike.** Boot the VMM's 1.19 release in the VM process
+   under a deny-default Seatbelt profile, with the network end held by the
+   parent, and record every denial. A first run passed on macOS 27.0.1 with
+   the milestone 0 shim: the guest booted and ran commands under a profile
+   with no rule for IP sockets. The
    [security document](07-security.md#the-first-run-of-the-seatbelt-spike)
    has the result and its limits, and `scripts/seatbelt-spike.sh` repeats
    it. Three parts are still owed: the same run on macOS 26, a profile the
-   shim applies to itself before it loads libkrun, and the run with the
+   shim applies to itself before it loads the VMM, and the run with the
    two-process shim, where the VM process needs no IP socket. When those
    pass, the profile ships, and a sandbox does not boot when the profile
    fails to apply. Until a profile ships, a guest escape on macOS lands in
@@ -385,12 +388,12 @@ the milestone depends on the answers.
    kernel has no ext4 ACLs.
 3. **A release on a second Mac.** Milestone 0 only ran binaries built and
    signed on the machine that ran them. Build the shim in CI with an ad-hoc
-   signature and the hypervisor entitlement, bundle libkrun and libkrunfw
-   with their install names changed and their signatures redone, and boot a
-   guest on a Mac that has never built the project. Other projects built on
-   libkrun ship binaries signed this way. The cask release of D33, signed
-   ad hoc by hand and with no bundled libraries, ran on a second Mac. The
-   CI build with bundled libraries has not been tried.
+   signature and the hypervisor entitlement, bundle the VMM and the guest
+   kernel library with their install names changed and their signatures
+   redone, and boot a guest on a Mac that has never built the project. Other
+   projects built on the VMM ship binaries signed this way. The cask release
+   of D33, signed ad hoc by hand and with no bundled libraries, ran on a
+   second Mac. The CI build with bundled libraries has not been tried.
 
 ### The work
 
@@ -403,10 +406,10 @@ the release.
 
 - **The shim, as two processes.** A supervisor owns the network stack, the
   policy, DNS, secrets, the control socket and the agent socket. A VM process
-  holds libkrun and nothing else. This inverts milestone 0, where the `vm`
+  holds the VMM and nothing else. This inverts milestone 0, where the `vm`
   process holds the stack and `run` only starts it, so it is a rewrite of the
   shim. The supervisor enforces the hard time to live itself, drains the
-  console log through a pipe with a size cap, and outlives libkrun's `_exit`
+  console log through a pipe with a size cap, and outlives the VMM's `_exit`
   to report how the guest ended. On macOS the split contains nothing unless
   the Seatbelt profile ships. Boot time and throughput are measured again.
   D28 in the [decision log](09-decisions.md).
@@ -449,18 +452,18 @@ the release.
   holds the checks setup needs and no more. `enclo status`, `enclo node` and
   `enclo uninstall`. D30.
 - **The release.** A self-contained tree for macOS arm64: `enclo`,
-  `enclo-shim`, the project's own builds of libkrun and libkrunfw, the
-  system image, a small Alpine root image for doctor and smoke tests, a
-  pinned `mkfs.erofs`, and a writable-disk template. The shim finds its
-  libraries by a path relative to itself. There is no upstream macOS binary
-  of libkrunfw, so release CI builds a Linux kernel. The CLI checks a
-  release against a signed checksum manifest, with the public key compiled
-  in. The Homebrew formula installs under its own `libexec`, because
-  Homebrew's libkrun formula owns the same file names in its `lib`
-  directory. On first use the versioned shim, libraries and system image
-  are copied to `~/.enclo/dist/<version>/`, so a later `brew upgrade` cannot
-  remove files a running sandbox pinned. A one-page quickstart. D29, and
-  [Operations](06-operations.md#install).
+  `enclo-shim`, the project's own builds of the VMM and the guest kernel
+  library, the system image, a small Alpine root image for doctor and smoke
+  tests, a pinned `mkfs.erofs`, and a writable-disk template. The shim finds
+  its libraries by a path relative to itself. There is no upstream macOS
+  binary of the guest kernel library, so release CI builds a Linux kernel.
+  The CLI checks a release against a signed checksum manifest, with the
+  public key compiled in. The Homebrew formula installs under its own
+  `libexec`, because Homebrew's formula for the VMM owns the same file names
+  in its `lib` directory. On first use the versioned shim, libraries and
+  system image are copied to `~/.enclo/dist/<version>/`, so a later
+  `brew upgrade` cannot remove files a running sandbox pinned. A one-page
+  quickstart. D29, and [Operations](06-operations.md#install).
 
 Not in this milestone: tokens, roles, TLS and the TCP listener, which arrive
 in milestone 3. Linux in every form, contexts other than `local`, WebSocket
@@ -533,8 +536,8 @@ becomes a release platform, with the confinement these documents describe.
   daemon is never started beside a system one. A harness on the deployed
   host itself connects with `enclo setup` there.
 - **The Linux release.** The x86-64 tarball with the project's builds of
-  libkrun and libkrunfw, `install.sh`, and Linux local mode with a per-user
-  daemon.
+  the VMM and the guest kernel library, `install.sh`, and Linux local mode
+  with a per-user daemon.
 - **Linux confinement.** `no_new_privs`, Landlock, and seccomp. The seccomp
   deny-list is enforced from the first Linux release. It denies the VM
   process IP sockets, which is what makes the two-process shim contain the
@@ -652,7 +655,7 @@ anything else, to any other host.
 - Disk snapshots and templates.
 - Warm pools.
 - The garbage collector and `enclo storage` commands.
-- Pause and resume, once a libkrun release has the handle API.
+- Pause and resume, once a release of the VMM has the handle API.
 - Opt-in host mounts, which D31 keeps out of milestones 1 and 2.
 
 **Exit test.** A template with a project's dependencies installed starts a
@@ -681,19 +684,19 @@ Ordered by how often people are likely to ask.
 2. Live snapshots and fork, when the VMM supports them upstream.
 3. GPU passthrough.
 4. A network namespace per shim through a small privileged helper.
-5. Windows hosts through WHP, if libkrun's support matures.
+5. Windows hosts through WHP, if the VMM's support matures.
 
 ## Risks
 
 | Risk | Likelihood | What we do |
 | --- | --- | --- |
-| libkrun cannot boot the layout we want | Low. It boots on macOS arm64 and on Linux x86-64, both on bare metal, and on Linux arm64 in a VM under nested virtualization on Apple Silicon. No bare-metal Linux arm64 machine has run it | Boot it on a bare-metal Linux arm64 host before arm64 becomes a deploy target, in milestone 2 or later. Milestone 6 needs it at the latest. The VMM sits behind one crate |
+| The VMM cannot boot the layout we want | Low. It boots on macOS arm64 and on Linux x86-64, both on bare metal, and on Linux arm64 in a VM under nested virtualization on Apple Silicon. No bare-metal Linux arm64 machine has run it | Boot it on a bare-metal Linux arm64 host before arm64 becomes a deploy target, in milestone 2 or later. Milestone 6 needs it at the latest. The VMM sits behind one crate |
 | A deployed host that is itself a VM boots guests far slower than the targets | Unknown for KVM inside KVM on x86-64, which is not measured. The one nested host measured, a Linux arm64 VM on Apple Silicon, took 1392.8 ms to the agent's hello against a 150 ms target | Milestone 2 measures KVM inside KVM, which milestone 0 still owes. Until then the boot figures in these documents are bare-metal figures and say so |
-| libkrun's C API keeps changing | High. Main already differs from 1.19 | Pin a release. One crate touches it. Releases carry the project's own build, so a Homebrew upgrade of libkrun cannot change the library under the shim |
-| We end up maintaining a libkrunfw kernel fork | Low. The stock kernel has every filesystem we need | Accept it if a later feature needs one. Keep the config small and rebase on upstream releases |
-| The project becomes the distributor of libkrun and libkrunfw | Certain from milestone 1, if the owner confirms bundling | A release CI job that builds a Linux kernel, since upstream publishes no macOS binary of libkrunfw. A source bundle with each release. Upstream security fixes tracked and shipped. A licence check by someone qualified before the first public artifact |
+| The VMM's C API keeps changing | High. Main already differs from 1.19 | Pin a release. One crate touches it. Releases carry the project's own build, so a Homebrew upgrade of the VMM cannot change the library under the shim |
+| We end up maintaining a fork of the guest kernel library's kernel | Low. The stock kernel has every filesystem we need | Accept it if a later feature needs one. Keep the config small and rebase on upstream releases |
+| The project becomes the distributor of the VMM and the guest kernel library | Certain from milestone 1, if the owner confirms bundling | A release CI job that builds a Linux kernel, since upstream publishes no macOS binary of the guest kernel library. A source bundle with each release. Upstream security fixes tracked and shipped. A licence check by someone qualified before the first public artifact |
 | TLS inspection breaks real tools | High | Inspection is per rule and off by default. The decision log says why a connection failed |
-| A VMM escape is found in libkrun | Low per year, high impact. The impact is higher on a laptop, which holds the user's keys and a way into every deployed host | On Linux, shim confinement and the fence. On macOS neither exists, and until a Seatbelt profile ships an escape lands in the user's account. Fast patch releases. `--outdated` reporting |
+| An escape is found in the VMM | Low per year, high impact. The impact is higher on a laptop, which holds the user's keys and a way into every deployed host | On Linux, shim confinement and the fence. On macOS neither exists, and until a Seatbelt profile ships an escape lands in the user's account. Fast patch releases. `--outdated` reporting |
 | The rest of the Seatbelt spike fails, or a profile ships and an OS update breaks it | Unknown. A first run passed on macOS 27.0.1. Seatbelt is an unsupported private interface | The spike has a time limit and opens milestone 1. If a profile ships, a sandbox does not boot when it fails to apply, and each macOS release is tested before users get it. If none ships, the VM boundary stands alone on macOS and the documents and doctor say so |
 | A release does not run on a Mac other than the one that built it | Unknown. Milestone 0 never tried it. Other projects ship binaries signed the same way | Try it on a second Mac before the daemon work. Homebrew is the macOS channel in milestone 1 |
 | CI cannot boot a VM | Unknown. Hosted Apple Silicon runners may not be able to, which is unverified | Plan for a self-hosted Mac in milestone 1 and a KVM machine in milestone 2 |
@@ -732,10 +735,10 @@ These need an answer before the milestone that depends on them.
 6. Does the network stack stay a plain thread around `poll(2)`, as in the
    milestone 0 spike, or move onto tokio with the rest of the supervisor? The
    spike is fast enough either way. Milestone 1.
-7. libkrun's init runs before ours and costs a virtual filesystem device. Is
-   it worth replacing with `krun_disable_implicit_init` and our own entry
-   point, to drop a step from the boot? Milestone 5, with warm pools.
-8. Does libkrun boot under a deny-default Seatbelt profile, and on which
+7. The VMM's init runs before ours and costs a virtual filesystem device. Is
+   it worth turning off through the VMM's API and replacing with our own
+   entry point, to drop a step from the boot? Milestone 5, with warm pools.
+8. Does the VMM boot under a deny-default Seatbelt profile, and on which
    macOS versions? It does on macOS 27.0.1, in one run on one Mac. macOS 26
    and a profile the shim applies to itself are not tried. Milestone 1, and
    answered before the daemon work.
@@ -813,10 +816,10 @@ The documents assume an answer to each of these. None is a decision yet.
    gap stated in the security document, in the quickstart and by
    `enclo doctor`.
 3. Is milestone 1 macOS only? Assumed yes.
-4. Do releases bundle the project's own builds of libkrun and libkrunfw?
-   Assumed yes. That brings the source duties of shipping a Linux kernel,
-   and it needs a licence check by someone qualified before the first public
-   artifact.
+4. Do releases bundle the project's own builds of the VMM and the guest
+   kernel library? Assumed yes. That brings the source duties of shipping a
+   Linux kernel, and it needs a licence check by someone qualified before
+   the first public artifact.
 5. Can a sandbox mount a host directory? Assumed no in milestones 1 and 2.
 6. What is the default image? Assumed a public Debian-based image pinned by
    digest in the release.
@@ -835,11 +838,11 @@ The documents assume an answer to each of these. None is a decision yet.
 ## Project practices
 
 - **License.** Apache-2.0. Contributions under the Developer Certificate of
-  Origin, with no contributor license agreement. A release also carries
-  libkrun, libkrunfw and `mkfs.erofs` under their own licences. libkrunfw
-  contains a Linux kernel, and its README requires a binary distribution to
-  be accompanied by the kernel's source, so each release has a source
-  bundle. Nobody qualified has checked this yet.
+  Origin, with no contributor license agreement. A release also carries the
+  VMM, the guest kernel library and `mkfs.erofs` under their own licences.
+  The guest kernel library contains a Linux kernel, and its README requires
+  a binary distribution to be accompanied by the kernel's source, so each
+  release has a source bundle. Nobody qualified has checked this yet.
 - **Releases.** Semantic versioning. Before 1.0, minor versions may break the
   API and the changelog says how. Patch releases are for fixes only. Each
   release is self-contained and comes with a signed checksum manifest.

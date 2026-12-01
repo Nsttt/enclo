@@ -12,9 +12,9 @@ exec sequence diagram is in the architecture document, under
 `enclo-shim` is a single-purpose binary that runs one sandbox as two
 processes. The **supervisor** owns the network stack, the policy engine, the
 DNS gateway, secrets, the control socket and the agent socket. The **VM
-process** links libkrun, runs the guest, and does nothing else. "The shim"
-in these documents means the pair. Where it matters which of the two does a
-thing, the text names it.
+process** links the VMM library, runs the guest, and does nothing else.
+"The shim" in these documents means the pair. Where it matters which of the
+two does a thing, the text names it.
 
 The daemon starts the supervisor with one argument, the path to a sandbox
 directory:
@@ -44,26 +44,27 @@ On start the shim does five things in order.
    [the next section](#confinement) lists by platform. On Linux, neither can
    open a path outside its set after this point.
 4. The supervisor starts the network stack. The VM process configures
-   libkrun and boots the guest.
+   the VMM and boots the guest.
 5. The supervisor waits for the agent's hello, then tells the daemon the
    sandbox is ready.
 
 In the VM process, step 3 comes before step 4 because step 4 never returns.
-That has a consequence milestone 0 made concrete. libkrun takes disk images
-and the console log as paths and opens them itself inside `krun_start_enter`,
-and it connects to `agent.sock` only when the guest first dials the vsock
-port. So the Landlock rules must leave those paths reachable, and the seccomp
-filter must admit everything libkrun does to set a VM up, not only what a
-running VM needs. That includes connecting to a Unix socket, so the filter
-on the VM process can deny the IP socket families and has to leave the Unix
-one. libkrunfw is loaded earlier, in `krun_create_ctx`.
+That has a consequence milestone 0 made concrete. The VMM takes disk images
+and the console log as paths and opens them itself inside the call that
+starts the VM, and it connects to `agent.sock` only when the guest first
+dials the vsock port. So the Landlock rules must leave those paths
+reachable, and the seccomp filter must admit everything the VMM does to set
+a VM up, not only what a running VM needs. That includes connecting to a
+Unix socket, so the filter on the VM process can deny the IP socket families
+and has to leave the Unix one. The guest kernel library is loaded earlier,
+in the call that creates the VMM's context.
 
 This arrangement inverted milestone 0, where `enclo-shim vm` bound
 `agent.sock`, ran the network stack and the agent session, and entered
-libkrun, all in one process. Since D34 it is built: the supervisor binds
+the VMM, all in one process. Since D34 it is built: the supervisor binds
 `agent.sock` and `run/ctl.sock`, runs the session, the stack and the console
 capture, and passes the VM end of the network socket pair and a lifeline
-pipe to `enclo-shim vm`, which runs libkrun and nothing else. A VM process
+pipe to `enclo-shim vm`, which runs the VMM and nothing else. A VM process
 whose supervisor dies powers off by itself within 30 s. On an M1 Max boot to
 ready stayed about 142 ms and throughput about 930 MB/s each way. D28 in the
 [decision log](09-decisions.md) has the reasons for the split, and D34 how
@@ -75,10 +76,10 @@ directory can be deep.
 
 ### Confinement
 
-libkrun's README says to treat the guest and the VMM as one security context.
-So the design assumes the guest controls the VM process, and what confines
-that process decides what a guest escape reaches. The answer differs by
-platform and by process.
+The VMM's README says to treat the guest and the VMM as one security
+context. So the design assumes the guest controls the VM process, and what
+confines that process decides what a guest escape reaches. The answer
+differs by platform and by process.
 
 | Platform | Supervisor | VM process |
 | --- | --- | --- |
@@ -107,7 +108,7 @@ this layer.
 
 On macOS none of seccomp, Landlock, cgroups or the fence exists, and both
 processes run as the logged-in user, beside that user's files and keys.
-Milestone 1 opens with a time-boxed spike that boots libkrun in the VM
+Milestone 1 opens with a time-boxed spike that boots the VMM in the VM
 process under a deny-default Seatbelt profile and records every denial. Its
 first run passed on macOS 27.0.1 with the milestone 0 shim, and
 [security](07-security.md#the-first-run-of-the-seatbelt-spike) says what
@@ -117,7 +118,7 @@ unsupported private interface that an OS update can break. Until a profile
 ships, a guest escape on macOS lands in the user's account. The escaped
 process can open sockets of its own and read and write whatever the user
 can, and the split into two processes contains nothing there. What the split
-still gives on macOS is a process that survives libkrun's `_exit`, reports
+still gives on macOS is a process that survives the VMM's `_exit`, reports
 how the guest ended, and enforces the time to live.
 
 These documents assume macOS ships even if the spike fails, with the gap
@@ -134,12 +135,13 @@ use its vCPUs fully. `enclo doctor` says which case a host is in.
 
 ### What the shim's exit tells you
 
-Nothing. `krun_start_enter` ends the process with `_exit` when the guest
-stops, and the status is 0 whatever happened inside. A guest whose init failed
-to start, or whose kernel panicked, looks the same from outside as one that
-shut down on request. With a block device root there is not even a channel for
-the workload's exit code. libkrun's init reports it through an ioctl on the
-virtual filesystem root, and skips that when the root is a disk.
+Nothing. The call that starts the VM ends the process with `_exit` when the
+guest stops, and the status is 0 whatever happened inside. A guest whose
+init failed to start, or whose kernel panicked, looks the same from outside
+as one that shut down on request. With a block device root there is not
+even a channel for the workload's exit code. The VMM's init reports it
+through an ioctl on the virtual filesystem root, and skips that when the
+root is a disk.
 
 So nothing reads meaning into the VM process's exit status. The supervisor
 outlives it and judges the run by what the agent said before the guest
@@ -153,55 +155,57 @@ and `enclo-shim serve` for a sandbox that stays up: each starts
 `enclo-shim vm` as a child and writes the report or `run/last.json` itself,
 so a result is recorded however the child ends.
 
-The console log deserves the same suspicion. In milestone 0 libkrun writes it
+The console log deserves the same suspicion. In milestone 0 the VMM writes it
 straight from the guest's console with no limit, so a guest can make it as
 large as the disk allows and can put terminal escape sequences in it. The
 design puts the supervisor in between, on both platforms. The guest's console
 goes into a pipe. The supervisor drains it, writes `console.log` itself, and
 stops writing to the file at a size cap. It goes on draining after that, so
-a guest that keeps printing does not stall on a full pipe. libkrun takes the
+a guest that keeps printing does not stall on a full pipe. The VMM takes the
 console as a path and opens it itself, so the pipe has to be one it can open
-by name. Whether libkrun 1.19 writes its console to a pipe as it does to a
-file has not been tried. The supervisor reads only the last few kilobytes
-when it reports a failure and strips control characters before printing.
+by name. Whether the VMM's 1.19 release writes its console to a pipe as it
+does to a file has not been tried. The supervisor reads only the last few
+kilobytes when it reports a failure and strips control characters before
+printing.
 
 `_exit` also skips destructors and `atexit` handlers. So the VM process keeps
 nothing that needs cleanup, and whatever has to happen after the guest stops
 is the supervisor's work.
 
-### libkrun configuration
+### VMM configuration
 
 With the 1.19 release API, the boot looks like this. The VM process makes
 every call.
 
 | Call | Purpose |
 | --- | --- |
-| `krun_create_ctx`, `krun_set_vm_config` | vCPUs and RAM from the spec |
-| `krun_add_disk2` three times | System image, root image, writable disk. Always as raw images |
-| `krun_set_root_disk_remount` | Makes libkrun's init switch to the system image before it runs anything |
-| `krun_set_exec` | Names the agent as the program to run, with `KRUN_INIT_PID1=1` in its environment |
-| `krun_add_net_unixstream` | virtio-net backed by a socket pair into the supervisor's stack, with no offload features. This also disables TSI |
-| `krun_disable_implicit_vsock`, `krun_add_vsock`, `krun_add_vsock_port2` | A vsock device with no socket hijacking, one port mapped to `agent.sock` |
-| `krun_set_console_output` | Guest console. Milestone 0 points it at `console.log`. The design points it at the supervisor's pipe |
-| `krun_start_enter` | Enters the guest and never returns. Ends the process when the guest stops |
+| Create a context and set the VM's size | vCPUs and RAM from the spec |
+| Add a disk, three times | System image, root image, writable disk. Always as raw images |
+| Set the root disk to remount | Makes the VMM's init switch to the system image before it runs anything |
+| Set the program to run | Names the agent as the program to run, with `KRUN_INIT_PID1=1` in its environment |
+| Add a network device on a Unix stream socket | virtio-net backed by a socket pair into the supervisor's stack, with no offload features. This also disables TSI |
+| Turn off the implicit vsock device, add one, and map a port | A vsock device with no socket hijacking, one port mapped to `agent.sock` |
+| Set the console output | Guest console. Milestone 0 points it at `console.log`. The design points it at the supervisor's pipe |
+| Start the VM | Enters the guest and never returns. Ends the process when the guest stops |
 
-`krun_get_shutdown_eventfd` is not in this list. libkrun creates that eventfd
-only on macOS arm64, and its header marks it as a feature of the EFI variant.
-On Linux the 1.19.4 build returns an error, and the 1.19.8 build does not
-have the function at all, so a shim that named it would not link. A clean stop
+The call that returns a shutdown eventfd is not in this list. The VMM
+creates that eventfd only on macOS arm64, and its header marks it as a
+feature of the EFI variant. On Linux the 1.19.4 build returns an error, and
+the 1.19.8 build does not have the function at all, so a shim that named it
+would not link. A clean stop
 goes through the agent instead, which works the same everywhere.
 
-Before any of these calls, `enclo-vmm` checks three things that libkrun
-handles badly. On Linux it opens `/dev/kvm`, because libkrun aborts the
+Before any of these calls, `enclo-vmm` checks three things that the VMM
+handles badly. On Linux it opens `/dev/kvm`, because the VMM aborts the
 process when it cannot. On x86-64 it refuses a memory size from 3073 to 3328
-MiB. libkrun puts its devices at 3328 MiB and places guest memory after the
+MiB. The VMM puts its devices at 3328 MiB and places guest memory after the
 kernel image, so the top of a size just under that address lands on the
 devices, no device answers, and the guest restarts before it prints a line.
-With libkrun 1.19.8 and libkrunfw 5.6.4, 3289 MiB boots, 3290 to 3328 do
-not, and 3329 does. It also refuses init arguments and environment that
-would not fit the kernel command line, which is more than 16 of either or
-more than 1024 bytes together. D22 in the [decision log](09-decisions.md)
-has the reasons.
+With the VMM at 1.19.8 and the guest kernel library at 5.6.4, 3289 MiB
+boots, 3290 to 3328 do not, and 3329 does. It also refuses init arguments
+and environment that would not fit the kernel command line, which is more
+than 16 of either or more than 1024 bytes together. D22 in the
+[decision log](09-decisions.md) has the reasons.
 
 The memory check needs care once one client can use two architectures. A
 request for 3200 MiB passes the check in the local context on an Apple
@@ -209,28 +213,28 @@ Silicon Mac and is refused on an x86-64 deployed host. The daemon has to
 return that refusal as an API error that names the range, and no default the
 daemon computes may fall inside it.
 
-Two libkrun features stay off. TSI, the transparent socket impersonation mode,
+Two VMM features stay off. TSI, the transparent socket impersonation mode,
 proxies guest sockets straight to host sockets from inside the VMM. That would
 bypass our policy engine. virtio-fs is off because no sandbox has a host
 mount in milestones 1 and 2. Files go in and out as tar through the files
-API. libkrun's README warns that virtio-fs does not confine the guest to the
+API. The VMM's README warns that virtio-fs does not confine the guest to the
 shared directory, and on macOS nothing like Landlock stands behind it. D31
 records the decision, and the roadmap lists it among the questions for the
 owner.
 
 All of this sits inside the `enclo-vmm` crate, which is the only code that
-links libkrun.
+links the VMM.
 
 ### Boot path
 
 Milestone 0 proved this path on macOS arm64 and on Linux x86-64. A Linux
 arm64 host boots through it too, so far only in a VM under nested
 virtualization on Apple Silicon. It is not quite the path these documents
-first assumed, because libkrun's own init cannot be skipped in the 1.19
+first assumed, because the VMM's own init cannot be skipped in the 1.19
 release without also replacing it.
 
-1. The kernel starts with a virtual virtio-fs root that libkrun creates. It
-   holds one file, libkrun's init, and empty directories to mount on.
+1. The kernel starts with a virtual virtio-fs root that the VMM creates. It
+   holds one file, the VMM's init, and empty directories to mount on.
 2. That init mounts `/dev`, `/proc` and `/sys`, then mounts `vda` and moves
    into it as the new root. The device is read-only, and the kernel refuses to
    mount a read-only device read-write, so the mount options must say `ro`.
@@ -243,10 +247,10 @@ release without also replacing it.
 
 The system image must contain the directories `/dev`, `/proc`, `/sys` and
 `/run`, because it is read-only and nothing can create them at boot. The agent
-inherits those mounts, and an environment that holds libkrun's `KRUN_*`
+inherits those mounts, and an environment that holds the VMM's `KRUN_*`
 variables. The agent passes none of it to workloads.
 
-Everything libkrun hands to its init travels on the kernel command line. The
+Everything the VMM hands to its init travels on the kernel command line. The
 shim rejects init arguments and environment entries that contain spaces or
 quotes, since the guest kernel would split them.
 
@@ -299,7 +303,7 @@ adversary.
 ## Agent protocol
 
 One vsock connection carries everything. The agent dials out to a fixed port,
-libkrun maps that port to `agent.sock` on the host, and the supervisor
+the VMM maps that port to `agent.sock` on the host, and the supervisor
 accepts. Dialing from the guest side means the host never has to guess when
 the guest is ready. In the message list below, "shim" is the supervisor. The
 VM process carries the bytes and reads none of them.
@@ -330,7 +334,7 @@ bye            agent -> shim   disks synced and unmounted
 
 Poweroff is a small handshake. The agent kills the workload, unmounts the
 overlay and both disks, and answers `bye`. Then it waits for the shim to close
-the connection, or two seconds, and restarts the guest, which libkrun turns
+the connection, or two seconds, and restarts the guest, which the VMM turns
 into a process exit. In milestone 0 the wait gives the shim a moment to finish
 its own work while it still has a process to do it in. The supervisor does
 not depend on it, because it outlives the VM process.
@@ -451,7 +455,7 @@ Rules that keep this honest:
   cannot both win.
 - Stop asks the agent to power off, waits a grace period, then kills the VM
   process. There is no other clean way to stop a guest. The shutdown eventfd
-  in libkrun's header does not exist on Linux.
+  in the VMM's header does not exist on Linux.
 - The reconciler owns the automatic transitions, with one exception. Idle for
   longer than the idle timeout means stop. A dead shim under a `running` row
   means `failed` with reason `shim_exited`.
@@ -483,7 +487,7 @@ Rules that keep this honest:
   clean up. Harnesses restart their MCP servers, and a reconnect must find
   the work still there.
 - An ephemeral sandbox skips `stopped` and goes straight to `removing`.
-- Pause needs the libkrun builder API, which is on its main branch and not in
+- Pause needs the VMM's builder API, which is on its main branch and not in
   1.19. Until we pin a release that has it, the API returns `not_supported`.
 
 ## Resources
@@ -529,7 +533,7 @@ The macOS machine is an Apple M4 Max. The Linux machine is a Xeon E3-1245 v5
 from 2015 on bare metal, so it is the slow end of what a bare-metal host is
 likely to be. A host that is itself a VM is another matter, and the one
 measured so far has its own table below. Every figure in this section comes
-from the milestone 0 shim, where the network stack and libkrun share one
+from the milestone 0 shim, where the network stack and the VMM share one
 process. The two-process shim starts a second process on this path and has
 to be measured again.
 
@@ -537,13 +541,13 @@ to be measured again.
 | --- | --- | --- | --- |
 | Daemon admission and directory setup | 5 ms | No daemon yet | No daemon yet |
 | Writable disk from a pre-formatted template | 5 ms with reflink, 30 ms without | 2.7 ms, as an APFS clone | 20 ms on ZFS |
-| Shim start and libkrun boot to agent hello | 150 ms | 91 ms, 101 ms at the 90th percentile | 176 ms, 183 ms at the 90th percentile |
+| Shim start and VMM boot to agent hello | 150 ms | 91 ms, 101 ms at the 90th percentile | 176 ms, 183 ms at the 90th percentile |
 | Mounts, network, ready | 40 ms | 11 ms | 10 ms |
 | Create call, image cached, end to end | under 300 ms on bare metal | About 105 ms without a daemon in front | About 206 ms without a daemon in front |
 
 Of the 91 ms on macOS, about 50 ms pass on the host before the guest kernel
 starts, and about 40 ms in the guest before the agent's first instruction,
-which covers the kernel and libkrun's init. The agent needs under a
+which covers the kernel and the VMM's init. The agent needs under a
 millisecond to dial the shim and say hello. Guest-side timestamps this early
 in boot only resolve to 10 ms. On the Xeon both halves take about twice as
 long, 88 ms each. That misses the 150 ms target by 26 ms on a ten-year-old

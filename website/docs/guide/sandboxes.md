@@ -6,7 +6,7 @@ description: Sandbox lifecycle, file transfers, background servers, prepared bas
 # Sandboxes
 
 Each sandbox has a private disk image under `~/.enclo` and, when running, a
-libkrun microVM booted from that disk. The guest runs Alpine Linux 3.24.4
+microVM booted from that disk. The guest runs Alpine Linux 3.24.4
 matching your host architecture, and commands execute as root.
 
 ## The session's sandbox

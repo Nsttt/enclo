@@ -4,17 +4,17 @@ Each entry records one choice, what we weighed, and what would make us change
 our minds. Entries are numbered and never deleted. A reversed decision gets a
 new entry that points back.
 
-## D1. Build on libkrun
+## D1. Build on a VMM linked as a library
 
-**Decision.** Use libkrun as the VMM, pinned to a release, behind our own
-trait.
+**Decision.** Use a VMM linked as a library, pinned to a release, behind our
+own trait.
 
 **Considered.** Firecracker has the best security record and a snapshot API.
 It needs a tap device per VM, has no macOS support, and no virtio-fs. Cloud
 Hypervisor is similar. QEMU does everything and has the largest attack surface
 and slowest boot. Writing a VMM on rust-vmm crates is a project of its own.
 
-**Why.** libkrun is a library, boots fast, runs on Linux and Apple Silicon,
+**Why.** The VMM is a library, boots fast, runs on Linux and Apple Silicon,
 takes a socket for networking so no root is needed, and is already the base of
 Podman's and Microsandbox's microVMs.
 
@@ -26,16 +26,17 @@ before upstream has them.
 
 ## D2. One shim process per sandbox
 
-**Decision.** Each sandbox is its own host process that links libkrun. D28
+**Decision.** Each sandbox is its own host process that links the VMM. D28
 makes that two processes from the shim binary, and only one of them runs
-libkrun.
+the VMM.
 
 **Considered.** Running every VM as a thread in the daemon. It is simpler and
 uses less memory per sandbox.
 
-**Why.** libkrun says the VMM and guest share a security context, so the VMM
-must be confined per sandbox, and the kernel confines processes. A crash stays
-local. The daemon can restart and upgrade under running sandboxes.
+**Why.** The VMM's documentation says the VMM and guest share a security
+context, so the VMM must be confined per sandbox, and the kernel confines
+processes. A crash stays local. The daemon can restart and upgrade under
+running sandboxes.
 
 **Cost.** About 30 MiB of overhead per sandbox, 33 MiB measured on Linux
 x86-64 for an idle 1 GiB guest, and a private protocol between daemon and
@@ -45,11 +46,11 @@ shim.
 
 **Decision.** Terminate all guest traffic in a smoltcp stack inside the shim
 and dial out with ordinary sockets. D28 says which of the shim's two processes
-holds the stack: the supervisor, apart from the process that runs libkrun.
+holds the stack: the supervisor, apart from the process that runs the VMM.
 
 **Considered.** A tap device per VM with nftables rules. It is faster and gives
 the guest a real network. It needs root or a privileged helper, and policy
-would be split between nftables and a proxy. libkrun's TSI mode needs nothing
+would be split between nftables and a proxy. The VMM's TSI mode needs nothing
 at all, and proxies guest sockets from inside the VMM with no place for policy.
 passt and gvproxy are existing userspace stacks that run as separate processes
 and have no hooks for domain rules or secret substitution.
@@ -176,21 +177,22 @@ placement.
 
 **Decision.** Rust for every component.
 
-**Why.** libkrun, smoltcp, rustls, and the OCI client crates are Rust. The
+**Why.** The VMM, smoltcp, rustls, and the OCI client crates are Rust. The
 agent must be small and static. The shim parses hostile input from the guest
 and from the network, and memory safety there is worth a great deal.
 
 **Cost.** Slower to prototype than Go. A smaller pool of contributors.
 
-## D13. libkrun's init starts ours
+## D13. The VMM's init starts ours
 
-**Decision.** Keep libkrun's built-in init as the first process in the guest.
+**Decision.** Keep the VMM's built-in init as the first process in the guest.
 It mounts the system image and execs `enclo-agent` in place, with
 `KRUN_INIT_PID1=1`, so the agent ends up as PID 1.
 
-**Considered.** `krun_disable_implicit_init`, with our own entry point served
-from the virtual root. That removes a step and the environment variables it
-leaves behind, and it means writing the mount-and-switch logic ourselves.
+**Considered.** The VMM's option to turn off its built-in init, with our own
+entry point served from the virtual root. That removes a step and the
+environment variables it leaves behind, and it means writing the
+mount-and-switch logic ourselves.
 
 **Why.** Milestone 0 showed the built-in path works with a block device root
 and a read-only EROFS image, and reaches the agent's hello in 91 ms. The
@@ -202,7 +204,7 @@ The agent starts with mounts and an environment it did not choose. Init
 arguments travel on the kernel command line, so they cannot hold spaces or
 quotes.
 
-**Revisit if.** Boot time becomes the thing to cut, or a libkrun release
+**Revisit if.** Boot time becomes the thing to cut, or a VMM release
 changes what its init does on the way.
 
 ## D14. A shim's exit status means nothing
@@ -211,7 +213,7 @@ changes what its init does on the way.
 daemon learns how a sandbox ended from what the shim said over the control
 socket before it exited.
 
-**Why.** libkrun ends the process with `_exit` and status 0 when the guest
+**Why.** The VMM ends the process with `_exit` and status 0 when the guest
 stops, for any reason. Milestone 0 saw this with a guest whose root would not
 mount and with one whose init was missing. Both looked like success. The status
 is also not ours to trust in principle. The guest decides when the VM stops,
@@ -221,7 +223,7 @@ and the guest is the adversary.
 `failed`. Milestone 0 has no daemon, so `enclo-shim run` supervises a child
 `enclo-shim vm` and judges the run by the report the child leaves. D28 keeps
 a supervising process for good and gives it the agent link, so it outlives
-libkrun's `_exit` and reports how the guest ended.
+the VMM's `_exit` and reports how the guest ended.
 
 ## D15. A clean stop goes through the agent
 
@@ -230,10 +232,10 @@ agent does not answer within the grace period, the daemon kills the shim.
 With the two processes of D28, what gets killed is the VM process, and the
 supervisor makes the same stop itself at the hard time to live.
 
-**Considered.** `krun_get_shutdown_eventfd`, which the first draft of the
+**Considered.** The VMM's shutdown eventfd, which the first draft of the
 runtime document listed.
 
-**Why.** libkrun creates that eventfd only on macOS arm64, and documents it as
+**Why.** The VMM creates that eventfd only on macOS arm64, and documents it as
 part of its EFI variant. It is not available on Linux, and by D27 both
 platforms are targets. The agent path is the same code on every platform, and
 it lets the agent unmount the writable disk before the guest goes away.
@@ -249,7 +251,8 @@ or LZ4HC compression, whatever the build host's defaults are.
 
 **Why.** `mkfs.erofs` defaults to the host page size, which is 16 KiB on Apple
 Silicon, and the guest kernel cannot mount a block larger than its 4 KiB page.
-The stock libkrunfw kernel has no other EROFS decompressor built in.
+The stock kernel from the guest kernel library has no other EROFS
+decompressor built in.
 
 **Revisit if.** We ship our own kernel for another reason. Zstandard would
 then be worth measuring.
@@ -276,12 +279,12 @@ one a given entry took.
 **Decision.** `enclo-vmm` exposes a configuration struct and one function,
 `enter`. The trait in the architecture document waits.
 
-**Why.** With one implementation, and a libkrun release that can neither pause
+**Why.** With one implementation, and a VMM release that can neither pause
 nor resume, a trait would have one method and one implementer. What the trait
-was meant to guarantee already holds. No libkrun type crosses the crate
+was meant to guarantee already holds. No VMM type crosses the crate
 boundary.
 
-**Revisit if.** We pin a libkrun release with the handle API, or milestone 0
+**Revisit if.** We pin a VMM release with the handle API, or milestone 0
 on Linux sends us to the fallback VMM.
 
 ## D19. The network stack is a thread around poll(2), for now
@@ -295,7 +298,7 @@ shim's runtime.
 **Why.** smoltcp is synchronous and wants to be polled by whoever owns the
 device. One loop that owns everything has no locks and no wake-up to lose, and
 it moved 1.4 GB/s in each direction. That figure was measured with the stack
-and libkrun in one process. D28 separates them, and the measurement is owed
+and the VMM in one process. D28 separates them, and the measurement is owed
 again. TLS inspection with rustls will want an async runtime around it, and
 that is the point to decide.
 
@@ -317,7 +320,7 @@ is needed.
 **Revisit if.** Anything not built from this workspace has to speak the
 protocol.
 
-## D21. The shim carries the path to libkrun and libkrunfw
+## D21. The shim carries the path to the VMM and the guest kernel library
 
 **Superseded by D29.** A release records a path relative to the shim and
 bundles both libraries. This entry stays as the record of what milestone 0
@@ -325,21 +328,22 @@ did, and a build from source against libraries installed on the machine still
 works this way.
 
 **Decision.** The shim binary records, at build time, the directories that
-hold libkrun and libkrunfw. On Linux it records them as `DT_RPATH`, by
-linking with `--disable-new-dtags`.
+hold the VMM and the guest kernel library. On Linux it records them as
+`DT_RPATH`, by linking with `--disable-new-dtags`.
 
 **Considered.** Telling the operator to run `ldconfig` or set
-`LD_LIBRARY_PATH`, which is what libkrun's README does. Opening libkrunfw
-ourselves by full path before libkrun asks for it.
+`LD_LIBRARY_PATH`, which is what the VMM's README does. Opening the guest
+kernel library ourselves by full path before the VMM asks for it.
 
-**Why.** libkrun opens libkrunfw by bare name while it runs. Linkers on Linux
-write a search path as `DT_RUNPATH` by default, and the loader uses that only
-for the binary's own dependencies, not for what a dependency opens. With it,
-the first Linux boot failed with "Couldn't find or load libkrunfw.so.5" while
-the library sat in the directory the binary named. `DT_RPATH` covers both
-cases. A shim that finds its libraries without host configuration is one
-thing fewer to get wrong on install, and a per-sandbox process is a bad place
-for an environment variable to matter.
+**Why.** The VMM opens the guest kernel library by bare name while it runs.
+Linkers on Linux write a search path as `DT_RUNPATH` by default, and the
+loader uses that only for the binary's own dependencies, not for what a
+dependency opens. With it, the first Linux boot failed with
+"Couldn't find or load libkrunfw.so.5" while the library sat in the
+directory the binary named. `DT_RPATH` covers both cases. A shim that finds
+its libraries without host configuration is one thing fewer to get wrong on
+install, and a per-sandbox process is a bad place for an environment
+variable to matter.
 
 **Cost.** `DT_RPATH` is the older mechanism and the one toolchains steer away
 from. It also beats `LD_LIBRARY_PATH`, so an operator cannot swap the library
@@ -348,27 +352,27 @@ without relinking.
 **Revisit if.** The package installs both libraries into the system library
 directory, where no search path is needed. Then drop it.
 
-## D22. Refuse what libkrun would fail on without saying why
+## D22. Refuse what the VMM would fail on without saying why
 
-**Decision.** `enclo-vmm` checks a VM configuration before it calls libkrun,
-for the cases where libkrun's own failure is an abort or a silent reboot. So
+**Decision.** `enclo-vmm` checks a VM configuration before it calls the VMM,
+for the cases where the VMM's own failure is an abort or a silent reboot. So
 far: `/dev/kvm` cannot be opened, the memory size is 3073 to 3328 MiB on
 x86-64, and the init arguments and environment are too large for the kernel
 command line.
 
-**Why.** Each of these is hard to read. Without KVM, libkrun panics inside a
+**Why.** Each of these is hard to read. Without KVM, the VMM panics inside a
 C entry point and the process aborts. A memory size just under 3328 MiB puts
 guest memory over the devices on x86-64, and the guest restarts with an empty
-console. We saw that one. Going by the libkrun 1.19.8 source, a command line
-past 2048 bytes loses its tail on x86-64, devices included, and aborts
-libkrun on arm64. The daemon will turn these into API errors, and it can only
-do that if the shim returns one.
+console. We saw that one. Going by the source of the VMM's 1.19.8 release, a
+command line past 2048 bytes loses its tail on x86-64, devices included, and
+aborts the VMM on arm64. The daemon will turn these into API errors, and it
+can only do that if the shim returns one.
 
-**Cost.** The checks restate libkrun's internals and will go stale. The
+**Cost.** The checks restate the VMM's internals and will go stale. The
 memory range is wider than what fails today, to allow for a larger kernel
 image, so 3073 to 3289 MiB is refused although it boots.
 
-**Revisit if.** libkrun fixes the memory layout or returns errors for these.
+**Revisit if.** The VMM fixes the memory layout or returns errors for these.
 The memory check names the release it was measured against.
 
 ## D23. Other architectures are tested on a second machine
@@ -528,9 +532,10 @@ A container image with a documented docker compose file is a later deploy
 path. It is not built now. It is a candidate for milestone 3.
 
 **Considered.** The container image with compose. It buys four things. There
-is no root installer to maintain. The image carries libkrun and libkrunfw, so
-there is no glibc baseline to hold. It suits hosts that run everything in
-containers. A URL plus a token works from CI or a third machine.
+is no root installer to maintain. The image carries the VMM and the guest
+kernel library, so there is no glibc baseline to hold. It suits hosts that
+run everything in containers. A URL plus a token works from CI or a third
+machine.
 
 It costs two. Recreating the container ends every sandbox in it, which breaks
 the rule that an upgrade never touches running sandboxes on that path. And it
@@ -601,8 +606,8 @@ is still owed. Whether the VM run is enough is the owner's call, and the
 [roadmap](08-roadmap.md#awaiting-the-owner) lists it.
 
 None of seccomp, Landlock, cgroups or the fence exists on macOS. Milestone 1
-opens with a time-boxed spike that boots libkrun under a deny-default Seatbelt
-profile. Its first run passed on macOS 27.0.1, and the
+opens with a time-boxed spike that boots the VMM under a deny-default
+Seatbelt profile. Its first run passed on macOS 27.0.1, and the
 [security document](07-security.md#the-first-run-of-the-seatbelt-spike) has
 the result. Until a profile ships, these documents say plainly that a guest
 escape on macOS lands in the user's account.
@@ -611,7 +616,7 @@ escape on macOS lands in the user's account.
 Linux. Holding the macOS release until a Seatbelt profile works.
 
 **Why.** Local use is the default, by D24, and the first machine a user has is
-their own. libkrun runs on Apple Silicon through Hypervisor.framework, and
+their own. The VMM runs on Apple Silicon through Hypervisor.framework, and
 milestone 0 passed its exit test there with a median boot of 91 ms. Other
 projects already reach a user's Mac through Homebrew with the hypervisor
 entitlement. krunkit signs ad hoc at build time and Homebrew's core tap
@@ -624,7 +629,7 @@ an OS update can break, and Apple's developer support has said its profile
 language is not documented for third-party use.
 
 **Cost.** On a Mac the VM boundary is the only one until a profile ships.
-The [security document](07-security.md) calls libkrun the largest inherited
+The [security document](07-security.md) calls the VMM the largest inherited
 risk, and a laptop holds SSH keys, cloud credentials and browser sessions.
 After a deploy it also holds a key to each deployed host.
 
@@ -648,11 +653,11 @@ The [roadmap](08-roadmap.md#open-questions) lists both as awaiting the owner.
 
 **Decision.** Each sandbox is two processes from the `enclo-shim` binary. The
 supervisor owns the network stack, the policy engine, the DNS gateway,
-secrets, the control socket and the agent socket. The VM process runs libkrun
+secrets, the control socket and the agent socket. The VM process runs the VMM
 and nothing else. It gets its network as one end of a socket pair that the
 supervisor hands it when it starts.
 
-This changes D2, where one process per sandbox linked libkrun and did
+This changes D2, where one process per sandbox linked the VMM and did
 everything, and D3, whose stack now lives in the supervisor.
 
 It inverts the roles of milestone 0. There `enclo-shim vm` holds the stack,
@@ -662,21 +667,21 @@ and reads its report.
 The supervisor drains the guest console through a pipe with a size cap, on
 both platforms.
 
-**Considered.** One process that holds libkrun and the stack, as D2 decided
+**Considered.** One process that holds the VMM and the stack, as D2 decided
 and as milestone 0 runs.
 
 **Why.** What the split contains depends on the platform. On Linux, seccomp
-can deny the VM process IP sockets, so a guest that escapes libkrun lands in a
+can deny the VM process IP sockets, so a guest that escapes the VMM lands in a
 process that holds no secrets and cannot open an IP socket. Its remaining path
 to the network is the supervisor's frame parser, the one the guest already
 talks to. On macOS the split contains nothing unless a Seatbelt profile ships,
 as D27 says. Without one, an escaped VM process can open sockets itself and
 read the user's files.
 
-On both platforms the supervisor outlives libkrun's `_exit`, which D14
+On both platforms the supervisor outlives the VMM's `_exit`, which D14
 describes. It reports how the guest ended. It enforces the hard time to live
 when no daemon is running, which D24 needs. It can cap the console log, which
-libkrun today opens by path and writes without a limit.
+the VMM today opens by path and writes without a limit.
 
 The long-running shim is written in milestone 1 whatever its shape, so the
 split costs least now.
@@ -695,31 +700,31 @@ the socket pair sit in one process. After the split every frame passes
 between two.
 
 Both processes come from one binary, so the supervisor's file also links
-libkrun and on macOS carries the hypervisor entitlement. On Linux the
+the VMM and on macOS carries the hypervisor entitlement. On Linux the
 supervisor still opens IP sockets, so the fence still decides what a
 compromised supervisor can reach.
 
 **Revisit if.** The repeated measurements show the split costs enough
 throughput or boot time to matter to real workloads.
 
-## D29. Releases bundle libkrun and libkrunfw and find them relative to the shim
+## D29. Releases bundle the VMM and the guest kernel library and find them relative to the shim
 
 **Decision.** A release is self-contained. It holds `enclo`, `enclo-shim`, the
-project's own builds of libkrun and libkrunfw, the system image, a small
-Alpine root image that doctor and the smoke tests boot, a pinned `mkfs.erofs`
-and a writable-disk template. The shim finds its libraries by a path relative
-to itself, `@loader_path/../lib` on macOS and `$ORIGIN/../lib` as `DT_RPATH`
-on Linux.
+project's own builds of the VMM and the guest kernel library, the system
+image, a small Alpine root image that doctor and the smoke tests boot, a
+pinned `mkfs.erofs` and a writable-disk template. The shim finds its
+libraries by a path relative to itself, `@loader_path/../lib` on macOS and
+`$ORIGIN/../lib` as `DT_RPATH` on Linux.
 
 This supersedes D21's absolute paths. It is a new decision. D21's "Revisit if"
 names a different case, a package that installs both libraries into the system
 library directory.
 
 On macOS the release installs under the Homebrew formula's `libexec`, because
-Homebrew's own libkrun and libkrunfw formulae own the same file names in its
-library directory. On first use the versioned shim, the libraries and the
-system image are copied to `~/.enclo/dist/<version>/`, so a later
-`brew upgrade` cannot remove files a running sandbox pinned.
+Homebrew's own formulae for the VMM and the guest kernel library own the
+same file names in its library directory. On first use the versioned shim,
+the libraries and the system image are copied to `~/.enclo/dist/<version>/`,
+so a later `brew upgrade` cannot remove files a running sandbox pinned.
 
 A release tarball is checked against a signed checksum manifest. The public
 key is compiled into the CLI.
@@ -727,12 +732,12 @@ key is compiled into the CLI.
 Milestones 1 and 2 have one writable-disk size. The release ships one template
 and no `mke2fs`, so a request for another size is refused.
 
-**Considered.** A Homebrew formula that depends on Homebrew's libkrun, which
-is what krunkit does. It bundles nothing and builds no kernel. Homebrew
-upgrades libkrun without a pin, and D1 lists a changing C API as a cost, so
-the VMM under Enclo would change on someone else's schedule. It also does
-nothing for a Linux host without Homebrew, and milestone 0 had to build
-libkrun from source on its Debian machine.
+**Considered.** A Homebrew formula that depends on Homebrew's build of the
+VMM, which is what krunkit does. It bundles nothing and builds no kernel.
+Homebrew upgrades the VMM without a pin, and D1 lists a changing C API as a
+cost, so the VMM under Enclo would change on someone else's schedule. It also
+does nothing for a Linux host without Homebrew, and milestone 0 had to build
+the VMM from source on its Debian machine.
 
 Keeping D21's absolute paths. A directory recorded on the build machine means
 nothing on the user's machine.
@@ -745,28 +750,28 @@ filesystem from inside the guest. Each is more to ship or build than
 milestones 1 and 2 need.
 
 **Why.** Install is one step, and nothing is built or downloaded after it. The
-VMM stays pinned, as D1 decided. The lookup is the one D21 found: libkrun
-opens libkrunfw by bare name, and a search path on the shim covers that on
-both platforms. Microsandbox ships this layout on macOS, a binary with a
-relative search path and libkrunfw beside it.
+VMM stays pinned, as D1 decided. The lookup is the one D21 found: the VMM
+opens the guest kernel library by bare name, and a search path on the shim
+covers that on both platforms. Microsandbox ships this layout on macOS, a
+binary with a relative search path and the guest kernel library beside it.
 
-There is no upstream macOS binary of libkrunfw. The 5.6.4 release has none
-among its files, so release CI builds the library, and that means building a
-Linux kernel.
+There is no upstream macOS binary of the guest kernel library. The 5.6.4
+release has none among its files, so release CI builds the library, and that
+means building a Linux kernel.
 
-**Cost.** The project becomes a distributor of libkrun and libkrunfw. It
-tracks their security fixes, holds a glibc baseline on Linux, and runs a
-kernel build in release CI. libkrunfw's README says that compiling a Linux
-kernel natively on macOS "is not an easy feat".
+**Cost.** The project becomes a distributor of the VMM and the guest kernel
+library. It tracks their security fixes, holds a glibc baseline on Linux,
+and runs a kernel build in release CI. The guest kernel library's README
+says that compiling a Linux kernel natively on macOS "is not an easy feat".
 
-libkrunfw contains a Linux kernel. Its README says a binary distribution has
-to be accompanied by the source of that kernel and of the library, so each
-release needs a source bundle. Nobody qualified has checked the licenses, and
-that check is due before the first public artifact. The owner has not
-confirmed bundling with these duties, and the
+The guest kernel library contains a Linux kernel. Its README says a binary
+distribution has to be accompanied by the source of that kernel and of the
+library, so each release needs a source bundle. Nobody qualified has checked
+the licenses, and that check is due before the first public artifact. The
+owner has not confirmed bundling with these duties, and the
 [roadmap](08-roadmap.md#open-questions) lists it as awaiting the owner.
 
-On macOS the project's libkrun build has to set the library's install name,
+On macOS the project's build of the VMM has to set the library's install name,
 which replaces its signature, so CI signs it again. Nobody has run that step.
 Milestone 0 only ran binaries built and signed on the same Mac, so a release
 that loads its bundled libraries on another Mac is unverified. Whether
@@ -774,9 +779,9 @@ releases are signed ad hoc or with a Developer ID also awaits the owner.
 
 A sandbox gets the one disk size, whatever its workload needs.
 
-**Revisit if.** Upstream publishes a macOS build of libkrunfw, which removes
-the kernel build. Or libkrun's C API settles and distributions carry the
-versions we pin, so depending on them costs less than bundling. On
+**Revisit if.** Upstream publishes a macOS build of the guest kernel library,
+which removes the kernel build. Or the VMM's C API settles and distributions
+carry the versions we pin, so depending on them costs less than bundling. On
 27 November 2026 Fedora 43 and openSUSE Tumbleweed packaged both libraries,
 and neither had the pinned pair of versions.
 [Operations](06-operations.md#what-a-release-holds) has what each carried.
@@ -850,7 +855,7 @@ read-only mount behind an explicit flag.
 
 **Why.** A mount cannot work on a deployed host, because the directory is on
 the laptop. Local and remote contexts would then behave differently under one
-harness configuration, which D30 exists to prevent. libkrun's README warns
+harness configuration, which D30 exists to prevent. The VMM's README warns
 that virtio-fs does not confine the guest to the shared directory. On Linux
 the shim's Landlock rules were meant to contain that, and macOS has nothing
 like Landlock behind it, as D27 records.
@@ -948,7 +953,7 @@ installs one tarball that `scripts/release.sh` builds: the `enclo` command,
 the shim signed ad hoc with the hypervisor entitlement, the system image and
 `mkimage.sh`.
 
-The tarball holds no part of libkrun or of Alpine. The cask depends on
+The tarball holds no part of the VMM or of Alpine. The cask depends on
 Homebrew's `libkrun`, `erofs-utils` and `e2fsprogs`. Its install step runs
 `mkimage.sh all`, which downloads Alpine's minirootfs from Alpine, checks it
 against a pinned checksum, and builds the root image and the sandbox disk
@@ -976,16 +981,16 @@ template, which is 8 GiB of mostly holes. Not tried.
 Shipping the Alpine root image inside the tarball. It is 5.5 MB and would
 save the download. It would also make each release a redistribution of
 Alpine's packages, some of them under the GPL, with the duties D29 lists for
-libkrunfw.
+the guest kernel library.
 
-Bundling libkrun and libkrunfw, as D29 decides. That needs a kernel build in
-CI, which does not exist.
+Bundling the VMM and the guest kernel library, as D29 decides. That needs a
+kernel build in CI, which does not exist.
 
 **Why.** The owner wants an install a user can run in one command. Homebrew
-has libkrun 1.19.8 and libkrunfw 5.6.4, the versions milestone 0 was tested
-with.
+has the VMM at 1.19.8 and the guest kernel library at 5.6.4, the versions
+milestone 0 was tested with.
 
-**Cost.** Homebrew upgrades libkrun without a pin, which is the reason D29
+**Cost.** Homebrew upgrades the VMM without a pin, which is the reason D29
 gives for bundling.
 
 The release is signed ad hoc and Apple has not notarized it. Homebrew gives
@@ -999,8 +1004,9 @@ A developer builds the release by hand on a Mac. No CI builds it and nothing
 signs the checksum.
 
 This tarball is the project's first public artifact. It holds no part of
-libkrun, libkrunfw or Alpine, so the licence check D29 promises was not done
-for it. That check is still due before the first release that bundles them.
+the VMM, the guest kernel library or Alpine, so the licence check D29
+promises was not done for it. That check is still due before the first
+release that bundles them.
 
 The install needs Alpine's download server. If that server is down, the
 install fails.
@@ -1036,7 +1042,7 @@ D29: the daemon, its API and the release layout are still the plan. Part of
 D28 is now built. A running sandbox is two processes: the supervisor
 `enclo-shim serve`, which runs the agent session, the network stack and the
 console and records every result, and the VM process `enclo-shim vm`, which
-runs libkrun and nothing else. A VM that hangs or dies can be killed and
+runs the VMM and nothing else. A VM that hangs or dies can be killed and
 its commands still get a result.
 
 **The listener.** Each running sandbox has a control socket,

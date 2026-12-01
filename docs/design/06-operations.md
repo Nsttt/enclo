@@ -30,15 +30,15 @@ run are marked as milestone 0 findings.
 
 Milestone 1 runs on one platform.
 
-- A Mac with Apple Silicon. libkrun runs there through Hypervisor.framework,
+- A Mac with Apple Silicon. The VMM runs there through Hypervisor.framework,
   and on macOS it supports no other processor.
 - Homebrew, which is how the release arrives.
 - A harness to connect, if you want one. `enclo setup` knows Claude Code and
   Codex.
 
-It needs no Rust toolchain, no libkrun, no `erofs-utils`, no `e2fsprogs`, no
-sudo and no password. Milestone 0 ran on macOS 26. The oldest macOS version a
-release supports is not settled.
+It needs no Rust toolchain, no VMM library, no `erofs-utils`, no `e2fsprogs`,
+no sudo and no password. Milestone 0 ran on macOS 26. The oldest macOS
+version a release supports is not settled.
 
 A guest has the architecture of its host. A sandbox on a Mac is an arm64
 guest, so an image with no arm64 manifest cannot run there, and the same
@@ -123,11 +123,11 @@ there, both found in milestone 0.
   entitlement, or Hypervisor.framework refuses to create the VM. An ad-hoc
   signature is enough. Linking replaces the signature, so a build has to sign
   the binary every time.
-- libkrun loads libkrunfw by bare file name. Homebrew's library directory is
-  not on the default search path, so the shim carries a runtime search path
-  for it, added at build time.
+- The VMM loads the guest kernel library by bare file name. Homebrew's
+  library directory is not on the default search path, so the shim carries a
+  runtime search path for it, added at build time.
 
-The second point holds on Linux too whenever libkrun was installed with its
+The second point holds on Linux too whenever the VMM was installed with its
 own `make install`, which puts it in `/usr/local/lib64`. The shim carries the
 path there as well. A package that installs both libraries into the system
 library directory needs none of this.
@@ -142,7 +142,7 @@ None of seccomp, Landlock, cgroups or the fence exists on macOS, and both
 processes of a sandbox run as the logged-in user.
 
 - **Confinement.** Milestone 1 opens with a time-boxed spike that boots
-  libkrun under a deny-default Seatbelt profile. Its first run passed on
+  the VMM under a deny-default Seatbelt profile. Its first run passed on
   macOS 27.0.1. When the rest of it passes, the profile ships on the VM
   process, and a sandbox whose profile fails to apply does not boot.
   Seatbelt is an unsupported private interface that an OS update can break.
@@ -187,9 +187,9 @@ A release is one self-contained tarball,
 
 | Part | What it is |
 | --- | --- |
-| `bin/enclo` | The CLI, the daemon and the MCP server in one binary. It does not link libkrun, so it starts when the libraries are broken and can say what is wrong |
+| `bin/enclo` | The CLI, the daemon and the MCP server in one binary. It does not link the VMM, so it starts when the libraries are broken and can say what is wrong |
 | `libexec/enclo-shim` | The binary both processes of a sandbox run from. On macOS, release CI signs it with the hypervisor entitlement |
-| `lib/` | The project's own builds of libkrun and libkrunfw, with the block and network devices and nothing else |
+| `lib/` | The project's own builds of the VMM library and the guest kernel library, with the block and network devices and nothing else |
 | The system image | The read-only image that holds the agent, one per release |
 | A small Alpine root image | Doctor and the smoke tests boot it, so neither waits on a registry. The one milestone 0 builds is 5.5 MB. It is not a second source of images for general use |
 | `mkfs.erofs` | Pinned, and built with LZ4 only, since the guest kernel reads nothing else. On Linux it can be a static binary. On macOS it links lz4 statically and the system library dynamically, because Apple does not support static binaries |
@@ -208,35 +208,36 @@ has not been chosen. Milestone 0 measured a 1 GiB template, described under
 The install downloads nothing beyond the release. The first image pull
 happens in `enclo setup`.
 
-**Why the libraries are bundled.** The pins today are libkrun 1.19.8 and
-libkrunfw 5.6.4, the versions the milestone 0 Linux run used. Homebrew's core
-tap has both at those versions today, and a formula could depend on them the
-way krunkit's does. The release bundles its own builds for one reason.
-Homebrew upgrades libkrun without a pin, and libkrun's C API keeps changing.
-On Linux a release cannot count on a package either. Debian 13 has none.
-Fedora 43 packages libkrun 1.19.8 with libkrunfw 5.6.2, and openSUSE
-Tumbleweed had 1.19.7 with 5.5.0 on 27 November 2026. Both pairs booted the
-milestone 0 guest on Linux arm64, in containers inside a VM under nested
-virtualization, and neither is the pair pinned here. D29 in the
-[decision log](09-decisions.md) has the reasoning.
+**Why the libraries are bundled.** The pins today are the VMM's 1.19.8
+release and the guest kernel library's 5.6.4 release, the versions the
+milestone 0 Linux run used. Homebrew's core tap has both at those versions
+today, and a formula could depend on them the way krunkit's does. The release
+bundles its own builds for one reason. Homebrew upgrades the VMM without a
+pin, and the VMM's C API keeps changing. On Linux a release cannot count on a
+package either. Debian 13 has none. Fedora 43 packages the VMM at 1.19.8 with
+the guest kernel library at 5.6.2, and openSUSE Tumbleweed had 1.19.7 with
+5.5.0 on 27 November 2026. Both pairs booted the milestone 0 guest on Linux
+arm64, in containers inside a VM under nested virtualization, and neither is
+the pair pinned here. D29 in the [decision log](09-decisions.md) has the
+reasoning.
 
-**What bundling costs in CI.** The libkrunfw project publishes no macOS
-binary. Release CI has to build `libkrunfw.5.dylib` itself, which means
-building a Linux kernel on a macOS runner, as Homebrew's formula does. Nothing
-in the repository does that yet. `scripts/install-libkrun.sh` has no macOS
-path.
+**What bundling costs in CI.** The guest kernel library's project publishes
+no macOS binary. Release CI has to build `libkrunfw.5.dylib` itself, which
+means building a Linux kernel on a macOS runner, as Homebrew's formula does.
+Nothing in the repository does that yet. `scripts/install-libkrun.sh` has no
+macOS path.
 
-**What bundling costs in licences.** libkrun is Apache-2.0. libkrunfw is
-LGPL-2.1 library code around a GPL-2.0 kernel, and its README requires a
-binary distribution to be accompanied by the source of that kernel and of the
-library. So each release comes with a source bundle that holds the kernel
-tag, libkrunfw with its patches and config, and the licence texts. libkrunfw
-stays a separate file in `lib/` that a user can replace. The licence of
-`erofs-utils` changed between its 1.8 and 1.9 releases, so the notice file is
-written from the per-file headers of the pinned version. Nobody qualified has
-checked any of this. Bundling, with these duties, is the working assumption.
-The owner has not confirmed it, and a licence check comes before the first
-public artifact.
+**What bundling costs in licences.** The VMM is Apache-2.0. The guest
+kernel library is LGPL-2.1 library code around a GPL-2.0 kernel, and its
+README requires a binary distribution to be accompanied by the source of that
+kernel and of the library. So each release comes with a source bundle that
+holds the kernel tag, the guest kernel library with its patches and config,
+and the licence texts. The guest kernel library stays a separate file in
+`lib/` that a user can replace. The licence of `erofs-utils` changed between
+its 1.8 and 1.9 releases, so the notice file is written from the per-file
+headers of the pinned version. Nobody qualified has checked any of this.
+Bundling, with these duties, is the working assumption. The owner has not
+confirmed it, and a licence check comes before the first public artifact.
 
 **Integrity.** Each release has a checksum manifest signed with the release
 key, and the public half of that key is compiled into the CLI. A hash
@@ -291,19 +292,19 @@ itself. On macOS it links `@rpath/libkrun.1.dylib` and carries the runtime
 path `@loader_path/../lib`. On Linux it carries `$ORIGIN/../lib`, still as
 `DT_RPATH`, for the reason milestone 0 found. The loader on each platform
 documents that such a path also covers a library that another library opens
-by bare name, which is how libkrun opens libkrunfw. The `enclo` binary
-resolves its own path through symlinks before it derives the shim's path from
-it, because Homebrew's `bin/enclo` is a symlink.
+by bare name, which is how the VMM opens the guest kernel library. The
+`enclo` binary resolves its own path through symlinks before it derives the
+shim's path from it, because Homebrew's `bin/enclo` is a symlink.
 
-The bundled libkrun has to name itself `@rpath/libkrun.1.dylib`, which the
-project's libkrun build sets. Changing that name invalidates the library's
+The bundled VMM library has to name itself `@rpath/libkrun.1.dylib`, which
+the project's VMM build sets. Changing that name invalidates the library's
 signature, so CI signs it again. Nobody has run those two steps. Today a shim
 built on the development Mac records
 `/opt/homebrew/opt/libkrun/lib/libkrun.1.dylib` and the runtime path
 `/opt/homebrew/lib`. Developer builds keep absolute directories like those,
 as D21 decided. For releases D29 supersedes it.
 
-`enclo doctor` checks that the running shim loaded the bundled libkrun and
+`enclo doctor` checks that the running shim loaded the bundled VMM and
 not Homebrew's.
 
 ### Homebrew
@@ -315,16 +316,16 @@ enclo setup
 
 The tap is `nsttt/enclo`. It holds a cask for the interim command, which
 D33 describes and which differs from the list below:
-it depends on Homebrew's libkrun, builds the Alpine image during the
+it depends on Homebrew's VMM formula, builds the Alpine image during the
 install, and runs sandboxes from Homebrew's directory. The product name and
 the release host of the designed release are the owner's to settle and are
 open.
 
 - The formula installs the whole release tree under its own `libexec` and
-  links only `bin/enclo`. Homebrew's libkrun and libkrunfw formulae already
-  own `libkrun.1.dylib` and `libkrunfw.5.dylib` in Homebrew's `lib`
-  directory, and a second formula that installed those names there would
-  collide with them.
+  links only `bin/enclo`. Homebrew's formulae for the VMM and the guest
+  kernel library already own `libkrun.1.dylib` and `libkrunfw.5.dylib` in
+  Homebrew's `lib` directory, and a second formula that installed those
+  names there would collide with them.
 - Nothing starts. There is no sudo and no `PATH` edit.
 - On first use, the versioned shim, both libraries and the system image are
   copied to `~/.enclo/dist/<version>/`, as an APFS clone where that works,
@@ -596,8 +597,8 @@ What it buys:
 
 - No root installer to maintain. Deploy's install and remove steps run as
   root on someone else's machine, and a bug in them is a bug with root.
-- The image carries libkrun and libkrunfw with the libraries they need, so
-  the host has no glibc baseline to meet.
+- The image carries the VMM and the guest kernel library with the libraries
+  they need, so the host has no glibc baseline to meet.
 - It suits hosts where everything runs in containers.
 - A URL plus a token works from CI or from a third machine, neither of which
   holds an SSH key for the host.
@@ -737,7 +738,7 @@ config file only overrides what it computed.
 The shares are not settled. `enclo doctor` prints the budgets in use, and
 `enclo deploy` prints them for the host when it finishes.
 
-One rule holds for every computed default. On an x86-64 host, libkrun fails
+One rule holds for every computed default. On an x86-64 host, the VMM fails
 to boot a guest with 3290 to 3328 MiB of memory, and `enclo-vmm` refuses 3073
 to 3328 MiB. No computed default may land in that range, and admission
 returns a request inside it as an API error. The same request succeeds on an
@@ -802,7 +803,7 @@ all three install paths. It would not hold for the
 - An old version's directory is deleted when the last sandbox using it is
   gone. A stopped sandbox counts as using it.
 - Database migrations run forward at start, after a copy of the file.
-- A libkrun or guest kernel security fix reaches a sandbox only when it
+- A VMM or guest kernel security fix reaches a sandbox only when it
   restarts. `enclo sandbox list --outdated` shows which ones still run old
   versions, and an event fires for each.
 
@@ -896,7 +897,7 @@ output. The decision log records network verdicts. The shim log records what
 the supervisor and the VM process did. `enclo logs <sandbox>` reads all of
 them.
 
-The console log has a size cap on both platforms. libkrun writes whatever
+The console log has a size cap on both platforms. The VMM writes whatever
 the guest prints, with no limit of its own, so the supervisor takes the
 console through a pipe, drains it, and stops writing to the file at the cap.
 Without that, a guest could fill the host's disk by printing, and on a
@@ -941,8 +942,8 @@ and grows with each platform.
 
 On every machine:
 
-- The shim starts, and it loaded the bundled libkrun and libkrunfw, not a
-  copy from somewhere else on the system.
+- The shim starts, and it loaded the bundled VMM and guest kernel library,
+  not a copy from somewhere else on the system.
 - The data directory is writable, supports sparse files, and whether clones
   work.
 - The guest kernel has the features the system image needs.
@@ -1003,9 +1004,9 @@ Rough numbers to start from, to be replaced with measurements.
   shim, plus the reserve. The 30 MiB matches what Linux x86-64 shows. An idle
   Alpine guest configured with 1 GiB holds 76 MiB of host memory, of which
   43 MiB is guest memory and 33 MiB is everything else. Half of that rest is
-  the guest kernel image inside libkrunfw, which every shim holds a private
-  copy of. `scripts/m0-bench.py mem` prints the split. The same guest took
-  96 MiB on macOS arm64, measured as a whole process.
+  the guest kernel image inside the guest kernel library, which every shim
+  holds a private copy of. `scripts/m0-bench.py mem` prints the split. The
+  same guest took 96 MiB on macOS arm64, measured as a whole process.
 - CPU overcommits well for agent workloads, which mostly wait on a model.
 - Disk is the image store limit plus the real usage of writable disks. Sparse
   files make the second number much smaller than the sum of virtual sizes.
@@ -1047,7 +1048,7 @@ symptoms are a command that ran on a different machine than the user thought.
 | An image that works locally is `image_not_found` on a deployed host, or the other way round | `enclo status` | The guest architecture differs. A Mac runs arm64 guests and the deployed host x86-64 ones |
 | A memory size the Mac accepts is refused on a deployed host | `enclo status` | 3073 to 3328 MiB is refused on x86-64 |
 | `enclo` on a deployed host says it cannot open the system socket | The command in the error | The user is not in group `enclo`. `enclo deploy --grant <user>`, then a new login |
-| No sandbox boots on a Mac | `enclo doctor` | The shim lost its entitlement, a release file is quarantined, or the shim loaded Homebrew's libkrun |
+| No sandbox boots on a Mac | `enclo doctor` | The shim lost its entitlement, a release file is quarantined, or the shim loaded Homebrew's VMM |
 | Deploy stops at the preflight | Read its message | No `/dev/kvm`. The provider does not pass virtualization through, or the plan cannot |
 | Names do not resolve in a sandbox on a laptop | `enclo doctor` | The network blocks the configured DNS upstreams. Doctor says which resolver is in use |
 | Create is refused over its disk size | `enclo node` | Milestones 1 and 2 have one writable-disk size |

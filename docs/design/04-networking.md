@@ -11,15 +11,15 @@ Two flowcharts draw the egress decision path. One follows
 ## Path of a packet
 
 A sandbox is two processes from the shim binary, by D28 in the
-[decision log](09-decisions.md). The VM process links libkrun and does nothing
-else. The supervisor owns the network stack, the policy engine, the DNS
-gateway and the secrets. Wherever this document says the shim does something
-to traffic, the supervisor is the process that does it.
+[decision log](09-decisions.md). The VM process links the VMM library and
+does nothing else. The supervisor owns the network stack, the policy engine,
+the DNS gateway and the secrets. Wherever this document says the shim does
+something to traffic, the supervisor is the process that does it.
 
-The guest has one virtio-net interface. libkrun connects it to a socket pair.
-The VM process holds one end for libkrun and the supervisor holds the other.
-The supervisor runs a userspace TCP/IP stack built on smoltcp and acts as the
-guest's gateway, DNS server, and only neighbor.
+The guest has one virtio-net interface. The VMM connects it to a socket
+pair. The VM process holds one end for the VMM and the supervisor holds the
+other. The supervisor runs a userspace TCP/IP stack built on smoltcp and
+acts as the guest's gateway, DNS server, and only neighbor.
 
 No guest packet reaches a host network interface. When the guest opens a TCP
 connection, the policy engine first looks at the destination address. If no
@@ -87,7 +87,7 @@ own sections below.
 ```mermaid
 flowchart TD
     guest(["Guest opens a<br/>TCP connection"])
-    vm["VM process<br/>libkrun passes the frame on"]
+    vm["VM process<br/>the VMM passes the frame on"]
     dest(["Destination"])
     log[("Decision log")]
 
@@ -138,11 +138,11 @@ supervisor.
 
 ### How the link works
 
-libkrun's socket-backed virtio-net speaks the framing passt uses. On a Unix
+The VMM's socket-backed virtio-net speaks the framing passt uses. On a Unix
 stream socket, each Ethernet frame is preceded by its length as a big-endian
 32-bit number. The supervisor creates a socket pair, keeps one end, and passes
 the other to the VM process when it starts it. The VM process hands that end
-to libkrun, and the supervisor reads frames from its own. In milestone 0 both
+to the VMM, and the supervisor reads frames from its own. In milestone 0 both
 ends sit in one process.
 
 The device is added with no offload features, so the guest computes and checks
@@ -156,7 +156,7 @@ packet.
 
 Unix socket buffers default to 8 KiB on macOS. Left alone, every frame is a
 context switch. The shim raises them to 4 MiB on both ends before it gives one
-to libkrun. libkrun then asks for 16 MiB, which macOS refuses, and carries on
+to the VMM. The VMM then asks for 16 MiB, which macOS refuses, and carries on
 with what the shim set.
 
 Linux never refuses. It accepts any size and gives at most

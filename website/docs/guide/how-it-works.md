@@ -1,12 +1,12 @@
 ---
 title: How it works
-description: How enclo combines a per-sandbox disk, libkrun microVM, supervisor process, and stdio MCP server.
+description: How enclo combines a per-sandbox disk, microVM, supervisor process, and stdio MCP server.
 ---
 
 # How it works
 
 Each sandbox has a private disk image under `~/.enclo`. The first command boots
-a libkrun microVM backed by that disk alongside a per-sandbox supervisor
+a microVM backed by that disk alongside a per-sandbox supervisor
 process that executes commands and records their results. The VM stays running
 until stopped or until its idle timeout expires with no active commands.
 
@@ -25,7 +25,7 @@ Enclo does not run a background daemon. Every running sandbox has its own
 supervisor process, and stopped sandboxes leave no host processes running.
 
 ```text
-harness ── stdio ──▶ enclo mcp ──▶ supervisor (per sandbox) ──▶ libkrun microVM
+harness ── stdio ──▶ enclo mcp ──▶ supervisor (per sandbox) ──▶ microVM
                                     run/ctl.sock                  Alpine guest, agent as init
 ```
 

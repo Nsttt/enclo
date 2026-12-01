@@ -47,7 +47,7 @@ file, so you can use it to remove a bad key from a file that fails to load.
 | `ENCLO_CPUS` | `sandbox.defaults.cpus` |
 | `ENCLO_MEMORY_MIB` | `sandbox.defaults.memory`, in MiB |
 | `ENCLO_IDLE_TIMEOUT_SECS` | `sandbox.defaults.idle_timeout`, in seconds |
-| `ENCLO_KRUN_LOG` | Set to `debug` to show libkrun's own log |
+| `ENCLO_KRUN_LOG` | Set to `debug` to show the VMM's own log |
 
 ## Precedence
 

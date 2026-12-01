@@ -105,13 +105,13 @@ commands. The design assumes that behavior.
    deploy needs root once, for the service user, the systemd unit and the
    `kvm` group, and the daemon it installs runs unprivileged.
 7. **Small dependencies.** SQLite for state. No cluster manager. A release
-   carries its own builds of libkrun and libkrunfw, so an install pulls in no
-   other package.
+   carries its own builds of the VMM and the guest kernel library, so an
+   install pulls in no other package.
 
 ## Non-goals for 1.0
 
 - Scheduling across many hosts. The schema leaves room for it.
-- Live fork and memory snapshots. libkrun has no snapshot API in its 1.19
+- Live fork and memory snapshots. The VMM has no snapshot API in its 1.19
   release, and carrying a VMM fork is a cost we refuse for now.
 - GPU passthrough.
 - Windows or macOS guests.
@@ -157,7 +157,7 @@ harness session that made it, and the timers remove it, not the session's end.
 the attack it stops and the attack it does not. The largest one belongs on
 this page. On macOS none of seccomp, Landlock, cgroups or the fence exists, so
 nothing confines the process that runs the VM. Milestone 1 opens with a
-time-boxed spike that boots libkrun under a deny-default Seatbelt profile.
+time-boxed spike that boots the VMM under a deny-default Seatbelt profile.
 Its first run passed on one Mac, and no profile is built into the shim yet.
 Seatbelt is an unsupported private interface that an OS update can break.
 Until a profile ships, a guest escape on macOS lands in the user's account.
@@ -167,9 +167,9 @@ The [security document](07-security.md) has the detail.
 
 | Project | What we take from it | Where Enclo differs |
 | --- | --- | --- |
-| Microsandbox | libkrun, OCI images, a userspace network stack, secrets that stay on the host | Sandboxes belong to a daemon and outlive the harness. The same daemon deploys to a machine you own, and the harness configuration does not change |
+| Microsandbox | The same VMM, OCI images, a userspace network stack, secrets that stay on the host | Sandboxes belong to a daemon and outlive the harness. The same daemon deploys to a machine you own, and the harness configuration does not change |
 | E2B | The SDK shape developers already know | One daemon and SQLite instead of Nomad and Consul |
-| Firecracker | The jailer idea of sandboxing the VMM itself | libkrun gives us virtio-fs, macOS, and a library API |
+| Firecracker | The jailer idea of sandboxing the VMM itself | Our VMM gives us virtio-fs, macOS, and a library API |
 | Kata Containers | A guest agent that speaks a versioned protocol | No Kubernetes, no CRI |
 | containerd | One shim per workload that outlives the daemon | Shims run VMs, not containers, and each is two processes |
 
@@ -193,12 +193,12 @@ milestone 0's fixed list of ranges. The
 [roadmap](08-roadmap.md#the-interim-command) says what it does and what it
 lacks.
 
-## Why libkrun
+## Why this VMM
 
-libkrun is a VMM you link as a library. It boots in tens of milliseconds, runs
-on Linux with KVM and on Apple Silicon with Hypervisor.framework, and ships its
-guest kernel as a shared library called libkrunfw. Podman and Microsandbox
-already depend on it.
+Enclo's VMM is one you link as a library. It boots in tens of milliseconds,
+runs on Linux with KVM and on Apple Silicon with Hypervisor.framework, and
+ships its guest kernel as a shared library, the guest kernel library. Podman
+and Microsandbox already depend on it.
 
 Its README is direct about the security model. The guest and the VMM share one
 security context, and the host must isolate the VMM process with its own
@@ -208,8 +208,8 @@ each sandbox and how the host confines them. On a deployed Linux host it has
 seccomp, Landlock and cgroups for that. On macOS it has none of them, as the
 principles above say.
 
-A release bundles the project's own builds of libkrun and libkrunfw, and the
-shim finds them by a path relative to itself. D29 in the
+A release bundles the project's own builds of the VMM and the guest kernel
+library, and the shim finds them by a path relative to itself. D29 in the
 [decision log](09-decisions.md) records why.
 
 The alternative was Firecracker. It has a stronger track record and a snapshot

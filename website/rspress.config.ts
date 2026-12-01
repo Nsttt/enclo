@@ -7,7 +7,7 @@ export default defineConfig({
   siteOrigin: 'https://enclo.nstlopez.com',
   title: 'Enclo',
   description:
-    'Local libkrun microVM sandboxes for AI agent harnesses like Claude Code and Codex.',
+    'Local microVM sandboxes for AI agent harnesses like Claude Code and Codex.',
   logoText: 'enclo',
   themeConfig: {
     socialLinks: [{ icon: 'github', mode: 'link', content: repo }],

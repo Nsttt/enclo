@@ -1,7 +1,7 @@
 # Enclo
 
 Enclo gives an AI agent harness sandboxes on your own machine. Each sandbox
-is a libkrun microVM running Alpine Linux, so Claude Code or Codex can clone
+is a microVM running Alpine Linux, so Claude Code or Codex can clone
 a repository, install packages and run code with no access to your files.
 
 ## Quickstart
@@ -14,7 +14,7 @@ On an Apple Silicon Mac with [Homebrew](https://brew.sh):
 brew install nsttt/enclo/enclo
 ```
 
-This needs internet access and no sudo. Homebrew installs libkrun, and the
+This needs internet access and no sudo. Homebrew installs the VMM, and the
 install downloads Alpine's root filesystem from Alpine and builds the guest
 image from it.
 
@@ -223,7 +223,7 @@ the rest.
 ## How it works
 
 A sandbox is a private disk under `~/.enclo`. The first command boots a
-libkrun microVM on that disk, with a supervisor process beside it that runs
+microVM on that disk, with a supervisor process beside it that runs
 commands and records their results, and the VM stays up until it is stopped
 or has had nothing to do for its idle timeout. On an Apple M1 Max a cold
 command takes about 0.25 s with the boot, and a warm one about 5 ms. Moving
@@ -258,4 +258,4 @@ running `enclo-shim` by hand, the other commands and the repository layout.
 
 ## License
 
-Apache-2.0, to match libkrun and the projects around it.
+Apache-2.0.

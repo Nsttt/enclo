@@ -72,22 +72,23 @@ process group that `enclo stop` uses on a stuck supervisor, and
 `cp --reflink` of a frozen disk. Linux x86-64 has not run the `enclo`
 command.
 
-Tested with libkrun 1.19.4, 1.19.7 and 1.19.8, libkrunfw 5.5.0, 5.6.2 and
-5.6.4, erofs-utils 1.7.1, 1.8.6 and 1.9.4, and Rust 1.98 to 1.100. The Linux
-arm64 runs had glibc 2.35 to 2.44. The [roadmap](design/08-roadmap.md#status)
-has what milestone 0 measured and what it changed.
+Tested with the VMM's 1.19.4, 1.19.7 and 1.19.8 releases, the guest kernel
+library's 5.5.0, 5.6.2 and 5.6.4, erofs-utils 1.7.1, 1.8.6 and 1.9.4, and
+Rust 1.98 to 1.100. The Linux arm64 runs had glibc 2.35 to 2.44. The
+[roadmap](design/08-roadmap.md#status) has what milestone 0 measured and
+what it changed.
 
 ## Linux in detail
 
 These passed `make m0` and `make test` on 27 November 2026:
 
-| Distribution | Architecture | Where libkrun comes from | What differs |
+| Distribution | Architecture | Where the VMM comes from | What differs |
 | --- | --- | --- | --- |
 | Debian 13 | x86-64, bare metal | `install-libkrun.sh` | Nothing |
 | Debian 13 | arm64, in a container in a VM | `install-libkrun.sh` | Nothing |
 | Ubuntu 24.04 | arm64, in a VM | `install-libkrun.sh` | Nothing |
-| Fedora 43 | arm64, in a container in a VM | Fedora's packages | One `dnf` line, no libkrun build |
-| openSUSE Tumbleweed | arm64, in a container in a VM | openSUSE's packages | One `zypper` line, no libkrun build |
+| Fedora 43 | arm64, in a container in a VM | Fedora's packages | One `dnf` line, no VMM build |
+| openSUSE Tumbleweed | arm64, in a container in a VM | openSUSE's packages | One `zypper` line, no VMM build |
 | Debian 12 | arm64, in a container in a VM | `install-libkrun.sh` | `erofs-utils` built from source |
 | Ubuntu 22.04 | arm64, in a container in a VM | `install-libkrun.sh` | `erofs-utils` built from source |
 
@@ -97,20 +98,21 @@ Ubuntu 24.04 is that VM, and the other five ran inside it in containers, as
 root. Bare-metal Linux arm64, KVM nested inside KVM on x86-64, and rented
 servers are untested.
 
-Debian and Ubuntu have no libkrun package, so the steps in
-[On Linux](#on-linux) build libkrun from source. That needs a C compiler and
+Debian and Ubuntu do not package the VMM, so the steps in
+[On Linux](#on-linux) build it from source. That needs a C compiler and
 libclang.
 
-`install-libkrun.sh` builds libkrun 1.19.8 with the block and network devices
-turned on, unpacks the libkrunfw 5.6.4 binary its project publishes, and puts
-both under the directory you name. Run as root with no argument, it installs
-to `/usr/local`, where the build finds libkrun without `LIBKRUN_LIB_DIR`. Root
-then needs cargo on its `PATH`, which `sudo` does not pass on.
+`install-libkrun.sh` builds the VMM's 1.19.8 release with the block and
+network devices turned on, unpacks the 5.6.4 binary of the guest kernel
+library that its project publishes, and puts both under the directory you
+name. Run as root with no argument, it installs to `/usr/local`, where the
+build finds the VMM without `LIBKRUN_LIB_DIR`. Root then needs cargo on its
+`PATH`, which `sudo` does not pass on.
 
-Fedora 43 packages libkrun 1.19.8 and libkrunfw 5.6.2, and openSUSE
-Tumbleweed had 1.19.7 and 5.5.0 on 27 November 2026. On those, one package
-line replaces the `apt` line in [On Linux](#on-linux), and the
-`install-libkrun.sh` and `LIBKRUN_LIB_DIR` lines are not needed:
+Fedora 43 packages the VMM's 1.19.8 release and the guest kernel library's
+5.6.2, and openSUSE Tumbleweed had 1.19.7 and 5.5.0 on 27 November 2026. On
+those, one package line replaces the `apt` line in [On Linux](#on-linux),
+and the `install-libkrun.sh` and `LIBKRUN_LIB_DIR` lines are not needed:
 
 ```
 sudo dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl      # Fedora
@@ -120,7 +122,7 @@ sudo zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl   # openSU
 Run that line first, since it installs curl, then the three Rust lines from
 [On Linux](#on-linux), then `make m0`. Both lines ran on arm64 only, in
 containers as root, so without `sudo`. The `dnf` line pulls about 130
-packages, 633 MiB on a minimal system, because Fedora builds libkrun with GPU
+packages, 633 MiB on a minimal system, because Fedora builds the VMM with GPU
 and sound support. `install-libkrun.sh` is untested on both.
 
 Debian 12 packages `erofs-utils` 1.5 and Ubuntu 22.04 packages 1.4, and both
@@ -175,7 +177,7 @@ groups then booted the guest.
   stays up. The `enclo` command starts it at a sandbox's first command. It
   holds the agent session, the network stack and the console, and answers
   on `run/ctl.sock`.
-- `enclo-shim vm SPEC` is its child, the VM process, which runs libkrun and
+- `enclo-shim vm SPEC` is its child, the VM process, which runs the VMM and
   nothing else. Only `serve` and `run` start it.
 - `enclo-shim run SPEC` boots, runs the spec's commands once, shuts down
   and writes `report.json`. This is how milestone 0 works, and how you run
@@ -256,7 +258,7 @@ scripts/release.sh
 
 The script refuses a tree with uncommitted changes. It builds everything
 with the build machine's paths taken out of the binaries, checks that the
-shim is signed with the hypervisor entitlement and loads libkrun from
+shim is signed with the hypervisor entitlement and loads the VMM from
 `/opt/homebrew/opt/libkrun`, and writes
 `target/dist/enclo-<version>-darwin-arm64.tar.gz`. The version is the
 workspace's, in `Cargo.toml`. It uploads nothing.
@@ -269,7 +271,7 @@ workspace's, in `Cargo.toml`. It uploads nothing.
 | `libexec/enclo/mkimage.sh` | Builds the two images below on the machine that installs |
 | `LICENSE`, `VERSION` | The licence, and the version with the commit it was built from |
 
-The tarball holds enclo's own code and no part of Alpine or libkrun. The
+The tarball holds enclo's own code and no part of Alpine or the VMM. The
 cask depends on Homebrew's `libkrun`, `erofs-utils` and `e2fsprogs`, and its
 install step runs `mkimage.sh all`, which downloads Alpine's minirootfs from
 Alpine, checks it against the checksum pinned in the script, and leaves
@@ -288,8 +290,8 @@ To publish a version:
 4. Put the new `version` and `sha256` in `Casks/enclo.rb` in the tap.
 
 This is not the release the [design](design/06-operations.md#what-a-release-holds)
-describes, which bundles its own libkrun and is signed by CI. D33 in the
-[decision log](design/09-decisions.md) says why this one came first.
+describes, which bundles its own build of the VMM and is signed by CI. D33
+in the [decision log](design/09-decisions.md) says why this one came first.
 
 ## Commands
 
@@ -314,7 +316,7 @@ measurements:
 | `scripts/m0-bench.py mem` | Linux only. The host memory an idle guest holds |
 | `scripts/seatbelt-spike.sh` | macOS only. Boots the guest with the VM process under a sandbox profile that denies by default |
 
-Set `ENCLO_KRUN_LOG=debug` to see libkrun's own log.
+Set `ENCLO_KRUN_LOG=debug` to see the VMM's own log.
 
 ## Testing on another architecture
 
@@ -336,7 +338,7 @@ so the second run is quick. The remote machine needs everything
 [On Linux](#on-linux) installs, and `rsync`. Set `ENCLO_REMOTE_DIR` to keep
 the copy somewhere else.
 
-This machine's environment does not travel with the command. If libkrun is
+This machine's environment does not travel with the command. If the VMM is
 under a private prefix on the remote machine, export `LIBKRUN_LIB_DIR` in the
 remote account's profile, or pass it:
 
@@ -352,7 +354,7 @@ crates/
   enclo-ctl     the control protocol between the command and a supervisor
   enclo-tar     tar streams, and an extractor that trusts no archive
   enclo-shim    the per-sandbox host processes, supervisor and VM
-  enclo-vmm     the only crate that links libkrun
+  enclo-vmm     the only crate that links the VMM
   enclo-net     the userspace network stack
   enclo-proto   the protocol between shim and agent
   enclo-agent   guest init, a static Linux binary
@@ -362,7 +364,7 @@ examples/       spec files
 scripts/        the installer behind `make install`, the release build,
                 the end to end tests of the command and its MCP server,
                 the exit test, the benchmarks, macOS signing, remote runs,
-                the libkrun installer, the Seatbelt spike
+                the VMM installer, the Seatbelt spike
 packaging/      the macOS entitlements file, for now
 docs/           this page, and the design documents in docs/design
 ```

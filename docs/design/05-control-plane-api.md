@@ -80,7 +80,7 @@ The list is the design, and a route arrives with the feature behind it.
 Milestone 1 serves sandboxes, execs, `run`, `output`, files, logs, images, and
 the node. Milestone 2 adds the WebSocket stream. The
 [roadmap](08-roadmap.md) places the rest. `pause` and `resume` return
-`not_supported` until Enclo pins a libkrun release that can pause a VM.
+`not_supported` until Enclo pins a VMM release that can pause a VM.
 
 A create request:
 
@@ -161,7 +161,7 @@ running process.
 - **Same request, different host.** A guest has the architecture of its host,
   so a request that works in one context can fail in another. An image with
   no manifest for the host's architecture fails with `image_not_found`. An
-  x86-64 host refuses a memory size from 3073 to 3328 MiB, because libkrun
+  x86-64 host refuses a memory size from 3073 to 3328 MiB, because the VMM
   fails to boot the top of that range and reports nothing. Admission returns
   that as an API error, and no default may land in the range. D22 in the
   decision log has the cause.

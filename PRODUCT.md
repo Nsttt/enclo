@@ -17,7 +17,7 @@ come back to it when an agent hits a sandbox limit. (Confirmed 2026-11-29.)
 ## Product Purpose
 
 Enclo gives an agent harness sandboxes on the user's own machine: each one a
-libkrun microVM running Alpine Linux, reached through an MCP server that
+microVM running Alpine Linux, reached through an MCP server that
 `enclo setup` registers with the harness. Success is a user who installs it,
 runs one setup command, starts a new session, and has an agent that uses
 sandboxes without further thought.

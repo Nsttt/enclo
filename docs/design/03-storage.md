@@ -203,10 +203,10 @@ Two settings are fixed for every image we build.
 
 ### What the guest kernel supports
 
-The stock kernel in libkrunfw 5.5.0 and 5.6.4 is Linux 6.12 and has EROFS,
-overlayfs and ext4 built in, so Enclo does not need its own kernel build. This
-was read from `/proc/filesystems` in running arm64 and x86-64 guests. Both
-also listed XFS, Btrfs and virtio-fs.
+The stock kernel in the guest kernel library, at 5.5.0 and 5.6.4, is Linux
+6.12 and has EROFS, overlayfs and ext4 built in, so Enclo does not need its
+own kernel build. This was read from `/proc/filesystems` in running arm64
+and x86-64 guests. Both also listed XFS, Btrfs and virtio-fs.
 
 The two kernels are not the same build. The x86-64 one has no squashfs, and
 its config leaves out `CONFIG_EXT4_FS_POSIX_ACL`. The writable layer is ext4,
@@ -227,13 +227,13 @@ We considered three ways to give a guest its root filesystem.
 
 | Option | For | Against |
 | --- | --- | --- |
-| virtio-fs over an unpacked directory | No build step. Host can read files directly | libkrun does not confine virtio-fs to the shared directory. Slow metadata. Unpacking needs root or user namespace mapping for file ownership |
+| virtio-fs over an unpacked directory | No build step. Host can read files directly | The VMM does not confine virtio-fs to the shared directory. Slow metadata. Unpacking needs root or user namespace mapping for file ownership |
 | One qcow2 or ext4 disk per sandbox, copied from a base | Simple guest. Real block device | Copy cost without reflink. Nothing shared in the page cache |
 | Read-only EROFS base plus a small writable disk, overlaid in the guest | Base shared by every sandbox, including page cache. Create cost independent of image size. No host filesystem requirement | Needs EROFS and overlayfs in the guest kernel |
 
 The third wins. A 2 GB image costs 2 GB once, whether one sandbox uses it or
 fifty. The dependency on guest kernel features is real, and
-[milestone 0](08-roadmap.md) checked it. The stock libkrunfw kernel has what
+[milestone 0](08-roadmap.md) checked it. The stock guest kernel has what
 this needs.
 
 ## Sandbox disks
@@ -286,14 +286,15 @@ A volume is a named ext4 disk image that outlives sandboxes. It attaches as an
 extra block device and mounts at the path the spec gives. Volumes arrive in
 milestone 5, with snapshots and the garbage collector.
 
-An x86-64 guest can take two of them. libkrun gives every virtio device its
+An x86-64 guest can take two of them. The VMM gives every virtio device its
 own interrupt line, and on x86-64 it has eleven, where arm64 has 128. A
 sandbox with a network already uses nine: the balloon, the random number
-source, the console, libkrun's boot filesystem, three disks, vsock and the
-network device. Going by libkrun 1.19.8's source, a twelfth device fails the
-boot. We have not tried it. So volumes and host mounts together are limited
-to two per sandbox on x86-64, or three without a network, and admission has
-to count them and refuse the spec with a clear error.
+source, the console, the VMM's boot filesystem, three disks, vsock and the
+network device. Going by the source of the VMM's 1.19.8 release, a twelfth
+device fails the boot. We have not tried it. So volumes and host mounts
+together are limited to two per sandbox on x86-64, or three without a
+network, and admission has to count them and refuse the spec with a clear
+error.
 
 - One writer at a time. The daemon records the attachment and refuses a second
   read-write attach. Read-only attaches can share.
@@ -316,7 +317,7 @@ directory to appear inside. It does not, for three reasons.
 
 - A mount cannot follow a sandbox to a deployed host, so one harness would
   behave differently in two contexts.
-- libkrun does not confine virtio-fs to the shared directory.
+- The VMM does not confine virtio-fs to the shared directory.
 - On macOS nothing like Landlock stands behind it.
 
 The design for later is an opt-in mount on a Linux host. An operator there
@@ -344,7 +345,7 @@ snapshot boots fresh.
 A template is a snapshot with a name and a default spec. It is the thing most
 harnesses will create sandboxes from.
 
-Memory snapshots and live fork need VMM support that libkrun's 1.19 release
+Memory snapshots and live fork need support that the VMM's 1.19 release
 does not have. They are out of scope until upstream provides them.
 
 ## Garbage collection

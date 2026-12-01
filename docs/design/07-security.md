@@ -69,19 +69,19 @@ network, and often a public address with sshd listening on it.
 The guest runs in a hardware-virtualized VM with its own kernel, under KVM on
 Linux and Hypervisor.framework on Apple Silicon. It sees a handful of virtio
 devices: block, network, vsock, console, balloon, and entropy. No device gives
-it a host path or a host socket. libkrun's boot filesystem is a virtio-fs
-device, a virtual one that holds libkrun's init and nothing from the host.
-TSI, the libkrun mode that proxies guest sockets from inside the VMM, is off.
+it a host path or a host socket. The VMM's boot filesystem is a virtio-fs
+device, a virtual one that holds the VMM's init and nothing from the host.
+TSI, the mode that proxies guest sockets from inside the VMM, is off.
 
 There are no host mounts in milestones 1 and 2, so no virtio-fs device
-carries a host directory into a guest. libkrun's README warns that virtio-fs
+carries a host directory into a guest. The VMM's README warns that virtio-fs
 does not confine the guest to the shared directory. On macOS nothing like
 Landlock stands behind it. A mount also cannot follow a sandbox to a deployed
 host. Files go in and out as tar through the files API. D31 in the
 [decision log](09-decisions.md) records the choice.
 
-This layer depends on the hypervisor and on libkrun's device emulation being
-correct. Both are code we do not write. libkrun is younger and less audited
+This layer depends on the hypervisor and on the VMM's device emulation being
+correct. Both are code we do not write. The VMM is younger and less audited
 than Firecracker or QEMU. That is the largest inherited risk in the project,
 and the next layer exists because of it. On macOS the next layer does not
 exist yet, so there this one is all that stands between a guest and the
@@ -89,7 +89,7 @@ user's account.
 
 ### Shim confinement
 
-libkrun's README says to treat the guest and the VMM as one security context
+The VMM's README says to treat the guest and the VMM as one security context
 and to isolate the VMM with host mechanisms. So we plan for the case where the
 guest controls the process that runs the VM.
 
@@ -100,7 +100,7 @@ VM process. D28 in the decision log records the split.
 
 | | Supervisor | VM process |
 | --- | --- | --- |
-| Does | Runs the network stack, the policy engine and the DNS gateway. Owns the control socket and the listening end of the agent socket. Drains the guest console. Enforces the hard time to live | Runs libkrun and nothing else |
+| Does | Runs the network stack, the policy engine and the DNS gateway. Owns the control socket and the listening end of the agent socket. Drains the guest console. Enforces the hard time to live | Runs the VMM and nothing else |
 | Holds | IP sockets to destinations the policy allowed. The secrets bound to this sandbox and no others | The hypervisor handle, the disk images, one end of the socket pair that carries guest frames, and its connection to the agent socket |
 | Reads from the other side | Ethernet frames, DNS queries, TLS ClientHellos, agent protocol frames and console bytes. The guest writes them, or whoever controls the VM process does | Whatever the guest does to its virtio devices |
 
@@ -109,7 +109,7 @@ process holds no secret and no IP socket. What it can open next depends on the
 platform, and the two sections below answer that for each.
 
 The split inverts the roles milestone 0 has. In the spike, `enclo-shim vm`
-holds libkrun, the network stack and the agent link in one process, and
+holds the VMM, the network stack and the agent link in one process, and
 `enclo-shim run` only starts it and reads its report. Moving the stack, the
 agent socket and the session code into the supervisor is a rewrite of the
 shim. The boot times and the throughput figures in these documents were
@@ -182,10 +182,10 @@ and the keys to deployed hosts under `~/.enclo/keys`. It edits
 as an administrator.
 
 Without a profile, the split still gives macOS two things. The supervisor
-survives libkrun's `_exit` and reports how the guest ended, and it enforces
+survives the VMM's `_exit` and reports how the guest ended, and it enforces
 the hard time to live. Neither is confinement.
 
-Milestone 1 opens with a time-boxed spike. It boots libkrun in the VM process
+Milestone 1 opens with a time-boxed spike. It boots the VMM in the VM process
 under a deny-default Seatbelt profile, with the supervisor holding the
 network end, and records every denial. Its first run passed, as the next
 section describes, and three parts of it are still owed. When they pass, the
@@ -203,7 +203,7 @@ Three cautions about Seatbelt.
   does not document the profile language for third parties and has
   deprecated `sandbox-exec`. Codex and Claude Code both ship on it, which
   shows it works today and promises nothing about the next release.
-- libkrun has booted under a deny-default profile once, on one Mac and one
+- The VMM has booted under a deny-default profile once, on one Mac and one
   macOS version. Apple documents Hypervisor.framework as usable from an
   entitled, sandboxed process, and the run agrees with that. It says nothing
   about macOS 26 or about the next release.
@@ -215,7 +215,8 @@ Three cautions about Seatbelt.
 
 `scripts/seatbelt-spike.sh` runs the milestone 0 `enclo-shim vm` under
 `sandbox-exec` with a profile that denies by default. It ran on an M1 Max
-with macOS 27.0.1, libkrun 1.19.8 and libkrunfw 5.6.4 from Homebrew.
+with macOS 27.0.1, with the VMM at 1.19.8 and the guest kernel library at
+5.6.4, both from Homebrew.
 
 The profile imports `system.sb`, Apple's baseline for any sandboxed process,
 and allows the following and nothing else.
@@ -244,35 +245,37 @@ What the run does not show.
 - **Other macOS versions.** macOS 26 was not tried.
 - **A profile the shim applies to itself.** `sandbox-exec` is a deprecated
   wrapper. The shipped shim has to apply the profile from inside, before it
-  loads libkrun, through an interface Apple does not support for third
+  loads the VMM, through an interface Apple does not support for third
   parties.
 - **The two-process shim.** The run used the milestone 0 layout. The first
   row is the nearest thing to the designed VM process, which needs no IP
   socket.
 - **What `system.sb` allows.** It is Apple's file and it grants some system
   services and read-only settings. Nobody has gone through it rule by rule.
-- **A narrow library rule.** Homebrew's libkrun links graphics libraries from
-  other formulae, so the profile lets the process read the whole Homebrew
-  prefix. A release with its own libkrun would name one directory.
+- **A narrow library rule.** Homebrew's build of the VMM links graphics
+  libraries from other formulae, so the profile lets the process read the
+  whole Homebrew prefix. A release with its own build of the VMM would name
+  one directory.
 - **Hard use.** Three commands, a few runs. Nothing here is a test suite, and
   a guest that drives devices the run never touched could reach a rule the
   profile lacks.
 
 #### What milestone 0 measured
 
-Milestone 0 settled when the filter goes on. `krun_start_enter` never returns,
-so the filter has to be installed before the VM exists, and libkrun opens the
-disk images and the console log by path inside that call. The filter therefore
-has to admit VM setup as well as steady state. That means opening files under
-the Landlock set, memory mapping, thread creation, and the KVM ioctls that
-create a VM. It can still refuse `execve`, `ptrace`, `mount` and new namespaces
-from the first instruction.
+Milestone 0 settled when the filter goes on. The call that starts the VM
+takes over the process and never returns, so the filter has to be installed
+before the VM exists, and the VMM opens the disk images and the console log
+by path inside that call. The filter therefore has to admit VM setup as well
+as steady state. That means opening files under the Landlock set, memory
+mapping, thread creation, and the KVM ioctls that create a VM. It can still
+refuse `execve`, `ptrace`, `mount` and new namespaces from the first
+instruction.
 
 It also produced the list, from `scripts/m0-bench.py syscalls` on Linux
-x86-64 with libkrun 1.19.8. One sandbox that boots, runs `uname`, fetches a
-page over HTTPS and powers off makes 65 different system calls. Thirteen of
-them happen only before the point where a filter can go on, `execve` among
-them. That leaves 52 for the filter.
+x86-64 with the VMM's 1.19.8 release. One sandbox that boots, runs `uname`,
+fetches a page over HTTPS and powers off makes 65 different system calls.
+Thirteen of them happen only before the point where a filter can go on,
+`execve` among them. That leaves 52 for the filter.
 
 | Phase | Distinct calls | What is in it |
 | --- | --- | --- |
@@ -292,7 +295,7 @@ anything. It is the x86-64 list, and arm64 names some calls differently. It
 says nothing about arguments. Of the 2,465 `ioctl` calls in the run, all
 but five are KVM requests, 23 different ones, and 2,389 are `KVM_RUN`. A
 filter that allows `ioctl` whatever the request allows far more than those.
-And it was traced from one process that held both libkrun and the network
+And it was traced from one process that held both the VMM and the network
 stack. With two processes the list divides. The ten socket calls belong to
 the stack and move to the supervisor. The VM process keeps the socket pair
 and one Unix socket connection, to the agent socket. It needs no IP socket,
@@ -311,7 +314,7 @@ logged-in user locally. On Linux, Landlock and seccomp separate them. On
 macOS nothing does. Per-sandbox user IDs through user namespaces would add a
 third separation on Linux, and they are planned for milestone 6.
 
-The VM process keeps Unix sockets, because libkrun connects to the agent
+The VM process keeps Unix sockets, because the VMM connects to the agent
 socket itself when the guest first dials. The daemon's API socket is a Unix
 socket too, and the daemon authorizes by peer user ID, which every shim
 shares with it. Nothing in this design yet stops an escaped VM process on
@@ -499,7 +502,7 @@ Three caps hold in every placement.
 - The writable disk has one fixed size in milestones 1 and 2, and a request
   for another size is refused. A guest cannot fill more than that.
 - The supervisor drains the guest console through a pipe with a size cap, on
-  both platforms. In milestone 0 libkrun wrote the console log with no limit,
+  both platforms. In milestone 0 the VMM wrote the console log with no limit,
   so a guest could make it as large as the disk allowed.
 - The supervisor enforces the hard time to live itself. Locally no service
   manager restarts a crashed daemon, and a timer that lived only in the
@@ -521,11 +524,12 @@ manifest is compiled into the CLI. A hash of the tarball could not be
 compiled in, because the Linux tarball contains the Linux CLI.
 
 A release is self-contained. It holds `enclo`, `enclo-shim`, the project's
-own builds of libkrun and libkrunfw, the system image, a small Alpine root
-image that doctor and the smoke tests boot, a pinned `mkfs.erofs`, and a
-writable-disk template. An install pulls in no other package, so it trusts
-one download and one signature. libkrun, libkrunfw, and `erofs-utils` are
-pinned by version and hash. The guest kernel config is in the repository.
+own builds of the VMM and the guest kernel library, the system image, a
+small Alpine root image that doctor and the smoke tests boot, a pinned
+`mkfs.erofs`, and a writable-disk template. An install pulls in no other
+package, so it trusts one download and one signature. The VMM, the guest
+kernel library, and `erofs-utils` are pinned by version and hash. The guest
+kernel config is in the repository.
 
 The install script of milestone 2 is weaker than that. It checks the tarball
 against a checksum manifest it fetched from the same host, and it verifies no
@@ -533,23 +537,24 @@ signature. That catches a damaged download and not a compromised release
 host. Only the CLI verifies the manifest's signature, which it does before a
 deploy.
 
-The shim finds libkrun and libkrunfw by a path relative to itself, which D29
-records. Homebrew's own libkrun formula owns the same file names in its
-library directory, so on macOS the release installs under the Enclo formula's
-libexec, and `enclo doctor` checks that the shim loaded the bundled libkrun.
-On first use the versioned shim, libraries and system image are copied to
-`~/.enclo/dist/<version>/`, where a later `brew upgrade` cannot remove files
-a running sandbox pinned. That copy belongs to the user, so any process of
-the user can replace it. On a deployed host root installs the release and the
-daemon runs as `enclo`, so a compromised daemon or shim cannot rewrite the
-binaries the next sandbox boots.
+The shim finds the VMM and the guest kernel library by a path relative to
+itself, which D29 records. Homebrew's own formula for the VMM owns the same
+file names in its library directory, so on macOS the release installs under
+the Enclo formula's libexec, and `enclo doctor` checks that the shim loaded
+the bundled VMM. On first use the versioned shim, libraries and system image
+are copied to `~/.enclo/dist/<version>/`, where a later `brew upgrade` cannot
+remove files a running sandbox pinned. That copy belongs to the user, so any
+process of the user can replace it. On a deployed host root installs the
+release and the daemon runs as `enclo`, so a compromised daemon or shim
+cannot rewrite the binaries the next sandbox boots.
 
-Bundling makes the project the distributor of libkrun and of the Linux kernel
-inside libkrunfw. There is no upstream macOS binary of libkrunfw, so release
-CI builds that kernel. Two duties follow. A security fix to either library
-reaches users only through an Enclo release. And libkrunfw's README requires
-a binary distribution to be accompanied by the source of the bundled kernel
-and of the library, so the plan is a source bundle with each release. Nobody
+Bundling makes the project the distributor of the VMM and of the Linux
+kernel inside the guest kernel library. There is no upstream macOS binary of
+the guest kernel library, so release CI builds that kernel. Two duties
+follow. A security fix to either library reaches users only through an Enclo
+release. And the guest kernel library's README requires a binary
+distribution to be accompanied by the source of the bundled kernel and of
+the library, so the plan is a source bundle with each release. Nobody
 qualified has checked that reading of the licences. That check comes before
 the first public artifact.
 
@@ -581,7 +586,7 @@ The same thing, by goal:
 
 | Goal | Stopped by, on Linux | Stopped by, on macOS | Residual risk |
 | --- | --- | --- | --- |
-| Escape to host | KVM, then the confinement of the VM process | Hypervisor.framework. Then the Seatbelt profile, if it ships | On Linux, a KVM or libkrun bug plus a kernel bug reachable through the seccomp filter. On macOS without the profile, a Hypervisor.framework or libkrun bug alone lands in the user's account |
+| Escape to host | KVM, then the confinement of the VM process | Hypervisor.framework. Then the Seatbelt profile, if it ships | On Linux, a KVM or VMM bug plus a kernel bug reachable through the seccomp filter. On macOS without the profile, a Hypervisor.framework or VMM bug alone lands in the user's account |
 | Reach the private network | The policy engine and the floor. After an escape, the VM process has no IP socket. After the supervisor falls, the fence | The policy engine and the floor. After an escape, nothing unless the profile ships | On Linux without the fence, and always under a per-user daemon, a compromised supervisor reaches whatever the host can. On macOS an escape reaches whatever the Mac can. On a laptop the floor misses VPN ranges in public address space |
 | Cross sandboxes or projects | Separate VMs and Landlock. API checks by project from milestone 3 | Separate VMs | Shared user ID between shims. On Linux, the daemon's API socket from an escaped VM process. On macOS an escape reads every sandbox's disk under `~/.enclo/data`. Before milestone 3 every API client is an administrator. Side channels |
 | Steal a secret | Secrets arrive in milestone 4. Their values never enter the guest or the VM process | The same | Misuse against the allowed host while the sandbox lives. Supervisor memory after a second bug. On macOS an escape runs as the user who owns the secret store and its key file |

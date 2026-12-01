@@ -12,16 +12,16 @@ Enclo has three programs and one library boundary.
 | Program | Runs where | Job |
 | --- | --- | --- |
 | `enclo` | The user's machine, and every host that runs sandboxes | One binary with three roles: the CLI, the daemon, and the MCP server |
-| `enclo-shim` | Host, two processes per sandbox | A supervisor with the network stack and the policy engine, and a VM process that runs the guest through libkrun |
+| `enclo-shim` | Host, two processes per sandbox | A supervisor with the network stack and the policy engine, and a VM process that runs the guest through the VMM library |
 | `enclo-agent` | Guest, PID 1 | Mounts the root filesystem, runs commands, moves files |
 
 The daemon role keeps the name `enclod`. `enclo daemon` runs it, and the
 systemd unit on a deployed host carries the name. It does the API,
 authorization, admission, state, images, and reconciliation. `enclo-shim`
-stays a separate binary because it links libkrun and, on macOS, carries the
-hypervisor entitlement. `enclo` does not link libkrun, so a broken libkrun
+stays a separate binary because it links the VMM and, on macOS, carries the
+hypervisor entitlement. `enclo` does not link the VMM, so a broken VMM
 install cannot stop the CLI from starting and saying what is wrong. The
-library boundary is `enclo-vmm`, the only crate that links libkrun.
+library boundary is `enclo-vmm`, the only crate that links the VMM.
 
 Of the three programs, milestone 0 built `enclo-shim` and `enclo-agent` as a
 spike. An interim `enclo` binary exists too, with a CLI and an MCP server
@@ -64,8 +64,8 @@ flowchart TB
         store[("Images and disks<br/>EROFS root images,<br/>ext4 disks")]
         subgraph sandbox ["One sandbox, two enclo-shim processes"]
             sup["Supervisor<br/>network stack, secrets,<br/>policy engine,<br/>DNS gateway, TLS proxy,<br/>control and agent socket"]
-            subgraph vmproc ["VM process, the only one that calls libkrun"]
-                krun["libkrun VM<br/>virtio devices"]
+            subgraph vmproc ["VM process, the only one that calls the VMM"]
+                vmm["VM<br/>virtio devices"]
                 subgraph guest ["Guest behind Hypervisor.framework or KVM"]
                     agent["enclo-agent<br/>PID 1"]
                     workload["Workload<br/>untrusted code"]
@@ -82,8 +82,8 @@ flowchart TB
     daemon -->|"pull, build, clone"| store
     daemon -->|"pulls OCI layers"| registry
     daemon ==>|"spawns with a spec file,<br/>then protobuf on<br/>the control socket"| sup
-    sup -->|"starts the VM process"| krun
-    krun -->|"opens the root image<br/>and the writable disk"| store
+    sup -->|"starts the VM process"| vmm
+    vmm -->|"opens the root image<br/>and the writable disk"| store
     sup ==>|"agent protocol,<br/>protobuf on vsock"| agent
     agent ==>|"runs"| workload
     workload -.->|"every packet,<br/>virtio-net on a socket pair"| sup
@@ -121,7 +121,7 @@ flowchart TB
         subgraph sandbox ["One sandbox, two enclo-shim processes, user enclo, one cgroup"]
             sup["Supervisor<br/>network stack, secrets,<br/>policy engine,<br/>DNS gateway, TLS proxy<br/>seccomp and Landlock,<br/>keeps IP sockets"]
             subgraph vmproc ["VM process, seccomp and Landlock, no IP sockets"]
-                krun["libkrun VM<br/>virtio devices"]
+                vmm["VM<br/>virtio devices"]
                 subgraph guest ["Guest behind KVM"]
                     agent["enclo-agent<br/>PID 1"]
                     workload["Workload<br/>untrusted code"]
@@ -139,7 +139,7 @@ flowchart TB
     sshd ==>|"runs"| dial
     dial ==>|"/run/enclo/enclod.sock"| daemon
     daemon ==>|"spawns in a cgroup,<br/>then protobuf on<br/>the control socket"| sup
-    sup -->|"starts the VM process"| krun
+    sup -->|"starts the VM process"| vmm
     sup ==>|"agent protocol,<br/>protobuf on vsock"| agent
     agent ==>|"runs"| workload
     workload -.->|"every packet,<br/>virtio-net on a socket pair"| sup
@@ -177,10 +177,10 @@ daemon and not a library inside the caller.
 
 When a client creates a sandbox, the daemon spawns one `enclo-shim` and hands
 it a spec file. That process is the supervisor. It starts a second process
-from the same binary, the VM process, which loads libkrun, configures the VM,
-and enters the guest. From that moment the pair is the sandbox. The
-supervisor's exit is the sandbox's exit. The VM process's exit status says
-nothing about how the guest ended. The
+from the same binary, the VM process, which loads the VMM library,
+configures the VM, and enters the guest. From that moment the pair is the
+sandbox. The supervisor's exit is the sandbox's exit. The VM process's exit
+status says nothing about how the guest ended. The
 [runtime document](02-sandbox-runtime.md#what-the-shims-exit-tells-you)
 explains why, and what the supervisor and the daemon rely on instead.
 
@@ -201,7 +201,7 @@ This is the containerd shim model, and we copy it for the same reasons.
 - A sandbox keeps the shim version it started with. Upgrading the daemon never
   swaps a VMM under a running guest.
 
-The shim is two processes for two reasons. The supervisor survives libkrun's
+The shim is two processes for two reasons. The supervisor survives the VMM's
 `_exit`, so a process is left to say how the guest ended and to enforce the
 time to live when no daemon is running. And the process a guest escape lands
 in holds no secret in its memory and makes no policy decision. What the
@@ -212,17 +212,18 @@ Unless a Seatbelt profile ships there, the split contains nothing, and a
 guest escape lands in the user's account. D28 records the choice.
 
 The split inverted milestone 0, where `enclo-shim vm` held the network stack
-and entered libkrun in the same process. It is built since D34: the
+and entered the VMM in the same process. It is built since D34: the
 supervisor, `enclo-shim serve` or the one-shot `enclo-shim run`, holds the
 agent session, the network stack and the console, and `enclo-shim vm` runs
-libkrun and nothing else. On an M1 Max boot to ready and throughput did not
+the VMM and nothing else. On an M1 Max boot to ready and throughput did not
 change, about 142 ms and 930 MB/s each way. No seccomp filter or Seatbelt
 profile ships yet, so on both platforms the split contains nothing so far.
 
-libkrun's 1.19 release makes one process per VM close to mandatory anyway.
-`krun_start_enter` takes over the calling process and returns only when the
-guest exits. The newer builder API on libkrun's main branch can pause and resume
-a VM through a handle. We still want the process boundary for confinement.
+The VMM's 1.19 release makes one process per VM close to mandatory anyway.
+The call that starts the VM takes over the calling process and returns only
+when the guest exits. The newer builder API on the VMM's main branch can pause
+and resume a VM through a handle. We still want the process boundary for
+confinement.
 
 ## Three protocols
 
@@ -230,7 +231,7 @@ a VM through a handle. We still want the process boundary for confinement.
 | --- | --- | --- | --- |
 | Client to daemon | HTTP on a Unix socket, reached directly or through SSH. HTTPS on TCP when a listener is configured, from milestone 3. WebSocket for streams from milestone 2 | JSON, described by OpenAPI 3.1 | Public, versioned under `/v1` |
 | Daemon to shim | Unix socket in the sandbox directory, held by the supervisor | Length-prefixed protobuf | Private, daemon supports the current and previous version |
-| Shim to agent | virtio-vsock, mapped by libkrun to a Unix socket the supervisor listens on | Length-prefixed protobuf, multiplexed streams | Private, capability negotiation at connect |
+| Shim to agent | virtio-vsock, mapped by the VMM to a Unix socket the supervisor listens on | Length-prefixed protobuf, multiplexed streams | Private, capability negotiation at connect |
 
 The public API is JSON because operators debug with `curl` and because SDK
 generators handle OpenAPI well. The two private links use protobuf because both
@@ -313,12 +314,12 @@ The supervisor owns almost all of it.
 
 The VM process owns the rest.
 
-- The libkrun VM and its devices.
+- The VM and its devices.
 - The disk images, one end of the socket pair that is the guest's network
   link, and the writing end of the console pipe.
 
 Both run from the one `enclo-shim` binary. The supervisor never calls
-libkrun.
+the VMM.
 
 The supervisor holds secrets and makes policy decisions so that a daemon
 restart never opens a window with no enforcement. They sit in the supervisor
@@ -392,7 +393,7 @@ words:
 4. The daemon creates the sandbox directory, a writable disk, and the spec
    file, then spawns the supervisor. On a system install on Linux it spawns
    it in the sandbox's cgroup.
-5. The supervisor starts the VM process, which configures libkrun and boots.
+5. The supervisor starts the VM process, which configures the VMM and boots.
    The agent mounts the root, connects back over vsock, and reports ready.
    The daemon marks the row `running`.
 6. The client posts an exec. The daemon forwards it to the supervisor, the
@@ -439,7 +440,7 @@ sequenceDiagram
     S->>V: start, with one end<br/>of the socket pair and<br/>of the console pipe
     Note over S,V: each process applies<br/>its own confinement
     S->>S: start the network stack
-    V->>A: configure libkrun, boot<br/>the guest, agent is PID 1
+    V->>A: configure the VMM, boot<br/>the guest, agent is PID 1
     Note over S,A: one vsock connection, carried by the VM process
     A->>S: hello, protocol version and capabilities
     S->>A: configure, network, mounts, env
@@ -486,7 +487,7 @@ crates/
   enclo-daemon    the daemon role, enclod, as a library
   enclo-store     SQLite schema, migrations, queries
   enclo-shim      the per-sandbox supervisor and VM process, its own binary
-  enclo-vmm       the only crate that links libkrun
+  enclo-vmm       the only crate that links the VMM
   enclo-net       network stack, policy engine, DNS gateway, TLS proxy
   enclo-image     OCI pull, layer cache, root image build
   enclo-proto     agent and shim protocols
@@ -521,16 +522,16 @@ finds `enclo-shim` by a path relative to its own executable, after resolving
 symbolic links.
 
 `packaging/` describes a release, and a release is self-contained. It holds
-`enclo`, `enclo-shim`, the project's own builds of libkrun and libkrunfw, the
-system image, a small Alpine root image that `enclo doctor` and the smoke
-tests boot, a pinned `mkfs.erofs`, and one writable-disk template. The shim
-finds its two libraries by a path relative to itself, so no install step
-writes an absolute path into it. D29 records that, and it supersedes D21.
-The CLI checks a release tarball against a signed checksum manifest, with
-the public key compiled in.
+`enclo`, `enclo-shim`, the project's own builds of the VMM and the guest
+kernel library, the system image, a small Alpine root image that
+`enclo doctor` and the smoke tests boot, a pinned `mkfs.erofs`, and one
+writable-disk template. The shim finds its two libraries by a path
+relative to itself, so no install step writes an absolute path into it. D29
+records that, and it supersedes D21. The CLI checks a release tarball
+against a signed checksum manifest, with the public key compiled in.
 
 On macOS the release installs under the Homebrew formula's `libexec`, because
-Homebrew's own libkrun formula owns the same file names in its `lib`
+Homebrew's own formula for the VMM owns the same file names in its `lib`
 directory. On first use the versioned shim, both libraries and the system
 image are copied to `~/.enclo/dist/<version>/`, and sandboxes run from there.
 A later `brew upgrade` then cannot remove files a running sandbox pinned. The
@@ -540,24 +541,25 @@ are not built. A container image with a compose file is recorded in D26 as a
 later deploy path, with what it would buy and cost.
 [Operations](06-operations.md) has the install details.
 
-Shipping the project's own libkrunfw means shipping a Linux kernel and the
-source that goes with it. No upstream macOS binary of libkrunfw exists, so
-release CI builds that kernel. Whether to bundle at all is in the roadmap's
-[open questions](08-roadmap.md#open-questions), awaiting the owner.
+Shipping the project's own guest kernel library means shipping a Linux
+kernel and the source that goes with it. No upstream macOS binary of that
+library exists, so release CI builds that kernel. Whether to bundle at all
+is in the roadmap's [open questions](08-roadmap.md#open-questions), awaiting
+the owner.
 
 `enclo-vmm` is meant to expose a small trait: configure, boot, pause, resume,
-shut down. libkrun's C API changed shape between the 1.19 release and its main
+shut down. The VMM's C API changed shape between the 1.19 release and its main
 branch, and it will change again. One crate absorbs that. Today the crate is a
 configuration struct and one function, because there is one VMM and the
-release it targets cannot pause. No libkrun type leaves the crate, which is
+release it targets cannot pause. No VMM type leaves the crate, which is
 the property the trait was for.
 
 ## Technology choices
 
 | Choice | Pick | Reason |
 | --- | --- | --- |
-| Language | Rust | libkrun, smoltcp, and the OCI crates are Rust. The agent must be a small static binary |
-| VMM | libkrun, pinned per release | See the [overview](00-overview.md#why-libkrun) |
+| Language | Rust | The VMM, smoltcp, and the OCI crates are Rust. The agent must be a small static binary |
+| VMM | A VMM linked as a library, pinned per release | See the [overview](00-overview.md#why-this-vmm) |
 | State | SQLite, WAL mode | One file, no service, good enough for thousands of sandboxes |
 | HTTP | axum and hyper | Mature, and WebSocket support is built in |
 | Remote transport | SSH to the daemon's Unix socket | The user already has it. No listener, certificate or token to set up |

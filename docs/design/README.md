@@ -52,7 +52,7 @@ Each diagram is followed by a sentence that says what it leaves out.
 | Deployed host | A Linux host with KVM where `enclo deploy` installed the release as a systemd service |
 | Shim | The two host processes that run one sandbox, a supervisor and a VM process. Both come from the `enclo-shim` binary |
 | Supervisor | The shim process that owns the network stack, policy, DNS, secrets, the control socket and the agent socket |
-| VM process | The shim process that links libkrun and runs the guest. It holds nothing else |
+| VM process | The shim process that links the VMM and runs the guest. It holds nothing else |
 | Agent | The init process inside the guest that runs commands for the host |
 | System image | The small read-only image that holds the agent |
 | Root image | The read-only filesystem built from an OCI image |
@@ -69,9 +69,9 @@ Each diagram is followed by a sentence that says what it leaves out.
 Three kinds of statement appear in these documents, and they deserve different
 amounts of trust.
 
-Statements about libkrun were checked against its 1.19 header and README. They
-include the context API, `krun_start_enter` taking over the process, the
-security model, and the lack of a snapshot call.
+Statements about the VMM were checked against its 1.19 header and README.
+They include the context API, the call that starts the VM taking over the
+process, the security model, and the lack of a snapshot call.
 
 Statements about what Enclo does are intentions. That covers the daemon,
 the API, contexts, `enclo deploy` and releases, and the `enclo` command,
@@ -95,12 +95,12 @@ booted a guest. Each measured number names the machine it came from, and
 and what was not tested.
 
 Those measurements were taken with the network stack inside the process that
-links libkrun, which is how the milestone 0 shim is built. The design puts the
-stack in the supervisor and leaves the VM process with libkrun alone. That
+links the VMM, which is how the milestone 0 shim is built. The design puts the
+stack in the supervisor and leaves the VM process with the VMM alone. That
 inverts the milestone 0 roles, so the throughput and boot figures have to be
 measured again once the shim is rewritten.
 
-A fourth kind arrived with milestone 0. These are statements about how libkrun
+A fourth kind arrived with milestone 0. These are statements about how the VMM
 behaves that we observed by running it, such as the boot path and what a
 shim's exit status means. They are marked as milestone 0 findings where they
 appear.
