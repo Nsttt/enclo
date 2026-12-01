@@ -13,6 +13,7 @@ publish = false
 enclo-ctl = { path = "crates/enclo-ctl" }
 enclo-net = { path = "crates/enclo-net" }
 enclo-proto = { path = "crates/enclo-proto" }
+enclo-release = { path = "crates/enclo-release" }
 enclo-tar = { path = "crates/enclo-tar" }
 enclo-vmm = { path = "crates/enclo-vmm" }
 
