@@ -209,9 +209,11 @@ Not tested:
 
 ### Still owed
 
-1. A boot time for KVM inside KVM on x86-64. The one nested boot time so far
-   comes from Linux arm64 in a VM on Apple Silicon, and it does not stand in
-   for this one.
+1. A boot time for KVM inside KVM on x86-64. Measured on 1 December 2026
+   on one host, a Proxmox VM on a Xeon E3-1245 v5: hello at a median of
+   767.7 ms against 176 ms on the same processor without nesting.
+   [Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) has the
+   table. A rented server from a provider is still not measured.
 2. A guest booted on a bare-metal Linux arm64 host. Every Linux arm64 boot
    so far ran in a VM under nested virtualization.
 3. The network benchmark on a Linux host with larger socket buffers, to
@@ -225,9 +227,12 @@ enough to make it one is the owner's call, listed under
 bare-metal run is what is owed.
 
 Every boot time and throughput figure above was measured with the network
-stack inside the process that runs the VM.
-[Milestone 1](#milestone-1-local-from-a-release) moves the stack into a
-second process, so it measures them again.
+stack inside the process that runs the VM. The two-process shim was measured
+again on 1 December 2026 against the last commit before the split: about
+6 ms more to hello on an M1 Max, the same throughput, and no difference
+beyond run-to-run noise under KVM inside KVM on x86-64.
+[Sandbox runtime](02-sandbox-runtime.md#boot-time-budget) and
+[Networking](04-networking.md#measured) have the figures.
 
 ### The interim command
 

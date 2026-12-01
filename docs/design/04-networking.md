@@ -192,11 +192,31 @@ That is one connection at a time, with no policy rules, no inspection and no
 rate limit in the path. It answers whether the approach is viable. It does not
 predict throughput with TLS inspection on.
 
-Every figure here was measured with the stack inside the process that runs
-the VM, which is how milestone 0 is built. D28 moves the stack into the
-supervisor, so the two ends of the socket pair stop sharing a process. Nobody
-has measured what that changes. The table has to be measured again on the
-two-process shim before it describes what ships.
+Every figure above was measured with the stack inside the process that runs
+the VM, which is how milestone 0 was built. D28 moved the stack into the
+supervisor, so the two ends of the socket pair no longer share a process.
+
+#### The two-process shim, measured again
+
+On 1 December 2026 the same script ran against the two-process shim and,
+on the same machines and the same day, against the last commit before the
+split (`f07d8b0`), 1 GiB each way. The macOS machine is an Apple M1 Max, not
+the M4 Max of the table above. The Linux machine is `enclo-dev`, a Debian 13
+VM with 4 vCPUs on the same Xeon E3-1245 v5 under Proxmox, so its guest runs
+under KVM inside KVM, and its socket buffer limit is the stock one.
+
+| Path | macOS arm64, one process | macOS arm64, two processes | Linux x86-64 nested, one process | Linux x86-64 nested, two processes |
+| --- | --- | --- | --- | --- |
+| Host to host, no VM | 8.97 GB/s | 8.14 GB/s | 7.25 and 7.18 GB/s | 7.01, 6.95 and 6.52 GB/s |
+| Guest download | 936 MB/s | 926 MB/s | 273 and 267 MB/s | 272, 273 and 279 MB/s |
+| Guest upload | 933 MB/s | 939 MB/s | 200 and 83 MB/s | 94, 91 and 124 MB/s |
+
+Moving the stack changed nothing that one run per side can show on macOS.
+On the nested Linux host download is the same with either shim. Upload
+varies from run to run by more than a factor of two with either shim, from
+83 to 200 MB/s, so these runs cannot say whether the split costs anything
+there. The bare-metal Linux figures above have not been measured again,
+because that machine now runs other VMs.
 
 What milestone 0 leaves out: ICMP echo gets no answer. UDP other than DNS to
 the gateway goes nowhere. DNS over TCP is not served. There are no rule lists,

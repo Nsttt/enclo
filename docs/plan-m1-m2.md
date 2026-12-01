@@ -77,7 +77,7 @@ Each step names the design sections it implements.
    and zstd layers, EROFS build with the bundled `mkfs.erofs` in tar mode,
    cache, `enclo image ls` and `rm`, the default image pulled by setup,
    arm64 refusal message. (03 Storage; roadmap "OCI flattening".)
-4. [ ] **Network policies.** `none`, `public`, `open` (config-gated, never
+4. [x] **Network policies.** `none`, `public`, `open` (config-gated, never
    from MCP), the floor with its host entry computed at each dial over the
    current interfaces and on-link subnets, the DNS gateway with rebinding
    protection and the fallback to system resolvers, doctor reporting the
@@ -138,3 +138,7 @@ Each step names the design sections it implements.
   drives the interim sandboxes; `make e2e` passes 653 checks through it.
   Images and Network plug in at `enclo_daemon::images::resolve` and
   `enclo_daemon::policy::resolve`.
+- 2026-12-01: subagents stopped at the owner's request; the work goes on in
+  the main thread. Step 4 merged and finished there (`24aadab` and the
+  measurement commit after it). Boot and throughput measured again on the
+  two-process shim against `f07d8b0`, on this Mac and on `enclo-dev`.

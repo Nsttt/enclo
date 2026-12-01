@@ -575,10 +575,39 @@ two, 235 ms with four and 325 ms with eight, on a host with eight threads.
 With two vCPUs it was ready in 297 ms with 4 GiB and 342 ms with 8 GiB. Each
 of these is a single boot, not a median.
 
-Both measured columns above are bare metal. One boot time under nested
-virtualization exists, from 27 November 2026, and it stays out of that
-table. The host was an Ubuntu 24.04 VM with 4 vCPUs and 8 GB, run by
-Apple's Virtualization.framework with nested virtualization on the same M4
+On 1 December 2026 the two-process shim was measured against the last
+commit before the split, 10 boots each with 2 vCPUs and 1 GiB, on the same
+day and machine. On an Apple M1 Max the agent's hello came at a median of
+133.5 ms with two processes against 127.8 ms with one, and ready at 140.3 ms
+against 134.6 ms. The difference is the second process starting: the time
+from the VM process's start to entering the VMM went from 0.4 ms to 8.1 ms,
+and the guest's own part did not change. On KVM inside KVM on x86-64, below,
+the two shims were within run-to-run noise of each other.
+
+Both measured columns above are bare metal. Two boot times under nested
+virtualization exist, and they stay out of that table.
+
+KVM inside KVM on x86-64 was measured on 1 December 2026. The host is
+`enclo-dev`, a Debian 13 VM with 4 vCPUs and the host CPU model, on the same
+Xeon E3-1245 v5 as the bare-metal column, under Proxmox VE. The figures are
+10 boots with 2 vCPUs and 1 GiB.
+
+| Step, on Linux x86-64 under KVM inside KVM | Two-process shim, median of 10 | One-process shim, median of 10 |
+| --- | --- | --- |
+| VM process start to agent hello | 767.7 ms. 782.4 ms at the 90th percentile | 779.3 ms. 801.2 ms at the 90th percentile |
+| VM process start to agent ready | 793.5 ms | 808.6 ms |
+| Guest kernel start to the agent's main | 327.4 ms | 325.2 ms |
+| Mounting the overlay root, in the guest | 22.2 ms | 28.0 ms |
+| Configuring the network, in the guest | 0.4 ms | 0.5 ms |
+| Cloning the writable disk | 2.3 ms | not measured |
+
+Hello took about 770 ms against the 150 ms target, about four times the
+176 ms the same processor needs on bare metal. The default 2 GiB made no
+difference there: five boots reached hello at a median of 775.5 ms.
+
+The other nested host is Linux arm64, measured on 27 November 2026. The
+host was an Ubuntu 24.04 VM with 4 vCPUs and 8 GB, run by Apple's
+Virtualization.framework with nested virtualization on the same M4
 Max, so the guest ran under KVM inside that VM. The figures are 20 boots
 from the same script, with nothing else running in the VM.
 
@@ -594,11 +623,11 @@ from the same script, with nothing else running in the VM.
 Hello took about 1.4 seconds against the 150 ms target, about fifteen times
 the 91 ms the same machine needs without nesting. This is one kind of
 nesting, a KVM guest inside a Virtualization.framework VM on Apple Silicon.
-KVM inside KVM on x86-64, which is what a rented x86 server gives, is not
-measured, and no bare-metal Linux arm64 machine has booted a guest. For a
-user who deploys to a virtual machine, the bare-metal columns are not a
-promise. The one nested host measured missed the hello target by more than a
-second, and what KVM inside KVM costs is not known.
+No bare-metal Linux arm64 machine has booted a guest. For a user who deploys
+to a virtual machine, the bare-metal columns are not a promise: KVM inside
+KVM on x86-64, which is what a rented x86 server gives, missed the hello
+target by about 620 ms on one host, and Linux arm64 nesting by more than a
+second. One Proxmox host on a 2015 Xeon is not a provider's fleet.
 
 One cost has no row. Under a per-user daemon, the first call after the daemon
 exited also pays for starting it. There is no target for that yet and no
