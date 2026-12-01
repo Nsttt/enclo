@@ -33,7 +33,6 @@ pub mod base64;
 pub mod clock;
 pub mod config;
 pub mod ctl;
-pub mod error;
 pub mod exec;
 pub mod files;
 pub mod home;
@@ -47,6 +46,8 @@ pub mod store;
 pub mod transfer;
 pub mod units;
 pub mod vm;
+
+pub use enclo_api::error;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

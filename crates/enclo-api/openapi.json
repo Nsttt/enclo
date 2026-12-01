@@ -1,0 +1,2292 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "enclo",
+    "description": "The API of the enclo daemon. It is served on a Unix socket, `~/.enclo/run/enclod.sock` for a per-user daemon, and lets in only the user the daemon runs as.",
+    "license": {
+      "name": "MIT"
+    },
+    "version": "1"
+  },
+  "paths": {
+    "/v1/node": {
+      "get": {
+        "tags": [],
+        "summary": "The daemon's version, the host's capacity and what running sandboxes\nhold of it, and its health.",
+        "operationId": "get_node",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Node"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/node/exit": {
+      "post": {
+        "tags": [],
+        "summary": "Asks the daemon to exit. Sandboxes keep running, and the next daemon\nadopts them. A newer client sends this to an older daemon.",
+        "operationId": "node_exit",
+        "responses": {
+          "202": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/v1/sandboxes": {
+      "get": {
+        "tags": [],
+        "operationId": "list_sandboxes",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Only sandboxes in this state.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "label",
+            "in": "query",
+            "description": "Only sandboxes with this label, as `key=value`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "Creates a sandbox and boots it. Returns when it is `running` or has\nfailed, or at once with `?wait=false`.",
+        "operationId": "create_sandbox",
+        "parameters": [
+          {
+            "name": "wait",
+            "in": "query",
+            "description": "`false` returns at once with the sandbox in `creating`. By default\nthe call returns when it is `running` or has failed.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSandbox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sandbox"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "5XX": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/prune": {
+      "post": {
+        "tags": [],
+        "summary": "Removes stopped sandboxes that tools made for one use, have no name,\nand were not used for the given number of days.",
+        "operationId": "prune_sandboxes",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PruneRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PruneReport"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}": {
+      "get": {
+        "tags": [],
+        "summary": "`{id}` is an id or a name.",
+        "operationId": "get_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sandbox"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "summary": "Stops the sandbox at once and removes it with its disk.",
+        "operationId": "delete_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Remove it even while commands run in it.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [],
+        "operationId": "patch_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchSandbox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sandbox"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/execs": {
+      "get": {
+        "tags": [],
+        "operationId": "list_execs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "running",
+            "in": "query",
+            "description": "Only the execs that run now.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecList"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "Starts a process and returns its id at once. A stopped sandbox is\nbooted first.",
+        "operationId": "start_exec",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartExec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Exec"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/execs/{eid}": {
+      "get": {
+        "tags": [],
+        "operationId": "get_exec",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "eid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Exec"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/execs/{eid}/output": {
+      "get": {
+        "tags": [],
+        "summary": "What the process wrote after the offsets given, and how it ended once\nit has. With nothing new, holds the request up to `wait_ms`.",
+        "operationId": "exec_output",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "eid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "stdout",
+            "in": "query",
+            "description": "Where to start in stdout. Default 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "stderr",
+            "in": "query",
+            "description": "Where to start in stderr. Default 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "wait_ms",
+            "in": "query",
+            "description": "With nothing new to return, how long to hold the request. Default 0,\nat most 60000.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max_bytes",
+            "in": "query",
+            "description": "The most bytes of each stream to return. Default 1 MiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "ends",
+            "in": "query",
+            "description": "With more than `max_bytes` to return, keep the start and the end and\nleave out the middle, and ask next from the end. By default the\nfirst `max_bytes` are returned, and `next` is just past them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Output"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/execs/{eid}/signal": {
+      "post": {
+        "tags": [],
+        "summary": "Ends the process: SIGTERM to its process group, SIGKILL after a grace\nperiod. The sandbox stays up.",
+        "operationId": "signal_exec",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "eid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalExec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Signalled"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/files": {
+      "get": {
+        "tags": [],
+        "summary": "Reads a file, lists a directory, or sends a path as tar.",
+        "operationId": "get_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "An absolute path in the sandbox.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`content`, the default, for one file. `list` for a directory's\nentries. `tar` for a tar stream: of the path on `GET`, and to unpack\nunder the path on `PUT`, merged over what is there.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max_bytes",
+            "in": "query",
+            "description": "On `GET` of a file, the most bytes to return. Default 256 KiB, at\nmost 5 MiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`format=content`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileContent"
+                }
+              }
+            }
+          },
+          "2XX": {
+            "description": "`format=list`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "`format=tar`",
+            "content": {
+              "application/x-tar": {}
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [],
+        "summary": "Writes the body as one file, or unpacks it as tar under the path.",
+        "operationId": "put_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "An absolute path in the sandbox.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`content`, the default, for one file. `list` for a directory's\nentries. `tar` for a tar stream: of the path on `GET`, and to unpack\nunder the path on `PUT`, merged over what is there.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max_bytes",
+            "in": "query",
+            "description": "On `GET` of a file, the most bytes to return. Default 256 KiB, at\nmost 5 MiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "a file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileWritten"
+                }
+              }
+            }
+          },
+          "2XX": {
+            "description": "`format=tar`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TarSummary"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "summary": "Removes a file or a directory with what is under it.",
+        "operationId": "delete_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "An absolute path in the sandbox.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`content`, the default, for one file. `list` for a directory's\nentries. `tar` for a tar stream: of the path on `GET`, and to unpack\nunder the path on `PUT`, merged over what is there.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max_bytes",
+            "in": "query",
+            "description": "On `GET` of a file, the most bytes to return. Default 256 KiB, at\nmost 5 MiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileRemoved"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/logs": {
+      "get": {
+        "tags": [],
+        "summary": "The end of the guest's console or of the supervisor's log, as text.",
+        "operationId": "get_logs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "description": "`console`, the default, for the guest's console, or `shim` for what\nthe supervisor and the VM process said. The network decision log\narrives with network policies.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tail_bytes",
+            "in": "query",
+            "description": "Only the last this many bytes. Default 64 KiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/pause": {
+      "post": {
+        "tags": [],
+        "summary": "Not supported until the VMM can pause a VM.",
+        "operationId": "pause_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "501": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/resume": {
+      "post": {
+        "tags": [],
+        "summary": "Not supported until the VMM can pause a VM.",
+        "operationId": "resume_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "501": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/run": {
+      "post": {
+        "tags": [],
+        "summary": "Starts a process, waits a bounded time, and returns its id with the\noutput so far, and how it ended if it did. Read on from `output`.",
+        "operationId": "run_exec",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunExec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Output"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/start": {
+      "post": {
+        "tags": [],
+        "summary": "Boots a sandbox that is `stopped` or `failed`. A command started in a\nstopped sandbox boots it too.",
+        "operationId": "start_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sandbox"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/stop": {
+      "post": {
+        "tags": [],
+        "summary": "Shuts the VM down cleanly and keeps the disk.",
+        "operationId": "stop_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopSandbox"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stopped"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Capacity": {
+        "type": "object",
+        "description": "What the host gives sandboxes, and what running ones hold.",
+        "required": [
+          "host_cpus",
+          "host_memory_mib",
+          "cpus",
+          "memory_mib",
+          "committed_cpus",
+          "committed_memory_mib",
+          "running_sandboxes",
+          "max_sandbox_cpus",
+          "max_sandbox_memory_mib",
+          "default_cpus",
+          "default_memory_mib"
+        ],
+        "properties": {
+          "committed_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "committed_memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The most vCPUs running sandboxes may hold together.",
+            "minimum": 0
+          },
+          "default_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "default_memory_mib": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "host_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "host_memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_sandbox_cpus": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The largest one sandbox may be.",
+            "minimum": 0
+          },
+          "max_sandbox_memory_mib": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The most memory running sandboxes may hold together.",
+            "minimum": 0
+          },
+          "running_sandboxes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "Chunk": {
+        "type": "object",
+        "description": "A stretch of one output stream. When it was longer than asked for,\n`head` is its start, `tail` its end and `omitted` the bytes between.",
+        "required": [
+          "offset",
+          "head",
+          "omitted",
+          "tail",
+          "next"
+        ],
+        "properties": {
+          "head": {
+            "$ref": "#/components/schemas/Data"
+          },
+          "next": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The offset to ask for next.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The offset `head` starts at.",
+            "minimum": 0
+          },
+          "omitted": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tail": {
+            "$ref": "#/components/schemas/Data"
+          }
+        }
+      },
+      "CreateSandbox": {
+        "type": "object",
+        "description": "`POST /v1/sandboxes`.\n\nThis is the full shape of the design. A field a daemon cannot honour yet\nis refused with `not_supported`: `secrets` and `volumes` that are not\nempty, an `image` other than the ones there are, a policy other than\n`public` and `none`, and a `disk_mib` other than the one size. A field\nthis daemon does not know at all is refused the same way, since it is\nmost likely a newer client's.",
+        "properties": {
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Start from a copy of this sandbox's disk, by id or name. The copy\nis consistent even while that sandbox runs."
+          },
+          "idle_timeout": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How long the VM stays up with no command, such as `30m`. `0` means\nfor ever."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The root image. Absent means the default one."
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A name, unique on this host: a lowercase letter, then up to 31\nlowercase letters, digits and hyphens."
+          },
+          "network": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NetworkRequest"
+              }
+            ]
+          },
+          "resources": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Resources"
+              }
+            ]
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Not supported yet. Must be absent or empty."
+          },
+          "ttl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The time to live, such as `4h`, counted in wall time from creation.\n`0` means none. Absent means the default, which a sandbox with a\nname does not get."
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Not supported yet. Must be absent or empty."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Data": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The bytes were valid UTF-8, and this is them.",
+            "required": [
+              "utf8"
+            ],
+            "properties": {
+              "utf8": {
+                "type": "string",
+                "description": "The bytes were valid UTF-8, and this is them."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The bytes, as standard base64 with padding.",
+            "required": [
+              "base64"
+            ],
+            "properties": {
+              "base64": {
+                "type": "string",
+                "description": "The bytes, as standard base64 with padding."
+              }
+            }
+          }
+        ],
+        "description": "Bytes that may not be text."
+      },
+      "DiskInfo": {
+        "type": "object",
+        "required": [
+          "sandbox_disk_mib",
+          "free_bytes"
+        ],
+        "properties": {
+          "free_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Free space where sandboxes live.",
+            "minimum": 0
+          },
+          "sandbox_disk_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The one size a sandbox's writable disk has.",
+            "minimum": 0
+          }
+        }
+      },
+      "EndedBy": {
+        "type": "string",
+        "description": "What ended a process that did not end by itself.",
+        "enum": [
+          "timeout",
+          "kill",
+          "shutdown"
+        ]
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "The body of every failure.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "The codes of [the API document](05-control-plane-api.md#conventions).",
+        "enum": [
+          "conflict",
+          "not_found",
+          "invalid_argument",
+          "unavailable",
+          "quota_exceeded",
+          "not_supported",
+          "insufficient_storage",
+          "image_not_found",
+          "unsafe_path",
+          "host_full",
+          "policy_denied",
+          "internal"
+        ]
+      },
+      "ErrorDetail": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "request_id"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "A stable word a client branches on."
+          },
+          "message": {
+            "type": "string",
+            "description": "A sentence for a person."
+          },
+          "request_id": {
+            "type": "string",
+            "description": "Names this request in the daemon's log."
+          },
+          "retry": {
+            "type": "boolean",
+            "description": "The same request may succeed when sent again shortly: the sandbox\nwas booting, shutting down or being copied."
+          }
+        }
+      },
+      "Exec": {
+        "type": "object",
+        "description": "An exec.",
+        "required": [
+          "sandbox",
+          "id",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its number in the sandbox, from 1.",
+            "minimum": 0
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecResult",
+                "description": "Present once it ended."
+              }
+            ]
+          },
+          "sandbox": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ExecState"
+          }
+        }
+      },
+      "ExecList": {
+        "type": "object",
+        "required": [
+          "execs"
+        ],
+        "properties": {
+          "execs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Exec"
+            }
+          }
+        }
+      },
+      "ExecResult": {
+        "type": "object",
+        "description": "How an exec ended.",
+        "required": [
+          "exit_code",
+          "timed_out",
+          "duration_ms",
+          "total_ms",
+          "stdout_bytes",
+          "stderr_bytes",
+          "stdout_truncated",
+          "stderr_truncated"
+        ],
+        "properties": {
+          "boot_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The boot, on the first exec of a VM's life only."
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "ended_by": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EndedBy"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why there is no exit code of the process's own."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exit_code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The process's own code, 124 for a timeout, 125 when enclo failed or\nthe sandbox went down."
+          },
+          "signal": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "stderr_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stderr_truncated": {
+            "type": "boolean"
+          },
+          "stdout_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How much each stream wrote, kept or not.",
+            "minimum": 0
+          },
+          "stdout_truncated": {
+            "type": "boolean",
+            "description": "Whether a stream was cut at the output limit."
+          },
+          "timed_out": {
+            "type": "boolean"
+          },
+          "total_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ExecState": {
+        "type": "string",
+        "description": "How an exec stands.",
+        "enum": [
+          "running",
+          "exited",
+          "signaled",
+          "timed_out",
+          "not_run",
+          "sandbox_stopped",
+          "failed"
+        ]
+      },
+      "FileContent": {
+        "type": "object",
+        "description": "`GET .../files?path=` of a file.",
+        "required": [
+          "path",
+          "size",
+          "data",
+          "truncated"
+        ],
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/Data",
+            "description": "Its first `max_bytes` bytes, or all of it."
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The whole file's size.",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "FileEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "size",
+          "modified"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`file`, `dir`, `link` or `other`."
+          },
+          "modified": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds."
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "FileList": {
+        "type": "object",
+        "description": "`GET .../files?path=&list=true` of a directory.",
+        "required": [
+          "path",
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileEntry"
+            }
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "FileRemoved": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "FileWritten": {
+        "type": "object",
+        "description": "What a `PUT .../files` of one file wrote.",
+        "required": [
+          "path",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "ok",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HealthCheck"
+            }
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "HealthCheck": {
+        "type": "object",
+        "required": [
+          "name",
+          "ok",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "KeptSandbox": {
+        "type": "object",
+        "required": [
+          "id",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "NetworkInfo": {
+        "type": "object",
+        "required": [
+          "policy"
+        ],
+        "properties": {
+          "policy": {
+            "type": "string"
+          }
+        }
+      },
+      "NetworkRequest": {
+        "type": "object",
+        "properties": {
+          "policy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`public`, the default, or `none`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Node": {
+        "type": "object",
+        "description": "`GET /v1/node`.",
+        "required": [
+          "version",
+          "api",
+          "os",
+          "arch",
+          "pid",
+          "started_at",
+          "capacity",
+          "disk",
+          "health",
+          "images",
+          "policies"
+        ],
+        "properties": {
+          "api": {
+            "type": "string"
+          },
+          "arch": {
+            "type": "string"
+          },
+          "capacity": {
+            "$ref": "#/components/schemas/Capacity"
+          },
+          "disk": {
+            "$ref": "#/components/schemas/DiskInfo"
+          },
+          "health": {
+            "$ref": "#/components/schemas/Health"
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "os": {
+            "type": "string"
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "started_at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "version": {
+            "type": "string",
+            "description": "The daemon's version, which every client reads when it connects."
+          }
+        }
+      },
+      "Output": {
+        "type": "object",
+        "description": "`GET .../execs/{eid}/output` and `POST .../run`.",
+        "required": [
+          "exec",
+          "stdout",
+          "stderr"
+        ],
+        "properties": {
+          "exec": {
+            "$ref": "#/components/schemas/Exec"
+          },
+          "stderr": {
+            "$ref": "#/components/schemas/Chunk"
+          },
+          "stdout": {
+            "$ref": "#/components/schemas/Chunk"
+          }
+        }
+      },
+      "PatchSandbox": {
+        "type": "object",
+        "description": "`PATCH /v1/sandboxes/{id}`. A field left out is left as it is.",
+        "properties": {
+          "idle_timeout": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Takes effect at the next boot of the VM."
+          },
+          "labels": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Replaces the labels.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "ttl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A new time to live, counted from creation. `0` means none."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PruneReport": {
+        "type": "object",
+        "required": [
+          "removed",
+          "kept",
+          "failed",
+          "dry_run"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "failed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KeptSandbox"
+            }
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/KeptSandbox"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PrunedSandbox"
+            }
+          }
+        }
+      },
+      "PruneRequest": {
+        "type": "object",
+        "description": "`POST /v1/sandboxes/prune`: removes sandboxes that tools made for one\nuse and nobody used since.",
+        "required": [
+          "older_than_days",
+          "made_by"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "keep": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ids never removed, such as the client's current sandbox."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The most to remove in one call.",
+            "minimum": 0
+          },
+          "made_by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only sandboxes whose `made-by` label is one of these."
+          },
+          "older_than_days": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PrunedSandbox": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "made_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "Resources": {
+        "type": "object",
+        "description": "A sandbox's size. On a create, a field left out takes the default, or\nwhat the sandbox in `from` has.",
+        "properties": {
+          "cpus": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The writable disk. One size exists, which `GET /v1/node` reports.",
+            "minimum": 0
+          },
+          "memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ResourcesInfo": {
+        "type": "object",
+        "required": [
+          "cpus",
+          "memory_mib",
+          "disk_mib"
+        ],
+        "properties": {
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "disk_mib": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "RunExec": {
+        "type": "object",
+        "description": "`POST /v1/sandboxes/{id}/run`: start, wait, and return the output so\nfar. The fields of [`StartExec`], and two more.",
+        "required": [
+          "argv"
+        ],
+        "properties": {
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "max_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How much of each stream to return, at most. When there is more, the\nstart and the end are kept. Default 30000.",
+            "minimum": 0
+          },
+          "stdin": {
+            "type": "boolean"
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "tty": {
+            "type": "boolean"
+          },
+          "wait_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long to wait for the process to end. Default 45000, at most\n60000.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "Sandbox": {
+        "type": "object",
+        "description": "A sandbox.",
+        "required": [
+          "id",
+          "state",
+          "image",
+          "network",
+          "resources",
+          "labels",
+          "created_at",
+          "idle_timeout_secs",
+          "running_execs",
+          "disk_bytes"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339, UTC."
+          },
+          "disk_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What it takes on the host: its disk, which is sparse, and the output\nof its commands.",
+            "minimum": 0
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it is stopped and removed. RFC 3339."
+          },
+          "forked_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The sandbox whose disk this one started as a copy of."
+          },
+          "id": {
+            "type": "string",
+            "description": "Such as `sb_k3m9x2pq`."
+          },
+          "idle_timeout_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long its VM stays up with no command. Zero means for ever.",
+            "minimum": 0
+          },
+          "image": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When a command last started, or its VM last shut down. RFC 3339."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkInfo"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is `failed`, or why it last stopped: `host_restarted`,\n`shim_exited`, `boot_failed`, `idle`, `expired` and the like."
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ResourcesInfo"
+          },
+          "running_execs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many commands run in it now.",
+            "minimum": 0
+          },
+          "shim_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The version of the shim its VM runs, while it runs."
+          },
+          "state": {
+            "$ref": "#/components/schemas/SandboxState"
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The time to live in seconds, or `None` for none.",
+            "minimum": 0
+          }
+        }
+      },
+      "SandboxList": {
+        "type": "object",
+        "required": [
+          "sandboxes"
+        ],
+        "properties": {
+          "sandboxes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Sandbox"
+            }
+          }
+        }
+      },
+      "SandboxState": {
+        "type": "string",
+        "description": "The states of [the runtime document](02-sandbox-runtime.md#lifecycle)\nthat a sandbox can be in today, and `busy`.",
+        "enum": [
+          "creating",
+          "starting",
+          "running",
+          "stopping",
+          "stopped",
+          "failed",
+          "removing",
+          "busy"
+        ]
+      },
+      "SignalExec": {
+        "type": "object",
+        "description": "`POST .../execs/{eid}/signal`.",
+        "properties": {
+          "signal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`TERM`, the default, which is followed by `KILL` after a grace\nperiod. No other signal is supported yet."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Signalled": {
+        "type": "object",
+        "required": [
+          "ended",
+          "pending"
+        ],
+        "properties": {
+          "ended": {
+            "type": "boolean",
+            "description": "It was running and has ended."
+          },
+          "pending": {
+            "type": "boolean",
+            "description": "It was still running when the daemon stopped waiting."
+          }
+        }
+      },
+      "StartExec": {
+        "type": "object",
+        "description": "`POST /v1/sandboxes/{id}/execs`: one process to start.",
+        "required": [
+          "argv"
+        ],
+        "properties": {
+          "argv": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The program and its arguments. `[\"sh\", \"-c\", LINE]` runs a shell\nline."
+          },
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Absolute, in the sandbox. Default `/root`."
+          },
+          "env": {
+            "type": "object",
+            "description": "Added to the default environment, `HOME=/root`, and replacing it\nwhere a key is the same.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "stdin": {
+            "type": "boolean",
+            "description": "Not supported until the WebSocket stream of milestone 2. Must be\nabsent or false."
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Default 600, at most a day.",
+            "minimum": 0
+          },
+          "tty": {
+            "type": "boolean",
+            "description": "Not supported until milestone 2. Must be absent or false."
+          }
+        },
+        "additionalProperties": false
+      },
+      "StopSandbox": {
+        "type": "object",
+        "description": "`POST /v1/sandboxes/{id}/stop`.",
+        "properties": {
+          "grace_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "What its processes get between SIGTERM and SIGKILL. Default 5.",
+            "minimum": 0
+          },
+          "if_idle": {
+            "type": "boolean",
+            "description": "Stop only if no command runs, and refuse with `conflict` otherwise."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Stopped": {
+        "type": "object",
+        "description": "How a stop went.",
+        "required": [
+          "sandbox",
+          "was_running",
+          "clean",
+          "forced",
+          "detail"
+        ],
+        "properties": {
+          "clean": {
+            "type": "boolean",
+            "description": "The guest unmounted its disk, or made it read-only."
+          },
+          "detail": {
+            "type": "string"
+          },
+          "forced": {
+            "type": "boolean",
+            "description": "A process had to be killed."
+          },
+          "sandbox": {
+            "$ref": "#/components/schemas/Sandbox"
+          },
+          "was_running": {
+            "type": "boolean",
+            "description": "False when there was no VM to stop."
+          }
+        }
+      },
+      "TarSummary": {
+        "type": "object",
+        "description": "What a tar stream into a sandbox, or out of it, carried.",
+        "required": [
+          "path",
+          "files",
+          "dirs",
+          "links",
+          "bytes",
+          "skipped"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "dirs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "links": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "path": {
+            "type": "string"
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Members the extractor left out.",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}
