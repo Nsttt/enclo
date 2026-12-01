@@ -55,10 +55,9 @@ with no directory shared and no daemon, is the supporting fact.
 
 ## Brand Commitments
 
-"Enclo" is a working name and may change, so no identity should depend on
-the word itself. No logo, colours or fonts exist yet. The voice is plain,
-exact and first-hand: it says what was run and what was not, and avoids
-marketing claims. Docs lead with the harness path, not manual or
+The docs site's visual system is recorded in DESIGN.md. The voice is
+plain, exact and first-hand: it says what was run and what was not, and
+avoids marketing claims. Docs lead with the harness path, not manual or
 from-source use; docs.boat.dev is the reference for good developer
 experience.
 

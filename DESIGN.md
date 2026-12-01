@@ -163,7 +163,7 @@ Enclo's docs read like the booklet in a flat-pack box: white paper, one black in
 
 Everything structural is drawn with rules. A 2px ink rule frames the nav, the sidebar, each page of the home spread, every command, code block, callout and page turn. A 1px light rule separates rows inside a list or table. There is no colour, no shadow and no rounded corner; emphasis comes from weight (Archivo 800 and 900), from scale, and from inverting a surface to ink with paper text. Dark mode is the same booklet printed in reverse, not a second palette.
 
-The world refuses the dark-terminal hero with three feature cards that developer docs default to, and refuses the hacker register (green on black, glitch, neon) that a sandbox product invites. "Enclo" is a working name, so nothing in the system depends on the word.
+The world refuses the dark-terminal hero with three feature cards that developer docs default to, and refuses the hacker register (green on black, glitch, neon) that a sandbox product invites.
 
 **Key Characteristics:**
 - One ink on paper; grey only for secondary lines, muted text and quiet fills.
@@ -326,4 +326,3 @@ The home figure: a laptop passing a project along a dashed line into a sealed bo
 - **Don't** set readable text in pencil grey (#8a8a8a); use muted grey.
 - **Don't** use JetBrains Mono for labels, buttons or headings.
 - **Don't** give a box or divider any border other than 2px ink or 1px light rule, and never a dashed one.
-- **Don't** hang identity on the word "Enclo"; it is a working name.

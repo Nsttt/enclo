@@ -426,7 +426,7 @@
   ],
   "narrative": {
     "northStar": "The Assembly Booklet",
-    "overview": "Enclo's docs read like the booklet in a flat-pack box: white paper, one black ink, a giant numeral for each step, a parts list with quantities, and technical line drawings of what you are doing. Setup is three steps, and the page shows them at the size a booklet would, so a reader copies `brew install` and `enclo setup` before reading anything else. Reference pages are the booklet's parts and specification pages: ruled tables, plain headings, no decoration.\n\nEverything structural is drawn with rules. A 2px ink rule frames the nav, the sidebar, each page of the home spread, every command, code block, callout and page turn. A 1px light rule separates rows inside a list or table. There is no colour, no shadow and no rounded corner; emphasis comes from weight (Archivo 800 and 900), from scale, and from inverting a surface to ink with paper text. Dark mode is the same booklet printed in reverse, not a second palette.\n\nThe world refuses the dark-terminal hero with three feature cards that developer docs default to, and refuses the hacker register (green on black, glitch, neon) that a sandbox product invites. \"Enclo\" is a working name, so nothing in the system depends on the word.",
+    "overview": "Enclo's docs read like the booklet in a flat-pack box: white paper, one black ink, a giant numeral for each step, a parts list with quantities, and technical line drawings of what you are doing. Setup is three steps, and the page shows them at the size a booklet would, so a reader copies `brew install` and `enclo setup` before reading anything else. Reference pages are the booklet's parts and specification pages: ruled tables, plain headings, no decoration.\n\nEverything structural is drawn with rules. A 2px ink rule frames the nav, the sidebar, each page of the home spread, every command, code block, callout and page turn. A 1px light rule separates rows inside a list or table. There is no colour, no shadow and no rounded corner; emphasis comes from weight (Archivo 800 and 900), from scale, and from inverting a surface to ink with paper text. Dark mode is the same booklet printed in reverse, not a second palette.\n\nThe world refuses the dark-terminal hero with three feature cards that developer docs default to, and refuses the hacker register (green on black, glitch, neon) that a sandbox product invites.",
     "keyCharacteristics": [
       "One ink on paper; grey only for secondary lines, muted text and quiet fills.",
       "Archivo at 900 and 800 for numerals and headings, 400 for reading; JetBrains Mono for code only.",
@@ -505,8 +505,7 @@
       "**Don't** round the corners of boxes, buttons, tabs, inputs or callouts.",
       "**Don't** set readable text in pencil grey (#8a8a8a); use muted grey.",
       "**Don't** use JetBrains Mono for labels, buttons or headings.",
-      "**Don't** give a box or divider any border other than 2px ink or 1px light rule, and never a dashed one.",
-      "**Don't** hang identity on the word \"Enclo\"; it is a working name."
+      "**Don't** give a box or divider any border other than 2px ink or 1px light rule, and never a dashed one."
     ]
   }
 }

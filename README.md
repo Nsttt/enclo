@@ -237,8 +237,7 @@ This is an interim shape. The [design documents](docs/design/README.md)
 describe a daemon, images from OCI registries and deploy to a remote
 machine, and none of that is built. Sandboxes that stay up are built,
 without the daemon. The
-[roadmap](docs/design/08-roadmap.md) says what comes first. "Enclo" is a
-working name.
+[roadmap](docs/design/08-roadmap.md) says what comes first.
 
 ## Development
 

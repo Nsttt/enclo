@@ -826,11 +826,10 @@ The documents assume an answer to each of these. None is a decision yet.
 7. Ad-hoc signing or a Developer ID? Assumed ad hoc for milestone 1. The
    answer comes before the design of setup's repair step, because signing
    the shim again ad hoc would replace a Developer ID signature.
-8. What are the product name and the release host of the designed release?
-   "Enclo" is a working name. The cask of D33 already uses the tap
-   `nsttt/enclo` and the name `enclo`, and its release is hosted on the tap.
-   Users who install it have those on their machines and in their harness
-   configuration, so changing one later means a migration.
+8. Where is the designed release hosted? The cask of D33 already uses the
+   tap `nsttt/enclo` and the name `enclo`, and its release is hosted on the
+   tap. Users who install it have those on their machines and in their
+   harness configuration, so changing one later means a migration.
 9. Does a guest booted in a VM under nested virtualization make Linux arm64
    a deploy target? Assumed no. The only Linux arm64 boots ran in a VM on
    Apple Silicon, and these documents count a bare-metal run as still owed.

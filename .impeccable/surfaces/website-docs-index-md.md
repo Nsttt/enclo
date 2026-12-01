@@ -11,7 +11,7 @@ Scope: the whole Rspress docs site in `website/`, home page leading. Mode: Read.
 
 Audience and job: harness users (Claude Code, Codex) setting up enclo. Within seconds of landing on the home page a reader can copy `brew install nsttt/enclo/enclo` and `enclo setup`. Every doc page stays fast to scan for a command or a table.
 
-Constraints: no marketing gloss, no hacker look (green on black, glitch, neon), nothing that reads like generic SaaS docs, nothing that slows reading. "Enclo" is a working name, so no identity hangs on the word. Facts only from PRODUCT.md evidence.
+Constraints: no marketing gloss, no hacker look (green on black, glitch, neon), nothing that reads like generic SaaS docs, nothing that slows reading. Facts only from PRODUCT.md evidence.
 
 Memorable moment: the home page opens like page one of an assembly booklet: a giant step numeral, one command, a line drawing of what you are doing.
 
