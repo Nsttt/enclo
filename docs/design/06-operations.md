@@ -12,10 +12,12 @@ backup, and the commands to reach for when something is wrong.
 A context is a named place where sandboxes run. `local` is one, and each
 deployed host is another.
 
-Almost none of this is built. There is no daemon and no `enclo deploy`,
-and the release this document describes does not exist. What runs today is
-the milestone 0 spike and an interim `enclo` command on top of it. The
-interim command has `enclo setup`, `enclo mcp` and `enclo doctor`. It
+Little of this is built. The per-user daemon is, D35 in the decision log,
+and [The per-user daemon](#the-per-user-daemon) says how it differs. There
+is no `enclo deploy`, and the release this document describes does not
+exist. What runs today is the milestone 0 spike and the `enclo` command on
+top of it, with `enclo setup`, `enclo mcp`, `enclo doctor`, `enclo status`,
+`enclo node` and `enclo uninstall`. It
 installs with Homebrew on an Apple Silicon Mac, from a smaller release that
 D33 in the [decision log](09-decisions.md) describes, or with `make install`
 from source by the steps in [Building from source](../building.md). It is
@@ -393,6 +395,16 @@ race get one daemon.
   when its user ID is the daemon's own. That keeps other users out. Every
   process of the same user is an administrator of local sandboxes, the
   harness included.
+
+As built, a client starts `enclo daemon --home <home>`, so a process listing
+says whose daemon it is, without the client's `ENCLO_CPUS`,
+`ENCLO_MEMORY_MIB` and `ENCLO_IDLE_TIMEOUT_SECS`, which each client sends in
+its own requests. The daemon holds `run/enclod.pid` for its life, and
+`state.db` is in `data/`. The idle period is
+`ENCLO_DAEMON_IDLE_EXIT_SECS`, since `config.toml` does not exist yet and
+`config.json` has no key for it. A home deep enough that the socket's path
+passes the limit still works: the daemon binds the socket, and a client
+connects to it, from a child process that changes into `run/` first.
 
 The directory name is short on purpose. A Unix socket path on macOS has room
 for 104 bytes, and doctor reports a home directory deep enough to exceed it.

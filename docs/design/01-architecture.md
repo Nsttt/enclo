@@ -23,11 +23,12 @@ hypervisor entitlement. `enclo` does not link the VMM, so a broken VMM
 install cannot stop the CLI from starting and saying what is wrong. The
 library boundary is `enclo-vmm`, the only crate that links the VMM.
 
-Of the three programs, milestone 0 built `enclo-shim` and `enclo-agent` as a
-spike. An interim `enclo` binary exists too, with a CLI and an MCP server
-and no daemon. It boots a VM for each command and is not the binary this
-document describes. The [roadmap](08-roadmap.md#the-interim-command) has
-what it does.
+Milestone 0 built `enclo-shim` and `enclo-agent` as a spike. The `enclo`
+binary now holds the three roles on macOS arm64: the per-user daemon, and
+the CLI and MCP server as its clients. Its sandboxes are still those of the
+interim command, D34 in the [decision log](09-decisions.md), a directory
+and a supervisor each, and D35 says how the daemon came to drive them. The
+[roadmap](08-roadmap.md#the-interim-command) has what came before.
 
 A **context** is a named place where sandboxes run. `local` is the user's own
 machine and is the default. The other kind is a deployed host, a Linux
@@ -232,6 +233,11 @@ confinement.
 | Client to daemon | HTTP on a Unix socket, reached directly or through SSH. HTTPS on TCP when a listener is configured, from milestone 3. WebSocket for streams from milestone 2 | JSON, described by OpenAPI 3.1 | Public, versioned under `/v1` |
 | Daemon to shim | Unix socket in the sandbox directory, held by the supervisor | Length-prefixed protobuf | Private, daemon supports the current and previous version |
 | Shim to agent | virtio-vsock, mapped by the VMM to a Unix socket the supervisor listens on | Length-prefixed protobuf, multiplexed streams | Private, capability negotiation at connect |
+
+Daemon to shim is built, as the control socket of D34: frames of one JSON
+object or raw bytes, defined in `enclo-ctl`, not protobuf. Its `status` and
+`shutdown` requests are frozen, so a newer daemon still stops a supervisor
+an older one started.
 
 The public API is JSON because operators debug with `curl` and because SDK
 generators handle OpenAPI well. The two private links use protobuf because both
