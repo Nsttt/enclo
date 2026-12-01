@@ -63,6 +63,12 @@ case ${1:-} in
         ;;
 esac
 
+# libkrun's Makefile runs cargo and then copies the library from its own
+# target/release. A CARGO_TARGET_DIR from the caller, such as the one
+# scripts/release.sh sets for enclo's build, sends cargo's output elsewhere
+# and the copy fails. Only a build tree that was already complete hid that.
+unset CARGO_TARGET_DIR
+
 os=$(uname -s)
 case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;

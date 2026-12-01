@@ -64,17 +64,31 @@ glibc. That machine needs `cargo-zigbuild`, `zig`, `patchelf`, and
 1. Set the version in `Cargo.toml`, run `cargo check` so `Cargo.lock`
    follows, and commit.
 2. Tag the commit `v<version>` and push the tag. The `ci` workflow's
-   `release-macos` job builds the tarball, signs its manifest with the
-   release key, unpacks it, checks the shim's signature and entitlement,
-   and uploads it as the `enclo-darwin-arm64` artifact.
-3. Download the artifact and check it on a Mac: unpack it, set
-   `ENCLO_HOME` to an empty directory, and run `bin/enclo doctor`. Every
-   line is `ok`, and the confinement line says the bundled libkrun ran.
-   CI cannot boot a sandbox, so this step is the one that does.
-4. Publish it: a release `v<version>` on `Nsttt/homebrew-enclo` with the
-   tarball attached, and the cask's `version` and `sha256` changed to
-   match, which `scripts/release.sh` prints. The cask template is
-   `packaging/homebrew/enclo.rb`.
+   `release-macos` and `release-linux` jobs build the two tarballs, sign
+   their manifests with the release key, unpack them, check the shim
+   (on macOS its signature and entitlement, on Linux that it loads the
+   bundled libkrun), and upload them as the `enclo-darwin-arm64` and
+   `enclo-linux-x86_64` artifacts.
+3. Download the artifacts and boot each one: unpack it, set `ENCLO_HOME`
+   to an empty directory, and run `bin/enclo doctor` and a command with
+   `bin/enclo run`. The macOS one on a Mac, where the confinement line
+   says the bundled libkrun ran; the Linux one on a Linux x86-64 machine
+   with KVM, such as `enclo-dev`. Every line is `ok`. CI cannot boot a
+   sandbox, so this step is the one that does.
+4. Publish them: a release `v<version>` on `Nsttt/homebrew-enclo` with both
+   tarballs attached, since `enclo deploy` downloads the Linux one from
+   there, and the cask's `version` and `sha256` changed to match the macOS
+   one, which `scripts/release.sh` prints. The cask template is
+   `packaging/homebrew/enclo.rb`. The same files, with a `SHA256SUMS`, go
+   on the `v<version>` release of `Nsttt/enclo`.
+
+To build a release for a tag again, or for a tag made before a release
+job existed, start the workflow by hand from `main` and name the tag. The
+tests run on `main`, and only the platforms asked for are built:
+
+```sh
+gh workflow run ci --ref main -f ref=v0.3.0 -f release=linux
+```
 
 A release built by hand, with no `ENCLO_RELEASE_SIGNING_KEY` set, is signed
 with a key made for that one build, and its binaries trust that key and no

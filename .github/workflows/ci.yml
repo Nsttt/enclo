@@ -7,10 +7,16 @@
 # are recorded in commit messages. CI runs the unit tests, clippy and
 # rustfmt, and checks that the release builds, is signed, and verifies.
 #
-# The release job signs with the release key, which is the Actions secret
-# ENCLO_RELEASE_SIGNING_KEY, and uploads the tarball as an artifact. It
-# never publishes a release: that is a person's step, described in
-# docs/releasing.md.
+# The release jobs, one for macOS arm64 and one for Linux x86-64, sign with
+# the release key, which is the Actions secret ENCLO_RELEASE_SIGNING_KEY,
+# and upload the tarball as an artifact. They never publish a release:
+# that is a person's step, described in docs/releasing.md.
+#
+# Started by hand, `ref` builds the releases from another ref than the one
+# the workflow runs from, such as a tag made before a release job existed,
+# and `release` picks the platforms. The tests run on the workflow's ref:
+#
+#   gh workflow run ci --ref main -f ref=v0.3.0 -f release=linux
 #
 # Actions minutes on this account are paid for, so the workflow runs only
 # when someone starts it (`gh workflow run ci --ref <branch>`) and for a
@@ -23,6 +29,16 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: The ref to build the releases from. Empty means the workflow's own
+        type: string
+        default: ""
+      release:
+        description: Which releases to build
+        type: choice
+        options: [all, linux, macos]
+        default: all
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -33,6 +49,7 @@ env:
 
 jobs:
   macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.release != 'linux'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +87,7 @@ jobs:
         run: cargo test --workspace --locked
 
   linux:
+    if: github.event_name != 'workflow_dispatch' || inputs.release != 'macos'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -111,11 +129,13 @@ jobs:
   release-macos:
     needs: macos
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && inputs.release != 'linux') ||
       startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -128,6 +148,12 @@ jobs:
             guest/out/cache
             guest/out/vmm
           key: macos-vmm-${{ hashFiles('scripts/build-vmm.sh') }}
+      # release.sh builds the VMM too, with its own CARGO_TARGET_DIR set,
+      # which build-vmm.sh at v0.3.0 and before passes on to libkrun's cargo.
+      # Built here first, the release finds it built, so a tag from before
+      # that fix still builds.
+      - name: The VMM and the guest kernel library
+        run: scripts/build-vmm.sh
       - name: Build the release
         env:
           ENCLO_RELEASE_SIGNING_KEY: ${{ secrets.ENCLO_RELEASE_SIGNING_KEY }}
@@ -151,4 +177,85 @@ jobs:
         with:
           name: enclo-darwin-arm64
           path: target/dist/enclo-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+
+  release-linux:
+    needs: linux
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.release != 'macos') ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc libc6-dev libclang-dev make pkg-config curl patchelf erofs-utils e2fsprogs
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-linux-musl
+      # The binaries link against glibc 2.34 through zig, whatever glibc the
+      # runner has. The versions are the ones enclo-dev builds with, and the
+      # downloads are checked against pinned checksums. They go under
+      # RUNNER_TEMP: release.sh refuses a working tree with changes.
+      - name: zig and cargo-zigbuild
+        run: |
+          set -euo pipefail
+          tools=$RUNNER_TEMP/tools
+          mkdir -p "$tools/bin"
+          cd "$tools"
+          curl -fsSL -o zig.tar.xz https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz
+          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz" | sha256sum -c -
+          tar -xJf zig.tar.xz
+          ln -s "$tools/zig-x86_64-linux-0.14.1/zig" bin/zig
+          curl -fsSL -o zigbuild.tar.xz https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz
+          echo "32581c8e13f27a807bb244aaaac870522f5b51263c766cf77b1a99771ce9fa5c  zigbuild.tar.xz" | sha256sum -c -
+          tar -xJf zigbuild.tar.xz
+          install -m 0755 cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild bin/
+          echo "$tools/bin" >> "$GITHUB_PATH"
+      - name: apko, for the Wolfi image
+        run: |
+          scripts/install-apko.sh "$RUNNER_TEMP/apko"
+          echo "$RUNNER_TEMP/apko/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/cache
+            guest/out/vmm
+          key: linux-release-vmm-${{ hashFiles('scripts/build-vmm.sh') }}
+      # release.sh builds the VMM too, with its own CARGO_TARGET_DIR set,
+      # which build-vmm.sh at v0.3.0 and before passes on to libkrun's cargo.
+      # Built here first, the release finds it built, so a tag from before
+      # that fix still builds.
+      - name: The VMM and the guest kernel library
+        run: scripts/build-vmm.sh
+      - name: Build the release
+        env:
+          ENCLO_RELEASE_SIGNING_KEY: ${{ secrets.ENCLO_RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$ENCLO_RELEASE_SIGNING_KEY" ] || { echo "the release key is not available to this run"; exit 1; }
+          scripts/release.sh
+      - name: Check it the way a user's enclo does
+        run: |
+          mkdir -p "$RUNNER_TEMP/unpacked"
+          tar -xzf target/dist/enclo-*-linux-x86_64.tar.gz -C "$RUNNER_TEMP/unpacked"
+          tree=$(echo "$RUNNER_TEMP"/unpacked/enclo-*)
+          "$tree/bin/enclo" version
+          test -x "$tree/install.sh"
+          # The shim finds the bundled VMM through $ORIGIN/../lib.
+          ldd "$tree/libexec/enclo-shim" | tee "$RUNNER_TEMP/ldd"
+          if grep -q 'not found' "$RUNNER_TEMP/ldd"; then exit 1; fi
+          grep -q "libkrun.so.1 => $tree/libexec/../lib/libkrun.so.1" "$RUNNER_TEMP/ldd"
+          # Copies the runtime into a home and checks it against the
+          # signed manifest, which is what a first `enclo` call does. The
+          # runner has no KVM, so the boot check fails and is ignored.
+          ENCLO_HOME="$RUNNER_TEMP/home" "$tree/bin/enclo" doctor || true
+          ls "$RUNNER_TEMP/home/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enclo-linux-x86_64
+          path: target/dist/enclo-*-linux-x86_64.tar.gz
           if-no-files-found: error
