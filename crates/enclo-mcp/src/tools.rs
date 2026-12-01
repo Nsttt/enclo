@@ -48,15 +48,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::cli::{human_bytes, state_word};
 use crate::error::{Code, code_of, coded, is_retry};
 use crate::exec::{self, CommandSpec, EndedBy, ExecResult, Offsets, Progress, Request, Status};
 use crate::home::{Dist, Home};
 use crate::id::{Name, SandboxId};
 use crate::output::{Window, cap_middle};
 use crate::push::{PushOptions, PushSummary};
-use crate::store::{self, CreateOptions, Info, Meta};
+use crate::store::{self, CreateOptions, Info, Meta, state_word};
 use crate::transfer;
+use crate::units::human_bytes;
 use crate::vm::{self, Stopped};
 
 /// How long one call waits for a command. Codex ends a tool call after 60

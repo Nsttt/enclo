@@ -152,6 +152,14 @@ impl State {
     }
 }
 
+/// A sandbox's state for a table: `running (2)` for one with two commands.
+pub fn state_word(state: State, commands: usize) -> String {
+    match state {
+        State::Running if commands > 0 => format!("running ({commands})"),
+        other => other.as_str().to_owned(),
+    }
+}
+
 /// One row of `enclo ls`.
 #[derive(Clone, Debug, Serialize)]
 pub struct Info {

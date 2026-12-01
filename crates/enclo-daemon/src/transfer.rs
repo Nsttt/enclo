@@ -234,8 +234,8 @@ fn parse_size(text: &[u8]) -> Option<u64> {
     std::str::from_utf8(text).ok()?.parse().ok()
 }
 
-#[cfg(test)]
-pub(crate) mod guest {
+#[cfg(any(test, feature = "testing"))]
+pub mod guest {
     //! A stand-in for the guest's side of a transfer, for tests: it does to
     //! a map of files what the scripts above do to a disk.
 

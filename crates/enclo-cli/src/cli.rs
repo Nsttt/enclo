@@ -36,8 +36,8 @@ use crate::home::{Dist, Home};
 use crate::id::SandboxId;
 use crate::mcp;
 use crate::setup;
-use crate::store::{self, CreateOptions, State};
-use crate::units;
+use crate::store::{self, CreateOptions, state_word};
+use crate::units::{self, human_bytes};
 use crate::vm::{self, INTERRUPTED};
 
 const USAGE: &str = "\
@@ -1482,29 +1482,6 @@ fn ls(json: bool) -> Result<u8> {
     Ok(0)
 }
 
-/// A sandbox's state for a table: `running (2)` for one with two commands.
-pub(crate) fn state_word(state: State, commands: usize) -> String {
-    match state {
-        State::Running if commands > 0 => format!("running ({commands})"),
-        other => other.as_str().to_owned(),
-    }
-}
-
-/// A size in binary units with one decimal, for a table.
-pub(crate) fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["K", "M", "G", "T"];
-    if bytes < 1024 {
-        return format!("{bytes}B");
-    }
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1}{}", UNITS[unit])
-}
-
 fn rm(targets: &[String], all: bool, force: bool) -> Result<u8> {
     let home = Home::from_env()?;
     let mut failed: Option<anyhow::Error> = None;
@@ -1687,6 +1664,7 @@ fn stop(targets: &[String], all: bool, grace_secs: u32) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::State;
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| (*w).to_owned()).collect()

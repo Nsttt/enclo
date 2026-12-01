@@ -84,10 +84,9 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "enclo-ctl",
- "enclo-proto",
- "enclo-tar",
+ "enclo-daemon",
+ "enclo-mcp",
  "libc",
- "prost",
  "serde",
  "serde_json",
 ]
@@ -97,6 +96,32 @@ name = "enclo-ctl"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "enclo-daemon"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "enclo-ctl",
+ "enclo-proto",
+ "enclo-tar",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "enclo-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "enclo-ctl",
+ "enclo-daemon",
+ "enclo-tar",
+ "libc",
  "serde_json",
 ]
 

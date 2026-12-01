@@ -484,8 +484,13 @@ WebSocket stream of milestone 2. A harness can skip the create call, because
 ```
 crates/
   enclo-api       request and response types, generated OpenAPI, client connector
-  enclo-daemon    the daemon role, enclod, as a library
+  enclo-daemon    the daemon role, enclod, as a library, and the sandboxes
+                  of one machine it runs: their directories, supervisors,
+                  execs and file transfers
   enclo-store     SQLite schema, migrations, queries
+  enclo-ctl       the control protocol between a client of a sandbox and
+                  its supervisor
+  enclo-tar       tar streams, and the extractor that trusts nothing in them
   enclo-shim      the per-sandbox supervisor and VM process, its own binary
   enclo-vmm       the only crate that links the VMM
   enclo-net       network stack, policy engine, DNS gateway, TLS proxy
@@ -505,11 +510,19 @@ scripts/          exit tests and benchmarks
 docs/
 ```
 
-After milestone 0 the workspace holds `enclo-shim`, `enclo-vmm`, `enclo-net`,
-`enclo-proto`, and `enclo-agent`. The others arrive with the milestone that
-needs them. Each of the five says in its top-level comment what the spike
-left out. `enclo-cli` is there already as the interim command of D32. It
-holds the CLI and the MCP server in one crate and talks to no daemon.
+After milestone 0 the workspace held `enclo-shim`, `enclo-vmm`, `enclo-net`,
+`enclo-proto`, and `enclo-agent`. Each of the five says in its top-level
+comment what the spike left out. The interim command of D32 and D34 added
+`enclo-cli`, `enclo-ctl` and `enclo-tar`. The others arrive with the
+milestone that needs them.
+
+The code that runs a sandbox on this machine was written for the interim
+command, inside `enclo-cli`: the sandbox directories, booting and stopping a
+supervisor, execs and their output, tar in and out. The daemon runs
+sandboxes the same way, so that code moved into `enclo-daemon` as it was,
+one module per file, and the MCP server moved into `enclo-mcp`. A separate
+crate for it alone would have been a seventh crate in the one binary with
+no user but the daemon.
 
 `enclo-cli`, `enclo-daemon`, `enclo-mcp`, `enclo-api`, `enclo-store` and
 `enclo-image` link into the one `enclo` binary. A client that starts the

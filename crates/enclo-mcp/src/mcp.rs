@@ -104,7 +104,7 @@ exits: `enclo ls` lists them and `enclo rm` removes them.
 ";
 
 /// What the model is told about this server before it uses a tool.
-pub(crate) const INSTRUCTIONS: &str = "\
+pub const INSTRUCTIONS: &str = "\
 enclo runs commands in sandboxes. A sandbox is an Alpine Linux microVM with its own disk. It \
 has internet access, and no access to the user's machine, its files or private networks, so it \
 is a safe place to run code you do not trust yet. Commands run as root. A sandbox stays up \
