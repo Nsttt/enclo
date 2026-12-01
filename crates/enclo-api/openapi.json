@@ -90,6 +90,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "description": "`false` makes the sandbox and leaves it `stopped`, to boot on its\nfirst command. The interim command's `enclo new` asks for that.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {

@@ -544,12 +544,36 @@ pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs
             "lock_file": paths.lock(),
             "used_file": paths.used(),
             "idle_timeout_secs": idle_timeout_secs,
+            "expires_at_unix": expires_at(paths),
             "max_execs": 32,
             "keep_execs": exec::KEEP_EXECS,
             "kill_grace_ms": 5000,
             "min_free_bytes": exec::MIN_FREE_BYTES,
         },
     })
+}
+
+/// The deadline in the sandbox's `expires` file, if it has one.
+pub fn expires_at(paths: &SandboxPaths) -> Option<u64> {
+    let bytes = files::read_capped(&paths.expires(), 64).ok()??;
+    std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
+}
+
+/// Tells a running supervisor its new deadline. `Ok(false)` when there is
+/// none running, or it is too old to know deadlines, and then the daemon's
+/// reconciler keeps it.
+pub fn send_deadline(home: &Home, id: &SandboxId, expires_at_unix: Option<u64>) -> Result<bool> {
+    let request = Request::Deadline { expires_at_unix };
+    match call(
+        home,
+        id,
+        &request,
+        Start::Never,
+        Instant::now() + Duration::from_secs(5),
+    ) {
+        Ok(called) => Ok(called.is_some()),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Writes `run/spec.json` for the next boot and returns its path.

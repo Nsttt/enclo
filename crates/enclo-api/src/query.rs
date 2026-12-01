@@ -12,6 +12,9 @@ pub struct CreateQuery {
     /// `false` returns at once with the sandbox in `creating`. By default
     /// the call returns when it is `running` or has failed.
     pub wait: Option<bool>,
+    /// `false` makes the sandbox and leaves it `stopped`, to boot on its
+    /// first command. The interim command's `enclo new` asks for that.
+    pub start: Option<bool>,
 }
 
 /// `GET /v1/sandboxes`.

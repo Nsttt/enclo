@@ -81,7 +81,86 @@ pub fn target_of(dest: &Path, name: &str) -> Result<PathBuf> {
     Ok(dest.to_owned())
 }
 
-/// Copies `path` from the sandbox to `dest` on the host.
+/// Where a pull will land, worked out before anything is read.
+struct Landing {
+    target: PathBuf,
+    parent: PathBuf,
+    name: String,
+    existing: Option<fs::Metadata>,
+}
+
+impl Landing {
+    fn new(path: &str, dest: &Path) -> Result<Landing> {
+        check_guest_path(path, "the path to pull")?;
+        let name = name_of(path)?.to_owned();
+        let target = target_of(dest, &name)?;
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_owned();
+        sweep(&parent);
+        let existing = fs::symlink_metadata(&target).ok();
+        Ok(Landing {
+            target,
+            parent,
+            name,
+            existing,
+        })
+    }
+
+    fn write(&self, stream: &mut dyn Read) -> Result<Option<(enclo_tar::Summary, Option<Staged>)>> {
+        write(
+            stream,
+            &self.target,
+            &self.parent,
+            &self.name,
+            self.existing.as_ref(),
+        )
+    }
+
+    /// Puts what was written in place once the sandbox's side `ended` well.
+    fn complete(
+        self,
+        path: &str,
+        exec: u64,
+        ended: Result<()>,
+        written: Option<(enclo_tar::Summary, Option<Staged>)>,
+    ) -> Result<PullSummary> {
+        let summary = match (ended, written) {
+            (Ok(()), Some((summary, staged))) => {
+                if let Some(staged) = staged {
+                    staged.commit(&self.target)?;
+                }
+                summary
+            }
+            (Err(e), Some((_, staged))) => {
+                drop(staged);
+                return Err(e);
+            }
+            (Err(e), None) => return Err(e),
+            (Ok(()), None) => {
+                return Err(coded(
+                    Code::Internal,
+                    format!("the sandbox sent nothing for {path}"),
+                ));
+            }
+        };
+        Ok(PullSummary {
+            target: self.target,
+            exec,
+            files: summary.files,
+            dirs: summary.dirs,
+            links: summary.links,
+            bytes: summary.bytes,
+            skipped: summary.skipped,
+            skipped_count: summary.skipped_count,
+        })
+    }
+}
+
+/// Copies `path` from the sandbox to `dest` on the host: [`TarOut`] and
+/// [`unpack`] in one process.
 pub fn pull(
     home: &Home,
     dist: &Dist,
@@ -90,67 +169,101 @@ pub fn pull(
     dest: &Path,
     deadline: Instant,
 ) -> Result<PullSummary> {
-    check_guest_path(path, "the path to pull")?;
-    let name = name_of(path)?;
-    let target = target_of(dest, name)?;
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .to_owned();
-    sweep(&parent);
-    let existing = fs::symlink_metadata(&target).ok();
+    let landing = Landing::new(path, dest)?;
+    let mut out = TarOut::open(home, dist, id, path, deadline)?;
+    // On an error, dropping the connection ends the helper.
+    let written = landing.write(&mut out)?;
+    let exec = out.exec;
+    let ended = out.finish().map(|_| ());
+    landing.complete(path, exec, ended, written)
+}
 
-    let (exec, mut conn) = push::start(home, dist, id, "tar-out", path, deadline)?;
-    // Nothing goes to the helper's stdin.
-    let _ = conn.send_data(&[]);
-    let mut stream = FromStream {
-        conn: &mut conn,
-        pending: Vec::new(),
-        at: 0,
-        exit: None,
-    };
-    let outcome = write(&mut stream, &target, &parent, name, existing.as_ref());
-    let exit = stream.exit.take();
-    let written = match outcome {
-        Ok(written) => written,
-        Err(e) => {
-            // Dropping the connection ends the helper.
-            drop(conn);
-            return Err(e);
-        }
-    };
-    let result = push::finish(home, id, exec, &mut conn, exit)?;
-    let ended = push::ended(home, id, &result, "the pull", path);
-    let summary = match (ended, written) {
-        (Ok(_), Some((summary, staged))) => {
-            if let Some(staged) = staged {
-                staged.commit(&target)?;
+/// The host's half of a pull: writes the tar stream `reader` of the
+/// sandbox's `path` to `dest`, as [`pull`] would. The stream is untrusted.
+/// A stream that ends early, or holds no member, is an error and leaves
+/// nothing behind.
+pub fn unpack(reader: &mut dyn Read, path: &str, dest: &Path) -> Result<PullSummary> {
+    let landing = Landing::new(path, dest)?;
+    let written = landing.write(reader)?;
+    landing.complete(path, 0, Ok(()), written)
+}
+
+/// The sandbox's half of a pull: its `tar-out` helper started on a path,
+/// and the tar stream it sends, read as it comes. [`TarOut::finish`] says
+/// how the helper ended, and is the only way to learn that the stream was
+/// whole.
+pub struct TarOut {
+    pub exec: u64,
+    home: Home,
+    id: SandboxId,
+    path: String,
+    conn: Conn,
+    pending: Vec<u8>,
+    at: usize,
+    exit: Option<serde_json::Value>,
+}
+
+impl TarOut {
+    /// Starts the helper, booting the sandbox when it is stopped.
+    pub fn open(
+        home: &Home,
+        dist: &Dist,
+        id: &SandboxId,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<TarOut> {
+        check_guest_path(path, "the path to pull")?;
+        let (exec, mut conn) = push::start(home, dist, id, "tar-out", path, deadline)?;
+        // Nothing goes to the helper's stdin.
+        let _ = conn.send_data(&[]);
+        Ok(TarOut {
+            exec,
+            home: home.clone(),
+            id: id.clone(),
+            path: path.to_owned(),
+            conn,
+            pending: Vec::new(),
+            at: 0,
+            exit: None,
+        })
+    }
+
+    /// Reads to the helper's exit and returns its count, or the error that
+    /// says what went wrong in the sandbox.
+    pub fn finish(mut self) -> Result<push::Told> {
+        let exit = self.exit.take();
+        let result = push::finish(&self.home, &self.id, self.exec, &mut self.conn, exit)?;
+        push::ended(&self.home, &self.id, &result, "the pull", &self.path)
+    }
+}
+
+impl Read for TarOut {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.pending.len() {
+            if self.exit.is_some() {
+                return Ok(0);
             }
-            summary
+            if vm::INTERRUPTED.load(Ordering::Relaxed) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            match self
+                .conn
+                .next_frame(Some(Instant::now() + std::time::Duration::from_millis(250)))?
+            {
+                None => continue,
+                Some(Frame::Data { bytes, .. }) => {
+                    self.pending = bytes;
+                    self.at = 0;
+                }
+                Some(Frame::Json(value)) => self.exit = Some(value),
+                Some(Frame::Eof) => return Ok(0),
+            }
         }
-        (Err(e), Some((_, staged))) => {
-            drop(staged);
-            return Err(e);
-        }
-        (Err(e), None) => return Err(e),
-        (Ok(_), None) => {
-            return Err(coded(
-                Code::Internal,
-                format!("the sandbox sent nothing for {path}"),
-            ));
-        }
-    };
-    Ok(PullSummary {
-        target,
-        exec,
-        files: summary.files,
-        dirs: summary.dirs,
-        links: summary.links,
-        bytes: summary.bytes,
-        skipped: summary.skipped,
-        skipped_count: summary.skipped_count,
-    })
+        let n = buffer.len().min(self.pending.len() - self.at);
+        buffer[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
 }
 
 /// A staging directory, removed when dropped unless committed.
@@ -185,7 +298,7 @@ impl Drop for Staged {
 /// which is how a path that does not exist ends.
 #[allow(clippy::type_complexity)]
 fn write(
-    stream: &mut FromStream,
+    stream: &mut dyn Read,
     target: &Path,
     parent: &Path,
     name: &str,
@@ -348,44 +461,6 @@ fn sweep(parent: &Path) {
         if !alive {
             let _ = fs::remove_dir_all(entry.path());
         }
-    }
-}
-
-/// The stream's stdout as a reader. It ends at the exit event, which it
-/// keeps.
-struct FromStream<'a> {
-    conn: &'a mut Conn,
-    pending: Vec<u8>,
-    at: usize,
-    exit: Option<serde_json::Value>,
-}
-
-impl Read for FromStream<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        while self.at == self.pending.len() {
-            if self.exit.is_some() {
-                return Ok(0);
-            }
-            if vm::INTERRUPTED.load(Ordering::Relaxed) {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
-            }
-            match self
-                .conn
-                .next_frame(Some(Instant::now() + std::time::Duration::from_millis(250)))?
-            {
-                None => continue,
-                Some(Frame::Data { bytes, .. }) => {
-                    self.pending = bytes;
-                    self.at = 0;
-                }
-                Some(Frame::Json(value)) => self.exit = Some(value),
-                Some(Frame::Eof) => return Ok(0),
-            }
-        }
-        let n = buffer.len().min(self.pending.len() - self.at);
-        buffer[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
     }
 }
 

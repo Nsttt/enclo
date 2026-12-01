@@ -216,7 +216,8 @@ impl Backend for Local {
             &home,
             &store::PruneOptions {
                 older_than_days: days,
-                labels: vec![LABEL],
+                labels: vec![LABEL.to_owned()],
+                keep: Vec::new(),
                 dry_run: false,
                 limit: Some(20),
             },

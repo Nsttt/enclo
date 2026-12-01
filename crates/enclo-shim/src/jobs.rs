@@ -20,7 +20,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -303,6 +303,8 @@ struct Inner {
 
 pub struct Jobs {
     pub config: Config,
+    /// When the time to live runs out, in Unix seconds. Zero is never.
+    deadline: AtomicU64,
     /// Connections waiting for the shutdown's reply. The supervisor gives
     /// them a moment to write it before the process ends.
     pub repliers: AtomicUsize,
@@ -411,6 +413,7 @@ impl Jobs {
         let now = clock();
         Arc::new(Jobs {
             config,
+            deadline: AtomicU64::new(0),
             repliers: AtomicUsize::new(0),
             inner: Mutex::new(Inner {
                 phase: Phase::Booting,
@@ -1093,6 +1096,25 @@ impl Jobs {
 
     /// The idle timer's question, asked and acted on in one go: with no job
     /// and no hold for the idle timeout, the VM is shut down.
+    /// Sets when the time to live runs out, in Unix seconds.
+    pub fn set_deadline(&self, expires_at_unix: Option<u64>) {
+        self.deadline
+            .store(expires_at_unix.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Stops the VM when the wall clock is past its deadline. The wall clock
+    /// keeps counting while the host sleeps, so a deadline that passed in
+    /// the night is acted on when the host wakes.
+    pub fn deadline_check(&self, wall: SystemTime) -> bool {
+        let deadline = self.deadline.load(Ordering::SeqCst);
+        let now = wall.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let due = deadline != 0 && now >= deadline && self.lock().end.is_none();
+        if due {
+            self.request_shutdown(Reason::Expired, 5000);
+        }
+        due
+    }
+
     pub fn idle_check(&self, now: Instant) -> bool {
         let mut inner = self.lock();
         let idle = self.config.idle_timeout;
@@ -2760,6 +2782,26 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(bench.jobs.phase(), Phase::Stopping);
+    }
+
+    #[test]
+    fn the_time_to_live_stops_the_vm_by_the_wall_clock_even_with_work_running() {
+        let bench = bench("deadline", AgentOptions::default(), true);
+        let _job = bench.exec(&["sleep", "300"], 10).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        assert!(!bench.jobs.deadline_check(at), "no deadline is set");
+        bench.jobs.set_deadline(Some(2_000_000_001));
+        assert!(!bench.jobs.deadline_check(at));
+        assert!(bench.jobs.deadline_check(at + Duration::from_secs(1)));
+        assert_eq!(
+            bench.jobs.end(),
+            Some(End {
+                reason: Reason::Expired,
+                grace_ms: 5000
+            })
+        );
+        // Once it is stopping, the check asks for nothing more.
+        assert!(!bench.jobs.deadline_check(at + Duration::from_secs(9)));
     }
 
     #[test]

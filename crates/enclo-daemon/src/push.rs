@@ -11,7 +11,7 @@
 //! reading how it ended.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -164,6 +164,93 @@ pub fn push(
     })
 }
 
+/// What packing a host directory left out, for a [`PushSummary`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Packed {
+    pub ignored: u64,
+    pub skipped: Vec<(PathBuf, &'static str)>,
+}
+
+/// The host's half of a push: writes the host directory `dir` to `sink` as
+/// a tar stream, leaving out what the ignore rules do. The destination
+/// does not come into it.
+pub fn pack(dir: &Path, options: &PushOptions, sink: &mut dyn Write) -> Result<Packed> {
+    let dir = fs::canonicalize(dir)
+        .map_err(|e| coded(Code::NotFound, format!("{}: {e}", dir.display())))?;
+    if !dir.is_dir() {
+        return Err(coded(
+            Code::InvalidArgument,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    let mut rules = Rules::new(&dir, &options.excludes, options.no_ignore);
+    let mut writer = enclo_tar::Writer::new(sink);
+    let summary = enclo_tar::pack(
+        &dir,
+        &mut |path, is_dir| !rules.is_ignored(path, is_dir),
+        false,
+        &mut writer,
+    )
+    .and_then(|summary| {
+        writer.finish()?;
+        Ok(summary)
+    })
+    .map_err(anyhow::Error::new)
+    .with_context(|| format!("sending {}", dir.display()))?;
+    Ok(Packed {
+        ignored: summary.ignored,
+        skipped: summary.skipped,
+    })
+}
+
+/// The sandbox's half of a push: unpacks the tar stream `source` under
+/// `dest`, booting the sandbox when it is stopped. `on_start` is told the
+/// exec's number before the copy. A `source` that fails before its end
+/// leaves the helper with a stream cut short, which it refuses, so only
+/// whole files land.
+pub fn tar_in(
+    home: &Home,
+    dist: &Dist,
+    id: &SandboxId,
+    dest: &str,
+    deadline: Instant,
+    on_start: &mut dyn FnMut(u64),
+    source: &mut dyn Read,
+) -> Result<(u64, Told)> {
+    check_guest_path(dest, "the destination")?;
+    let (exec, mut conn) = start(home, dist, id, "tar-in", dest, deadline)?;
+    on_start(exec);
+    let copied = {
+        let mut frames = Frames::new(&mut conn);
+        io::copy(source, &mut frames).and_then(|_| frames.flush())
+    };
+    let cut = match copied {
+        Ok(()) => {
+            let _ = conn.send_data(&[]);
+            false
+        }
+        Err(e) if is_gone(&e) => true,
+        Err(e) => {
+            // Dropping the connection without the end of stdin ends the
+            // helper with what it has, which is only whole files.
+            drop(conn);
+            return Err(coded(
+                Code::Unavailable,
+                format!("the stream to {dest} in sandbox {id} was cut short: {e}"),
+            ));
+        }
+    };
+    let result = finish(home, id, exec, &mut conn, None)?;
+    let told = ended(home, id, &result, "the push", dest)?;
+    if cut {
+        return Err(coded(
+            Code::Unavailable,
+            format!("the push to {dest} in sandbox {id} was cut short"),
+        ));
+    }
+    Ok((exec, told))
+}
+
 /// Starts a helper with one argument, booting the sandbox when it is
 /// stopped. Returns the exec's number and the connection its stream is on.
 pub(crate) fn start(
@@ -198,7 +285,7 @@ pub(crate) fn is_gone(e: &io::Error) -> bool {
 /// Reads the connection to the exec's exit, dropping any data before it,
 /// or the data after `json` when the exit already came. When the
 /// connection ends without one, the exec's result file says how it ended.
-pub(crate) fn finish(
+pub fn finish(
     home: &Home,
     id: &SandboxId,
     exec: u64,
@@ -236,7 +323,7 @@ pub(crate) fn finish(
 /// The helper's own count, from the last line of its stderr.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Told {
+pub struct Told {
     pub files: u64,
     pub dirs: u64,
     pub links: u64,
@@ -246,7 +333,7 @@ pub(crate) struct Told {
 
 /// Turns a helper's result into its count, or into an error that says what
 /// went wrong in the sandbox. `what` is "the push" or "the pull".
-pub(crate) fn ended(
+pub fn ended(
     home: &Home,
     id: &SandboxId,
     result: &ExecResult,

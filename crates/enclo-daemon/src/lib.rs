@@ -27,21 +27,38 @@
 //! - [`error`] attaches codes to errors, [`units`] reads durations, and
 //!   [`files`], [`ignore`] and [`clock`] are small helpers.
 //!
-//! What it leaves out: confinement of the shim.
+//! The daemon is built on them:
+//!
+//! - [`daemon`] runs it: the lock, the socket, the peer check, the
+//!   reconciler's tick and the idle exit.
+//! - [`server`] is `/v1` over HTTP, and [`service`] what each route does,
+//!   with `state.db` beside the sandbox directories.
+//! - [`capacity`] admits a boot against the host's budgets.
+//! - [`images`] and [`policy`] say which root images and network policies
+//!   a create may name.
+//!
+//! What it leaves out: confinement of the shim, and every transport but the
+//! per-user socket.
 
 pub mod base64;
+pub mod capacity;
 pub mod clock;
 pub mod config;
 pub mod ctl;
+pub mod daemon;
 pub mod exec;
 pub mod files;
 pub mod home;
 pub mod id;
 pub mod ignore;
+pub mod images;
 pub mod lock;
 pub mod output;
+pub mod policy;
 pub mod pull;
 pub mod push;
+pub mod server;
+pub mod service;
 pub mod store;
 pub mod transfer;
 pub mod units;

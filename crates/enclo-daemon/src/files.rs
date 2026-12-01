@@ -11,6 +11,15 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
+/// [`create_private_dir`], where a directory that is there already is
+/// fine.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match create_private_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        other => other,
+    }
+}
+
 /// Creates a new, empty file that only its owner can read, in place of
 /// whatever had the name before.
 ///

@@ -189,6 +189,10 @@ pub enum Invocation {
         action: ConfigAction,
     },
     Doctor,
+    /// The daemon role. Clients start it; people do not.
+    Daemon {
+        check_config: bool,
+    },
     Setup(Vec<String>),
     Mcp(Vec<String>),
     Version,
@@ -566,6 +570,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             no_arguments("doctor", &scan("doctor", rest, &[], &[])?)?;
             Ok(Invocation::Doctor)
         }
+        "daemon" => {
+            let scan = scan("daemon", rest, &[], &["check-config"])?;
+            no_arguments("daemon", &scan)?;
+            Ok(Invocation::Daemon {
+                check_config: scan.switch("check-config"),
+            })
+        }
         "setup" => Ok(Invocation::Setup(rest.to_vec())),
         "mcp" => Ok(Invocation::Mcp(rest.to_vec())),
         "version" | "--version" | "-V" => Ok(Invocation::Version),
@@ -721,6 +732,7 @@ pub fn main(args: &[String]) -> ExitCode {
             grace_secs,
         } => stop(&targets, all, grace_secs),
         Invocation::Doctor => doctor_command(),
+        Invocation::Daemon { check_config } => daemon_command(check_config),
         Invocation::Prune {
             older_than_days,
             dry_run,
@@ -1159,7 +1171,8 @@ fn prune_command(older_than_days: Option<u64>, dry_run: bool) -> Result<u8> {
         &home,
         &store::PruneOptions {
             older_than_days,
-            labels: store::PRUNABLE_LABELS.to_vec(),
+            labels: store::PRUNABLE_LABELS.map(str::to_owned).to_vec(),
+            keep: Vec::new(),
             dry_run,
             limit: None,
         },
@@ -1538,6 +1551,21 @@ fn doctor_command() -> Result<u8> {
         print_doc(&json!({ "ok": passed, "checks": checks }));
     }
     Ok(if passed { 0 } else { EXIT_FAILURE })
+}
+
+/// `enclo daemon`: runs the daemon of this home until it exits, or with
+/// `--check-config` reads the config file and says whether it loads.
+fn daemon_command(check_config: bool) -> Result<u8> {
+    let home = Home::from_env()?;
+    if check_config {
+        crate::config::load(&home)?;
+        if !json_mode() {
+            println!("{} loads", home.config_file().display());
+        }
+        return Ok(0);
+    }
+    enclo_daemon::daemon::run(home)?;
+    Ok(0)
 }
 
 fn kill(target: &str, number: Option<u64>, all: bool) -> Result<u8> {

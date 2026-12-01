@@ -72,6 +72,10 @@ pub struct ServeSpec {
     /// How long the VM stays up with nothing running. Zero means for ever.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// When the sandbox's time to live runs out, in Unix seconds of the
+    /// wall clock. The VM is stopped then, with the reason `expired`.
+    #[serde(default)]
+    pub expires_at_unix: Option<u64>,
     /// The most execs and streams that run at once.
     #[serde(default = "default_max_execs")]
     pub max_execs: usize,

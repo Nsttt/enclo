@@ -272,6 +272,10 @@ fn handle(stream: UnixStream, jobs: &Arc<Jobs>) {
             Err(failure) => refuse(&stream, &failure),
         },
         Request::Freeze { timeout_ms } => freeze(&stream, jobs, timeout_ms),
+        Request::Deadline { expires_at_unix } => {
+            jobs.set_deadline(expires_at_unix);
+            let _ = reply(&stream, &ok_reply(&serde_json::json!({})));
+        }
         Request::Thaw {} => refuse(
             &stream,
             &Failure::new(

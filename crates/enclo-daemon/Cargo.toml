@@ -13,7 +13,11 @@ testing = []
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 enclo-api.workspace = true
+enclo-store.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
 enclo-ctl.workspace = true
 enclo-tar.workspace = true
 libc.workspace = true

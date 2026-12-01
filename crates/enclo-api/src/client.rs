@@ -175,12 +175,10 @@ impl Client {
         no_content(self.send("POST", "/v1/node/exit", Body::None)?)
     }
 
-    pub fn create(&self, request: &CreateSandbox, wait: bool) -> Result<Sandbox> {
-        let target = if wait {
-            "/v1/sandboxes".to_owned()
-        } else {
-            "/v1/sandboxes?wait=false".to_owned()
-        };
+    /// Creates a sandbox. With `start` it is booted, and with `wait` too the
+    /// call returns once it runs.
+    pub fn create(&self, request: &CreateSandbox, wait: bool, start: bool) -> Result<Sandbox> {
+        let target = format!("/v1/sandboxes?wait={wait}&start={start}");
         self.json("POST", &target, request)
     }
 
