@@ -167,6 +167,7 @@ name = "enclo-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "enclo-api",
  "enclo-ctl",
  "enclo-daemon",
  "enclo-mcp",
@@ -207,6 +208,7 @@ name = "enclo-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "enclo-api",
  "enclo-ctl",
  "enclo-daemon",
  "enclo-tar",

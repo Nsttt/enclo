@@ -48,22 +48,17 @@ pub const DEFAULT_TTL_SECS: u64 = 24 * 60 * 60;
 /// It is fixed at creation, since prune goes by it.
 pub const MADE_BY: &str = "made-by";
 
-/// A sandbox by id or name.
+/// A sandbox by id or name, with the store's words for one that is not
+/// there. `current` is the client's, and means nothing here.
 pub fn resolve(d: &Daemon, text: &str) -> Result<SandboxId> {
-    let missing = || {
-        coded(
-            Code::NotFound,
-            format!("sandbox {text} does not exist. `enclo ls` lists the ones that do"),
-        )
-    };
-    if let Ok(id) = SandboxId::parse(text) {
-        if !d.home.sandbox(&id).meta().is_file() {
-            return Err(missing());
-        }
-        return Ok(id);
+    if text == store::CURRENT {
+        return Err(coded(
+            Code::InvalidArgument,
+            "`current` is a word of the command line, which resolves it before it asks. Name a \
+             sandbox by its id or its name",
+        ));
     }
-    let name = Name::parse(text).map_err(|e| coded(Code::InvalidArgument, format!("{e:#}")))?;
-    store::named(&d.home, &name)?.ok_or_else(missing)
+    store::resolve(&d.home, text)
 }
 
 /// A duration of the API, `0` meaning none.

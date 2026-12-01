@@ -36,6 +36,8 @@
 //! - [`capacity`] admits a boot against the host's budgets.
 //! - [`images`] and [`policy`] say which root images and network policies
 //!   a create may name.
+//! - [`views`] turns the API's bodies back into the types above, for the
+//!   clients.
 //!
 //! What it leaves out: confinement of the shim, and every transport but the
 //! per-user socket.
@@ -62,6 +64,7 @@ pub mod service;
 pub mod store;
 pub mod transfer;
 pub mod units;
+pub mod views;
 pub mod vm;
 
 pub use enclo_api::error;

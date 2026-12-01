@@ -10,7 +10,8 @@
 //!    next is this client's own version and adopts the running sandboxes.
 //! 3. When nothing answers, the client takes `run/enclod.lock`, asks again
 //!    in case another client started one meanwhile, and otherwise starts
-//!    `<program> daemon` in a session of its own, with its output appended
+//!    `<program> daemon --home <home>` in a session of its own, with its
+//!    output appended
 //!    to `log/enclod.log`, and waits for it to answer. Two clients that race
 //!    get one daemon.
 //!
@@ -97,15 +98,31 @@ pub fn running(home: &Path) -> Result<Option<Client>> {
 /// Whether a daemon of this version or a newer one answers. An older one is
 /// asked to exit first, and then this is false.
 fn answers(client: &Client) -> Result<bool> {
-    if client.open()?.is_none() {
-        return Ok(false);
-    }
-    let node = client.node().with_context(|| {
-        format!(
-            "a process listens on {} and does not answer as the enclo daemon",
-            client.socket().display()
-        )
-    })?;
+    // A daemon that was just killed can still take a connection for a
+    // moment as it dies, and then drop it. That is a daemon that is gone,
+    // and a few looks tell it from one that is there.
+    let mut looks = 0;
+    let node = loop {
+        if client.open()?.is_none() {
+            return Ok(false);
+        }
+        match client.node() {
+            Ok(node) => break node,
+            Err(err) if is_transport(&err) && looks < 20 => {
+                looks += 1;
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) if is_transport(&err) => return Ok(false),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "a process listens on {} and does not answer as the enclo daemon",
+                        client.socket().display()
+                    )
+                });
+            }
+        }
+    };
     if !is_older(&node.version, version()) {
         return Ok(true);
     }
@@ -130,6 +147,12 @@ fn answers(client: &Client) -> Result<bool> {
         thread::sleep(Duration::from_millis(20));
     }
     Ok(false)
+}
+
+/// Whether an error is the connection failing, and not an answer.
+fn is_transport(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<io::Error>().is_some())
 }
 
 /// Whether version `a` is older than `b`, comparing numbers. A version that
@@ -201,8 +224,11 @@ fn start(home: &Path, program: &Path, client: &Client) -> Result<()> {
         .open(&log_path)
         .with_context(|| format!("opening {}", log_path.display()))?;
     let mut command = Command::new(program);
+    // The home is on the command line, so `ps` says whose daemon it is.
     command
         .arg("daemon")
+        .arg("--home")
+        .arg(home)
         .env("ENCLO_HOME", home)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)

@@ -159,6 +159,12 @@ impl Landing {
     }
 }
 
+/// Checks that a pull of `path` can land at `dest`, before anything is
+/// asked of the sandbox.
+pub fn check_landing(path: &str, dest: &Path) -> Result<()> {
+    Landing::new(path, dest).map(drop)
+}
+
 /// Copies `path` from the sandbox to `dest` on the host: [`TarOut`] and
 /// [`unpack`] in one process.
 pub fn pull(

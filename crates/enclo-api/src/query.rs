@@ -64,6 +64,9 @@ pub struct OutputQuery {
     /// leave out the middle, and ask next from the end. By default the
     /// first `max_bytes` are returned, and `next` is just past them.
     pub ends: Option<bool>,
+    /// Hold the request until the process ends or `wait_ms` passes, not
+    /// only until there is new output.
+    pub until_exit: Option<bool>,
 }
 
 /// `GET`, `PUT` and `DELETE .../files`.

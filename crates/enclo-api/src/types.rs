@@ -572,6 +572,8 @@ pub struct FileWritten {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TarSummary {
     pub path: String,
+    /// The exec that carried the stream in the sandbox.
+    pub exec: u64,
     pub files: u64,
     pub dirs: u64,
     pub links: u64,

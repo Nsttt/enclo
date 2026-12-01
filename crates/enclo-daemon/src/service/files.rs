@@ -46,13 +46,29 @@ struct Transferred {
 }
 
 impl Transferred {
-    /// Why it failed, in a few words, for an error.
+    /// Why it failed, in a few words, for an error. The words the MCP
+    /// tools used when they ran the transfer themselves.
     fn why(&self) -> String {
         let said = self.stderr.trim();
-        match (&self.result.error, said.is_empty()) {
-            (Some(error), _) => error.clone(),
-            (None, false) => said.to_owned(),
-            (None, true) => format!("exit code {}", self.result.exit_code),
+        let said = if said.is_empty() {
+            String::new()
+        } else {
+            format!(", and the sandbox said: {said}")
+        };
+        match self.result.status {
+            Status::Exited => format!("exit code {}{said}", self.result.exit_code),
+            Status::Signaled => {
+                format!("killed by signal {}{said}", self.result.signal.unwrap_or(0))
+            }
+            Status::TimedOut => format!("it timed out{said}"),
+            Status::SandboxStopped => {
+                format!("the sandbox shut itself down or restarted in the middle of it{said}")
+            }
+            Status::Failed | Status::NotRun => self
+                .result
+                .error
+                .clone()
+                .unwrap_or_else(|| "enclo could not run it".to_owned()),
         }
     }
 }
@@ -300,7 +316,7 @@ pub fn tar_in(d: &Daemon, id: &SandboxId, dest: &str, source: &mut dyn Read) -> 
     let dist = Dist::find(&d.home)?;
     let reserved = super::sandboxes::admit(d, id)?;
     let mut booted = false;
-    let (_, told) = push::tar_in(
+    let (exec, told) = push::tar_in(
         &d.home,
         &dist,
         id,
@@ -314,6 +330,7 @@ pub fn tar_in(d: &Daemon, id: &SandboxId, dest: &str, source: &mut dyn Read) -> 
     }
     Ok(TarSummary {
         path: dest.to_owned(),
+        exec,
         files: told.files,
         dirs: told.dirs,
         links: told.links,

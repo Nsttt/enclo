@@ -59,7 +59,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::tools::{self, Backend, Local, Tools};
+use crate::api::Api;
+use crate::tools::{self, Backend, Tools};
 
 /// The protocol revisions this server speaks, newest first. They differ in
 /// parts it does not have, so one implementation serves all three.
@@ -814,7 +815,14 @@ pub fn run(args: &[String]) -> ExitCode {
              harness: `enclo setup` registers it, and `enclo mcp --help` says more."
         );
     }
-    let server = Arc::new(Server::new(Local, tools::RUN_WAIT));
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(err) => {
+            eprintln!("enclo mcp: cannot find its own program, to start the daemon: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let server = Arc::new(Server::new(Api::new(program), tools::RUN_WAIT));
     match serve(server, io::stdin().lock(), output) {
         Ok(()) => ExitCode::SUCCESS,
         // The client went away without closing stdin first. Not an error.

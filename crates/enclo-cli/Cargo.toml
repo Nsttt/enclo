@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+enclo-api.workspace = true
 enclo-ctl.workspace = true
 enclo-daemon.workspace = true
 enclo-mcp.workspace = true

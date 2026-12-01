@@ -70,6 +70,7 @@ stop_everything() {
         [ -d "$home/sandboxes" ] || continue
         ENCLO_HOME=$home "$built" stop --all --grace 0 >/dev/null 2>&1
     done
+    stop_daemons
     pkill -KILL -f "$tmp/" 2>/dev/null
 }
 cleanup() {
@@ -195,6 +196,30 @@ wait_for_file() {
     return 1
 }
 
+# The pid of the daemon of a home, from its command line.
+daemon_of() {
+    pgrep -f "enclo daemon --home $1\$" | head -1
+}
+# Waits up to $2 seconds for the daemon of home $1 to be gone.
+daemon_gone_within() {
+    local tries=$(($2 * 10))
+    while [ -n "$(daemon_of "$1")" ] && [ "$tries" -gt 0 ]; do
+        sleep 0.1
+        tries=$((tries - 1))
+    done
+    [ -z "$(daemon_of "$1")" ]
+}
+# Asks every daemon of a home under the temporary directory to exit, and
+# waits for them.
+stop_daemons() {
+    pkill -TERM -f "enclo daemon --home $tmp/" 2>/dev/null
+    local tries=100
+    while pgrep -f "enclo daemon --home $tmp/" >/dev/null && [ "$tries" -gt 0 ]; do
+        sleep 0.1
+        tries=$((tries - 1))
+    done
+}
+
 e2fsck=
 for candidate in /opt/homebrew/opt/e2fsprogs/sbin/e2fsck /usr/local/opt/e2fsprogs/sbin/e2fsck; do
     if [ -x "$candidate" ]; then
@@ -299,6 +324,81 @@ same "doctor leaves no sandbox behind" "$("$enclo" ls --json)" "[]"
 run env ENCLO_HOME="$tmp/empty" "$enclo" doctor
 same "doctor fails without an install" "$status" 1
 holds "and names the fix" "$out" '^FAIL +runtime files: .*make install'
+
+echo "==> the daemon"
+# Every command but doctor went through the daemon of this home, which the
+# first of them started.
+daemon=$(daemon_of "$ENCLO_HOME")
+check "a command started a daemon for this home" test -n "$daemon"
+same "its socket is private to this user" "$(mode_of "$ENCLO_HOME/run/enclod.sock")" 600
+run "$enclo" status
+holds "status names the daemon, its version and its pid" "$out" \
+    "^daemon +[0-9]+\.[0-9]+\.[0-9]+, pid $daemon,"
+run "$enclo" node --json
+holds "node reports the one disk size" "$out" '"sandbox_disk_mib":65536'
+quiet=$tmp/quiet
+run env ENCLO_HOME="$quiet" "$enclo" status
+holds "status says when no daemon runs" "$out" 'daemon +not running'
+check "and starts none" test -z "$(daemon_of "$quiet")"
+race=$tmp/race
+for n in 1 2 3 4 5 6; do
+    ENCLO_HOME=$race "$enclo" ls --json >"$tmp/race.$n" 2>&1 &
+done
+wait
+same "six clients that start at once get one daemon" \
+    "$(pgrep -f "enclo daemon --home $race\$" | wc -l | tr -d ' ')" 1
+same "and an answer each" "$(cat "$tmp"/race.* | grep -cx '\[\]')" 6
+run env ENCLO_HOME="$quiet" ENCLO_DAEMON_IDLE_EXIT_SECS=1 "$enclo" ls --json
+check "a daemon with nothing to do starts" test -n "$(daemon_of "$quiet")"
+daemon_gone_within "$quiet" 15
+same "and exits by itself once it has been idle" "$?" 0
+check "and removes its socket" test ! -e "$quiet/run/enclod.sock"
+
+"$enclo" new --name keeper >/dev/null
+"$enclo" exec keeper 'echo started; sleep 4; echo finished' >"$tmp/keep.out" 2>"$tmp/keep.err" &
+keeping=$!
+started "$tmp/keep.out" started
+same "no enclo process holds a listening TCP socket" \
+    "$(lsof -nP -a -c enclo -iTCP -sTCP:LISTEN 2>/dev/null)" ""
+kill -KILL "$daemon"
+wait "$keeping"
+same "killing the daemon does not interrupt a running command" \
+    "$?$(tail -1 "$tmp/keep.out")" 0finished
+holds "the command's client started a new daemon" "$(cat "$tmp/keep.err")" 'the daemon went away'
+second=$(daemon_of "$ENCLO_HOME")
+check "which is a new process" test -n "$second" -a "$second" != "$daemon"
+holds "and finds the sandbox still running" "$("$enclo" ls)" ' keeper +running'
+
+# A daemon older than the client is asked to exit, and the client starts its
+# own version, which adopts what runs.
+kill -TERM "$second"
+daemon_gone_within "$ENCLO_HOME" 10
+ENCLO_DAEMON_REPORT_VERSION=0.0.1 "$enclo" daemon --home "$ENCLO_HOME" >>"$tmp/old-daemon.log" 2>&1 &
+tries=100
+until "$enclo" status 2>/dev/null | grep -q '^daemon  *0\.0\.1,' || [ "$tries" -eq 0 ]; do
+    sleep 0.1
+    tries=$((tries - 1))
+done
+old=$(daemon_of "$ENCLO_HOME")
+run "$enclo" ls
+holds "a client finds the older daemon and says so" "$err" 'older than this enclo'
+third=$(daemon_of "$ENCLO_HOME")
+check "and replaces it" test -n "$third" -a "$third" != "$old"
+holds "with its own version" "$("$enclo" status)" "^daemon +$("$enclo" version | cut -d' ' -f2),"
+holds "which adopts the sandbox that runs" "$out" ' keeper +running'
+"$enclo" rm --force keeper >/dev/null
+
+# A sandbox whose time to live runs out stops by itself, daemon or no
+# daemon, and the next daemon removes it.
+brief=$("$enclo" new --ttl 3)
+"$enclo" exec "$brief" true
+kill -KILL "$(daemon_of "$ENCLO_HOME")"
+stopped_within 20 "$brief"
+same "a sandbox past its time to live stops with no daemon running" \
+    "$?$(ending_of "$brief" | cut -d' ' -f1)" 0expired
+"$enclo" ls >/dev/null
+check "and the next daemon removes it" test ! -e "$sandboxes/$brief"
+stop_daemons
 
 echo "==> new"
 run "$enclo" new
@@ -1301,6 +1401,9 @@ SPEC
         run $small exec "$sid" "cat /root/before"
         same "with space freed the sandbox runs again, its files intact" "$out$status" before0
         run $small stop --all --grace 0
+        # The daemon of that home runs from the volume too.
+        pkill -TERM -f "enclo daemon --home $vol/home\$"
+        daemon_gone_within "$vol/home" 10
         same "every VM on the volume is stopped before it goes" "$status$(pgrep -f "$vol/" || true)" 0
         hdiutil detach -quiet -force "$vol" >/dev/null 2>&1 && mounted=
     else
@@ -1553,6 +1656,7 @@ for home in "$ENCLO_HOME" "$open" "$long" "$tmp/vol/home" "$shared"; do
     [ -d "$home/sandboxes" ] || continue
     ENCLO_HOME=$home "$built" stop --all --grace 0 >/dev/null 2>&1
 done
+stop_daemons
 sleep 0.5
 same "no process names the temporary directory" "$(pgrep -fl "$tmp/")" ""
 

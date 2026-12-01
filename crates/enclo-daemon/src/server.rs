@@ -253,7 +253,7 @@ pub fn node_report(d: &Daemon) -> anyhow::Result<Node> {
     });
     let free = crate::files::free_bytes(d.home.root()).unwrap_or(0);
     Ok(Node {
-        version: service::VERSION.to_owned(),
+        version: service::reported_version(),
         api: enclo_api::API.to_owned(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
@@ -497,7 +497,8 @@ async fn output(
     let q = query(q)?;
     let output = blocking(&d, move |d| {
         let id = sandboxes::resolve(d, &id)?;
-        execs::output(d, &id, number, &q, false)
+        let until_exit = q.until_exit.unwrap_or(false);
+        execs::output(d, &id, number, &q, until_exit)
     })
     .await?;
     Ok(json(StatusCode::OK, output))

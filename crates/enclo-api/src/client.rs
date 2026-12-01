@@ -127,24 +127,22 @@ impl Client {
             256 * 1024,
             stream.try_clone()?,
         ));
-        let wrote = write(&mut chunked);
-        let finished = match wrote {
-            Ok(()) => chunked.finish().map(drop).map_err(anyhow::Error::from),
-            Err(err) => {
-                // The daemon must not take a cut stream for a whole one, so
-                // the connection is closed without the last chunk.
+        let wrote = write(&mut chunked)
+            .and_then(|()| chunked.finish().map(drop).map_err(anyhow::Error::from));
+        if let Err(err) = wrote {
+            if !is_peer_gone(&err) {
+                // This side failed. The daemon must not take a cut stream
+                // for a whole one, so the connection is closed without the
+                // last chunk.
                 let _ = stream.shutdown(std::net::Shutdown::Write);
                 return Err(err);
             }
-        };
-        // A daemon that refused the request early may have closed its end
-        // while this wrote. Its answer is still worth reading.
-        let response = Response::read(BufReader::new(stream));
-        match (finished, response) {
-            (_, Ok(response)) => Ok(response),
-            (Err(err), Err(_)) => Err(err),
-            (Ok(()), Err(err)) => Err(err).with_context(|| format!("{method} {target}")),
+            // The daemon closed its end while this wrote, which it does
+            // when it refused the request or the sandbox's side failed. Its
+            // answer says why.
+            return Response::read(BufReader::new(stream)).map_err(|_| err);
         }
+        Response::read(BufReader::new(stream)).with_context(|| format!("{method} {target}"))
     }
 
     /// Sends a request and reads its JSON reply, or the error in it.
@@ -275,8 +273,10 @@ impl Client {
                 params.push(format!("{name}={value}"));
             }
         }
-        if let Some(ends) = query.ends {
-            params.push(format!("ends={ends}"));
+        for (name, value) in [("ends", query.ends), ("until_exit", query.until_exit)] {
+            if let Some(value) = value {
+                params.push(format!("{name}={value}"));
+            }
         }
         self.call(
             "GET",
@@ -386,6 +386,18 @@ impl Client {
         let bytes = response.bytes(MAX_JSON)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+/// Whether a write failed because the daemon closed the connection.
+fn is_peer_gone(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        })
+    })
 }
 
 /// The JSON of a success, or the error of a failure.

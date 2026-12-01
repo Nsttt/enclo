@@ -41,6 +41,16 @@ use crate::policy;
 
 /// The version of this daemon, which every client reads.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version the daemon reports. `ENCLO_DAEMON_REPORT_VERSION` changes
+/// it, and is for the end-to-end test of the handoff to a newer client,
+/// which needs an older daemon than the build it tests.
+pub fn reported_version() -> String {
+    std::env::var("ENCLO_DAEMON_REPORT_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| VERSION.to_owned())
+}
+
 /// How long a daemon with nothing to do stays up, by default.
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
 /// The variable that changes it, in seconds.

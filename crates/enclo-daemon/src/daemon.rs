@@ -151,6 +151,9 @@ impl axum::serve::Listener for PeerChecked {
                         "enclod: refused a connection from user {}, not this daemon's",
                         cred.uid()
                     ),
+                    // A client that only looked whether the daemon is there
+                    // has hung up already, and there is nothing to refuse.
+                    Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
                     Err(e) => eprintln!("enclod: refused a connection whose peer is unknown: {e}"),
                 },
                 Err(e) => {

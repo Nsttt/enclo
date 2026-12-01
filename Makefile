@@ -58,10 +58,12 @@ install: guest shim cli
 # and the dist. Whatever else is in the bin directory stays, and so does the
 # directory unless that leaves it empty. Sandboxes that are up are stopped
 # first, while the command that stops them is still there: a VM keeps
-# running from the files it was started with.
+# running from the files it was started with. Then the daemon of the home,
+# which that started if none ran, is asked to exit.
 uninstall:
 	$(check_home)
 	@if [ -x "$(ENCLO_HOME)/bin/enclo" ]; then ENCLO_HOME="$(ENCLO_HOME)" "$(ENCLO_HOME)/bin/enclo" stop --all || true; fi
+	@pkill -TERM -f "enclo daemon --home $(ENCLO_HOME)$$" || true
 	rm -f "$(ENCLO_HOME)/bin/enclo" "$(ENCLO_HOME)/bin/enclo.new"
 	@if [ -d "$(ENCLO_HOME)/bin" ]; then rmdir "$(ENCLO_HOME)/bin" 2>/dev/null || echo "$(ENCLO_HOME)/bin holds other things and was kept."; fi
 	rm -rf "$(ENCLO_HOME)/dist"

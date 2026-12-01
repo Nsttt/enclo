@@ -529,7 +529,7 @@ fn network_block() -> Value {
 
 /// The boot spec of a sandbox, as `enclo-shim serve` reads it.
 pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs: u64) -> Value {
-    json!({
+    let mut spec = json!({
         "vcpus": meta.cpus,
         "memory_mib": meta.memory_mib,
         "system_image": dist.system_image,
@@ -544,13 +544,18 @@ pub fn spec_of(dist: &Dist, paths: &SandboxPaths, meta: &Meta, idle_timeout_secs
             "lock_file": paths.lock(),
             "used_file": paths.used(),
             "idle_timeout_secs": idle_timeout_secs,
-            "expires_at_unix": expires_at(paths),
             "max_execs": 32,
             "keep_execs": exec::KEEP_EXECS,
             "kill_grace_ms": 5000,
             "min_free_bytes": exec::MIN_FREE_BYTES,
         },
-    })
+    });
+    // Only when there is one, so a shim from before deadlines still boots
+    // a sandbox that has none.
+    if let Some(at) = expires_at(paths) {
+        spec["serve"]["expires_at_unix"] = json!(at);
+    }
+    spec
 }
 
 /// The deadline in the sandbox's `expires` file, if it has one.

@@ -496,6 +496,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "until_exit",
+            "in": "query",
+            "description": "Hold the request until the process ends or `wait_ms` passes, not\nonly until there is new output.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -2258,6 +2267,7 @@
         "description": "What a tar stream into a sandbox, or out of it, carried.",
         "required": [
           "path",
+          "exec",
           "files",
           "dirs",
           "links",
@@ -2273,6 +2283,12 @@
           "dirs": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "exec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The exec that carried the stream in the sandbox.",
             "minimum": 0
           },
           "files": {
