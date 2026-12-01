@@ -8,18 +8,20 @@
 # rustfmt, and checks that the release builds, is signed, and verifies.
 #
 # The release job signs with the release key, which is the Actions secret
-# ENCLO_RELEASE_SIGNING_KEY. It runs for a tag v*, by hand, and on pushes to
-# the branch that is building milestones 1 and 2, and uploads the tarball as
-# an artifact. It never publishes a release: that is a person's step,
-# described in docs/releasing.md.
+# ENCLO_RELEASE_SIGNING_KEY, and uploads the tarball as an artifact. It
+# never publishes a release: that is a person's step, described in
+# docs/releasing.md.
+#
+# Actions minutes on this account are paid for, so the workflow runs only
+# when someone starts it (`gh workflow run ci --ref <branch>`) and for a
+# release tag, and not on every push or pull request. Day to day, make test,
+# clippy and make e2e run on the developer's own machines.
 
 name: ci
 
 on:
   push:
-    branches: [main, feat/deploy]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
@@ -110,8 +112,7 @@ jobs:
     needs: macos
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/feat/deploy')
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

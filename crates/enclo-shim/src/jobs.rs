@@ -968,13 +968,16 @@ impl Jobs {
                 Err(_) => thread::sleep(Duration::from_secs(1)),
             }
         }
-        job.finish(record);
+        // The job leaves the running set before its waiters hear it ended,
+        // so a client that starts the next command at once has its slot.
+        // Anyone who looks the job up in between finds the result file.
         {
             let mut inner = self.lock();
             inner.jobs.remove(&job.exec);
             inner.last_activity = (self.clock)();
             self.changed.notify_all();
         }
+        job.finish(record);
         self.touch_used();
         self.prune();
     }

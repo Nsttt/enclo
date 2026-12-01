@@ -1426,7 +1426,10 @@ fn shut_down(
     write_state(VmPhase::Stopping, None);
     let mut problems = Vec::new();
     let mut bye = None;
-    let link_up = !mux.ended();
+    // A VM process that died took the agent with it. Its link may not have
+    // been seen to close yet, and a power-off sent down it would mark the
+    // commands it ended as ended by a shutdown, which nobody asked for.
+    let link_up = !mux.ended() && end.reason != Reason::VmDied;
     if link_up {
         // A frozen disk cannot be unmounted. The agent thaws first too,
         // and this one is for the holder's sake: it learns the freeze is
@@ -2388,7 +2391,16 @@ mod tests {
             assert_eq!(status["ok"], true);
             assert_eq!(status["state"], "running");
             assert_eq!(status["sandbox"], "sb_k3m9x2pq");
-            let state: VmState = state::read_json(&run(&dir).join(files::VM_STATE)).unwrap();
+            // vm.json is written just after the state changes, so a slow
+            // host can answer `running` before the file says so.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let state = loop {
+                let state: VmState = state::read_json(&run(&dir).join(files::VM_STATE)).unwrap();
+                if state.state == VmPhase::Running || Instant::now() >= deadline {
+                    break state;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
             assert_eq!(state.state, VmPhase::Running);
             assert_eq!(state.vm_pid, Some(pid_in(&dir) as u32));
 
