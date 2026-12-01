@@ -14,6 +14,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use enclo_net::{Floor, Policy};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -35,7 +36,8 @@ pub struct Spec {
     pub run_dir: PathBuf,
     #[serde(default = "default_hostname")]
     pub hostname: String,
-    /// Absent means the guest gets no network device.
+    /// Absent, or a network whose policy is `none`, means the guest gets no
+    /// network device.
     pub network: Option<NetworkSpec>,
     /// Commands to run in order once the guest is ready.
     #[serde(default)]
@@ -115,21 +117,59 @@ pub struct NetworkSpec {
     pub prefix_len: u8,
     /// The shim's address inside that range: the guest's gateway and resolver.
     pub gateway: Ipv4Addr,
-    /// Resolvers the shim forwards the guest's DNS queries to.
+    /// Resolvers the shim forwards the guest's DNS queries to. Absent means
+    /// the fixed public ones.
+    #[serde(default = "default_dns_upstream")]
     pub dns_upstream: Vec<Ipv4Addr>,
-    /// `public` keeps the guest off loopback and private ranges. `open`
-    /// allows them, which the throughput benchmark needs to reach a server
-    /// on the host.
-    #[serde(default)]
-    pub egress: EgressSpec,
+    /// Whether the system's resolvers are asked when none of
+    /// `dns_upstream` answers. On by default, for a per-user daemon on a
+    /// network that blocks outside resolvers.
+    #[serde(default = "default_dns_fallback")]
+    pub dns_fallback: bool,
+    /// `none`, `public` or `open`. `public` keeps the guest off loopback and
+    /// private ranges, `open` allows the private ranges the floor allows,
+    /// and `none` gives the guest no network device. Whoever writes the spec
+    /// has already decided the sandbox may have it: see `Policy::admit`.
+    /// Specs from before the three policies call it `egress`.
+    #[serde(default, alias = "egress", with = "policy_name")]
+    pub policy: Policy,
+    /// Ranges no destination may be in, whatever the policy: `host`, an
+    /// address, or an address with a prefix length. Absent means the
+    /// default floor, `host` and the metadata range. Checked when the spec
+    /// is read.
+    pub floor: Option<Vec<String>>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EgressSpec {
-    #[default]
-    Public,
-    Open,
+impl NetworkSpec {
+    /// The floor the spec names, or the default one.
+    pub fn floor(&self) -> Result<Floor> {
+        match &self.floor {
+            None => Ok(Floor::default()),
+            Some(entries) => {
+                Floor::parse(entries).map_err(|why| anyhow::anyhow!("network.floor: {why}"))
+            }
+        }
+    }
+}
+
+fn default_dns_upstream() -> Vec<Ipv4Addr> {
+    enclo_net::dns::DEFAULT_UPSTREAMS.to_vec()
+}
+
+fn default_dns_fallback() -> bool {
+    true
+}
+
+/// A [`Policy`] in the spec, by its name.
+mod policy_name {
+    use enclo_net::Policy;
+    use serde::{Deserialize, Deserializer, de::Error};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Policy, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +258,10 @@ impl Spec {
         }
 
         spec.validate()?;
+        // The device is the network: without one there is nothing to stop.
+        if spec.network.as_ref().map(|net| net.policy) == Some(Policy::None) {
+            spec.network = None;
+        }
         Ok(spec)
     }
 
@@ -265,6 +309,7 @@ impl Spec {
             if net.dns_upstream.is_empty() {
                 bail!("network.dns_upstream needs at least one resolver");
             }
+            net.floor()?;
         }
         Ok(())
     }
@@ -354,15 +399,72 @@ mod tests {
     }
 
     #[test]
-    fn network_defaults_to_public_egress() {
+    fn network_defaults_to_the_public_policy_and_the_default_floor() {
         let spec = Fixture::new("egress", &network(GOOD_NETWORK))
             .load()
             .unwrap();
-        assert!(matches!(spec.network.unwrap().egress, EgressSpec::Public));
+        let net = spec.network.unwrap();
+        assert_eq!(net.policy, Policy::Public);
+        assert_eq!(net.floor().unwrap(), Floor::default());
+        assert!(net.dns_fallback);
 
+        let open = format!(r#"{GOOD_NETWORK}, "policy": "open""#);
+        let spec = Fixture::new("policy-open", &network(&open)).load().unwrap();
+        assert_eq!(spec.network.unwrap().policy, Policy::Open);
+    }
+
+    #[test]
+    fn a_spec_from_before_the_policies_still_says_egress() {
         let open = format!(r#"{GOOD_NETWORK}, "egress": "open""#);
         let spec = Fixture::new("egress-open", &network(&open)).load().unwrap();
-        assert!(matches!(spec.network.unwrap().egress, EgressSpec::Open));
+        assert_eq!(spec.network.unwrap().policy, Policy::Open);
+    }
+
+    #[test]
+    fn the_policy_none_means_no_network_device() {
+        let none = format!(r#"{GOOD_NETWORK}, "policy": "none""#);
+        let spec = Fixture::new("policy-none", &network(&none)).load().unwrap();
+        assert!(spec.network.is_none());
+        let err = Fixture::new(
+            "policy-bad",
+            &network(&format!(r#"{GOOD_NETWORK}, "policy": "private""#)),
+        )
+        .load()
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("none, public and open"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_network_needs_only_its_addresses() {
+        let fields = r#""address": "10.60.0.2", "prefix_len": 24, "gateway": "10.60.0.1""#;
+        let net = Fixture::new("minimal", &network(fields))
+            .load()
+            .unwrap()
+            .network
+            .unwrap();
+        assert_eq!(net.dns_upstream, enclo_net::dns::DEFAULT_UPSTREAMS.to_vec());
+    }
+
+    #[test]
+    fn a_floor_is_checked_when_the_spec_is_read() {
+        let floor = format!(r#"{GOOD_NETWORK}, "floor": ["host", "10.50.0.0/16"]"#);
+        let net = Fixture::new("floor", &network(&floor))
+            .load()
+            .unwrap()
+            .network
+            .unwrap();
+        assert_eq!(
+            net.floor().unwrap(),
+            Floor::parse(&["host", "10.50.0.0/16"]).unwrap()
+        );
+        let bad = format!(r#"{GOOD_NETWORK}, "floor": ["10.50.0.0/40"]"#);
+        let err = Fixture::new("floor-bad", &network(&bad))
+            .load()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("network.floor"), "{err:#}");
     }
 
     #[test]

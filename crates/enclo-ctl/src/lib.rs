@@ -703,6 +703,12 @@ pub struct NetCounters {
     pub dns_queries: u64,
     pub dns_answers: u64,
     pub dns_dropped: u64,
+    /// Answers that pointed into a refused range and became `NXDOMAIN`.
+    #[serde(default)]
+    pub dns_refused: u64,
+    /// Answers that came from the system's resolvers, the fallback.
+    #[serde(default)]
+    pub dns_system: u64,
 }
 
 /// `last.json`: how the last VM ended.
