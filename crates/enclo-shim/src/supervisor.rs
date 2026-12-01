@@ -2492,7 +2492,8 @@ mod tests {
                     .contains("did not finish powering off"),
                 "{down}"
             );
-            served.ended();
+            // Only that it ended matters here, not its status.
+            let _ = served.ended();
             assert!(served.last().forced);
             assert!(!exists(pid_in(&dir)));
         }
@@ -2512,7 +2513,7 @@ mod tests {
             assert_eq!(event["result"]["exit_code"], 125);
             assert_eq!(event["result"]["error_code"], "unavailable");
             assert_eq!(event["result"]["ended_by"], Value::Null);
-            served.ended();
+            let _ = served.ended();
             let last = served.last();
             assert_eq!(last.reason, Reason::VmDied);
             assert!(!last.clean);
@@ -2526,7 +2527,7 @@ mod tests {
             let mut served = start(&dir, UNTIL_STOPPED, Some(AgentOptions::default()));
             served.serving();
             fs::write(dir.join("stop"), b"").unwrap();
-            served.ended();
+            let _ = served.ended();
             assert_eq!(served.last().reason, Reason::Guest);
         }
 
@@ -2576,7 +2577,7 @@ mod tests {
             let mut served = start(&dir, UNTIL_STOPPED, Some(stops_vm(&dir)));
             served.serving();
             let started = Instant::now();
-            served.ended();
+            let _ = served.ended();
             assert!(started.elapsed() >= Duration::from_millis(900));
             assert_eq!(served.last().reason, Reason::Idle);
             drop(served);
