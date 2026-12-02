@@ -173,26 +173,21 @@ is the supervisor's work.
 
 ### VMM configuration
 
-With the 1.19 release API, the boot looks like this. The VM process makes
-every call.
+With libkrun 2's object API, the boot looks like this. The VM process makes
+every call. D42 in the [decision log](09-decisions.md) records the move
+from the 1.19 release.
 
 | Call | Purpose |
 | --- | --- |
-| Create a context and set the VM's size | vCPUs and RAM from the spec |
-| Add a disk, three times | System image, root image, writable disk. Always as raw images |
-| Set the root disk to remount | Makes the VMM's init switch to the system image before it runs anything |
-| Set the program to run | Names the agent as the program to run, with `KRUN_INIT_PID1=1` in its environment |
-| Add a network device on a Unix stream socket | virtio-net backed by a socket pair into the supervisor's stack, with no offload features. This also disables TSI |
-| Turn off the implicit vsock device, add one, and map a port | A vsock device with no socket hijacking, one port mapped to `agent.sock` |
-| Set the console output | Guest console. Milestone 0 points it at `console.log`. The design points it at the supervisor's pipe |
-| Start the VM | Enters the guest and never returns. Ends the process when the guest stops |
+| Set up logging | libkrun's own messages go to stderr, at the level `ENCLO_KRUN_LOG` asks for, and its environment variables are ignored |
+| Load the kernel payload from libkrunfw | The guest kernel, Linux 7.3, from libkrunfw 6 |
+| Append to the kernel command line | `root=/dev/vda rootfstype=erofs ro init=/enclo-agent`: the kernel mounts the system image and starts the agent as PID 1 |
+| Make a device manager and add devices to it | A console first, so it is `hvc0`, writing to the supervisor's pipe. Three block devices, always raw: system image, root image, writable disk. A network device on a Unix stream socket into the supervisor's stack, with no offload features. A vsock device with no TSI, one port mapped to `agent.sock` |
+| Build the VM from a builder | vCPUs and RAM from the spec, the payload and the devices |
+| Run it | Enters the guest and never returns. Ends the process when the guest stops |
 
-The call that returns a shutdown eventfd is not in this list. The VMM
-creates that eventfd only on macOS arm64, and its header marks it as a
-feature of the EFI variant. On Linux the 1.19.4 build returns an error, and
-the 1.19.8 build does not have the function at all, so a shim that named it
-would not link. A clean stop
-goes through the agent instead, which works the same everywhere.
+libkrun 2 can stop a guest itself only on macOS arm64. A clean stop goes
+through the agent instead, which works the same everywhere.
 
 Before any of these calls, `enclo-vmm` checks three things that the VMM
 handles badly. On Linux it opens `/dev/kvm`, because the VMM aborts the
@@ -201,10 +196,10 @@ MiB. The VMM puts its devices at 3328 MiB and places guest memory after the
 kernel image, so the top of a size just under that address lands on the
 devices, no device answers, and the guest restarts before it prints a line.
 With the VMM at 1.19.8 and the guest kernel library at 5.6.4, 3289 MiB
-boots, 3290 to 3328 do not, and 3329 does. It also refuses init arguments
-and environment that would not fit the kernel command line, which is more
-than 16 of either or more than 1024 bytes together. D22 in the
-[decision log](09-decisions.md) has the reasons.
+boots, 3290 to 3328 do not, and 3329 does. libkrun 2 has not been measured
+again, so the range stays. It also refuses an init environment that would
+not fit the kernel command line, which is more than 16 entries or more than
+1024 bytes. D22 in the [decision log](09-decisions.md) has the reasons.
 
 The memory check needs care once one client can use two architectures. A
 request for 3200 MiB passes the check in the local context on an Apple
@@ -226,32 +221,22 @@ links the VMM.
 
 ### Boot path
 
-Milestone 0 proved this path on macOS arm64 and on Linux x86-64. A Linux
-arm64 host boots through it too, so far only in a VM under nested
-virtualization on Apple Silicon. It is not quite the path these documents
-first assumed, because the VMM's own init cannot be skipped in the 1.19
-release without also replacing it.
-
-1. The kernel starts with a virtual virtio-fs root that the VMM creates. It
-   holds one file, the VMM's init, and empty directories to mount on.
-2. That init mounts `/dev`, `/proc` and `/sys`, then mounts `vda` and moves
-   into it as the new root. The device is read-only, and the kernel refuses to
-   mount a read-only device read-write, so the mount options must say `ro`.
-3. It mounts `/dev`, `/proc`, `/sys`, the cgroup filesystem, `/dev/pts` and
-   `/dev/shm` again inside the new root, brings up loopback, and sets the
-   hostname.
-4. Because `KRUN_INIT_PID1=1` is set, it execs the agent in place. The agent
-   is PID 1. Without that variable it would fork the agent and stay as PID 1
-   itself.
+1. The kernel mounts `vda`, the system image, read-only as its root, as the
+   command line says, and mounts `/dev` on it.
+2. It starts `/enclo-agent` as PID 1, with nothing in between. libkrun's own
+   init is not used: it would need a virtio-fs root for itself.
+3. The agent mounts `/proc`, `/sys`, the cgroup filesystem, `/dev/pts` and
+   `/dev/shm`, links `/dev/fd`, and brings up loopback, the work the 1.19
+   release's init did. Then it dials the shim.
 
 The system image must contain the directories `/dev`, `/proc`, `/sys` and
-`/run`, because it is read-only and nothing can create them at boot. The agent
-inherits those mounts, and an environment that holds the VMM's `KRUN_*`
-variables. The agent passes none of it to workloads.
+`/run`, because it is read-only and nothing can create them at boot.
 
-Everything the VMM hands to its init travels on the kernel command line. The
-shim rejects init arguments and environment entries that contain spaces or
-quotes, since the guest kernel would split them.
+The agent's environment travels on the kernel command line, which hands
+any `KEY=VALUE` it does not know to init. The shim rejects entries that
+contain spaces or quotes, since the guest kernel would split them, and init
+gets no arguments: on x86-64 the VMM puts its devices at the end of the
+command line, where arguments would have to go.
 
 ## Guest layout
 

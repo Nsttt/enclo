@@ -77,15 +77,20 @@ process group that `enclo stop` uses on a stuck supervisor, and
 `cp --reflink` of a frozen disk. Linux x86-64 has not run the `enclo`
 command.
 
-Tested with the VMM's 1.19.4, 1.19.7 and 1.19.8 releases, the guest kernel
-library's 5.5.0, 5.6.2 and 5.6.4, erofs-utils 1.7.1, 1.8.6 and 1.9.4, and
-Rust 1.98 to 1.100. The Linux arm64 runs had glibc 2.35 to 2.44. The
+enclo now builds against libkrun 2, from the commit of its main branch
+that `scripts/build-vmm.sh` pins, and libkrunfw 6.0.0, whose guest kernel
+is Linux 7.3.6 (D42). That pair has run `make smoke` and both end-to-end
+suites on macOS arm64. Everything below that names another version ran
+before the move, with the VMM's 1.19.4, 1.19.7 and 1.19.8 releases, the
+guest kernel library's 5.5.0, 5.6.2 and 5.6.4, erofs-utils 1.7.1, 1.8.6
+and 1.9.4, and Rust 1.98 to 1.100. The Linux arm64 runs had glibc 2.35 to 2.44. The
 [roadmap](design/08-roadmap.md#status) has what milestone 0 measured and
 what it changed.
 
 ## Linux in detail
 
-These passed `make m0` and `make test` on 27 November 2026:
+These passed `make m0` and `make test` on 27 November 2026, with libkrun
+1.19, before D42. None has run libkrun 2 yet:
 
 | Distribution | Architecture | Where the VMM comes from | What differs |
 | --- | --- | --- | --- |
@@ -111,22 +116,18 @@ Debian and Ubuntu do not package the VMM, so the steps in
 [On Linux](#on-linux) build it from source. That needs a C compiler and
 libclang.
 
-`install-libkrun.sh` builds the VMM's 1.19.8 release with the block and
-network devices turned on, unpacks the 5.6.4 binary of the guest kernel
-library that its project publishes, and puts both under the directory you
-name. Run as root with no argument, it installs to `/usr/local`, where the
+`install-libkrun.sh` builds libkrun 2 from the pinned commit with the
+block and network devices turned on, unpacks the 6.0.0 binary of the guest
+kernel library that its project publishes, and puts both under the
+directory you name. libkrun's build needs the musl Rust target of the
+host, `rustup target add x86_64-unknown-linux-musl` or the aarch64 one,
+for an init of its own that enclo does not run. Run as root with no argument, it installs to `/usr/local`, where the
 build finds the VMM without `LIBKRUN_LIB_DIR`. Root then needs cargo on its
 `PATH`, which `sudo` does not pass on.
 
-Fedora 43 packages the VMM's 1.19.8 release and the guest kernel library's
-5.6.2, and openSUSE Tumbleweed had 1.19.7 and 5.5.0 on 27 November 2026. On
-those, one package line replaces the `apt` line in [On Linux](#on-linux),
-and the `install-libkrun.sh` and `LIBKRUN_LIB_DIR` lines are not needed:
-
-```
-sudo dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl      # Fedora
-sudo zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl   # openSUSE
-```
+Fedora 43 and openSUSE Tumbleweed package libkrun 1, which enclo no
+longer builds against, so on those too the VMM comes from
+`scripts/build-vmm.sh` or `install-libkrun.sh`.
 
 Run that line first, since it installs curl, then the three Rust lines and
 the two apko lines from [On Linux](#on-linux), then `make m0`. Both lines ran on arm64 only, in
