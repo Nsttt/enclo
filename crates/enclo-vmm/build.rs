@@ -1,11 +1,14 @@
 //! Finds libkrun and libkrunfw and tells the linker about them.
 //!
-//! libkrun is linked normally. Search order: `LIBKRUN_LIB_DIR`, then
-//! `pkg-config`, then the directories a library lands in on this platform:
-//! Homebrew's prefix on macOS, and on Linux `/usr/local/lib64`, where
-//! libkrun's own `make install` puts it, ahead of the system directories.
-//! Neither `pkg-config` nor Rust's linker looks in `/usr/local/lib64` unless
-//! told to.
+//! libkrun is linked normally. Search order: `LIBKRUN_LIB_DIR`, then the
+//! project's own build, which `scripts/build-vmm.sh` leaves in
+//! `guest/out/vmm/<os>-<arch>/lib`, then `pkg-config`, then the directories
+//! a library lands in on this platform: Homebrew's prefix on macOS, and on
+//! Linux `/usr/local/lib64`, where libkrun's own `make install` puts it,
+//! ahead of the system directories. Neither `pkg-config` nor Rust's linker
+//! looks in `/usr/local/lib64` unless told to. enclo needs libkrun 2, which
+//! no distribution or Homebrew packages yet, so the project's build is the
+//! one that normally answers.
 //!
 //! libkrunfw carries the guest kernel. libkrun loads it at run time with a
 //! bare `dlopen("libkrunfw...")`, which fails when the library is outside the
@@ -72,7 +75,25 @@ fn main() {
     // so there is nothing to look for again and nothing to warn about.
     let native = env::var("HOST").ok() == env::var("TARGET").ok();
 
+    let own_build = env::var("CARGO_MANIFEST_DIR").ok().map(|dir| {
+        let os = match target_os.as_str() {
+            "macos" => "darwin",
+            other => other,
+        };
+        Path::new(&dir)
+            .join("../../guest/out/vmm")
+            .join(format!("{os}-{target_arch}/lib"))
+    });
+    if let Some(dir) = &own_build {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
+    let own_build = own_build
+        .filter(|dir| has_library(&dir.to_string_lossy(), "libkrun."))
+        .and_then(|dir| dir.canonicalize().ok())
+        .map(|dir| dir.to_string_lossy().into_owned());
+
     let krun_dir = env_dir("LIBKRUN_LIB_DIR")
+        .or(own_build)
         .or_else(pkg_config_libdir)
         .or_else(|| {
             fallback
@@ -87,8 +108,8 @@ fn main() {
             // This crate's own test binary links libkrun too, and no binary
             // crate's build script reaches it. The project's builds of
             // libkrun, which CI and the release use, are named
-            // @rpath/libkrun.1.dylib, so without this the tests cannot load
-            // it. Homebrew's records a full path, and the rpath does no harm.
+            // @rpath/libkrun.2.dylib, so without this the tests cannot load
+            // it.
             println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
         }
         None => {
@@ -99,8 +120,8 @@ fn main() {
             if native {
                 println!("cargo:rerun-if-changed=libkrun-was-not-found");
                 println!(
-                    "cargo:warning=libkrun was not found. Install it, or set LIBKRUN_LIB_DIR \
-                     to the directory that holds it. The README lists the ways to get it"
+                    "cargo:warning=libkrun was not found. Build it with scripts/build-vmm.sh, \
+                     or set LIBKRUN_LIB_DIR to a directory that holds libkrun 2"
                 );
             }
         }

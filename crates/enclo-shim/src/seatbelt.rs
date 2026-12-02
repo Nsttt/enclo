@@ -120,7 +120,7 @@ mod mac {
     use anyhow::{Context, Result, bail};
 
     /// The name libkrun opens the guest kernel library by, on macOS.
-    const LIBKRUNFW: &CStr = c"libkrunfw.5.dylib";
+    const LIBKRUNFW: &CStr = c"libkrunfw.6.dylib";
 
     unsafe extern "C" {
         // From libSystem. Not in Apple's public headers. `flags` 0 means
@@ -187,7 +187,7 @@ mod mac {
             );
         }
         let libkrunfw = image_of(fw, c"krunfw_get_kernel")?;
-        let libkrun = image_of(libc::RTLD_DEFAULT, c"krun_create_ctx")?;
+        let libkrun = image_of(libc::RTLD_DEFAULT, c"krun_vmm_builder_new")?;
         Ok((libkrun, libkrunfw))
     }
 

@@ -620,6 +620,36 @@ fn ioctl<T>(fd: RawFd, request: c_ulong, arg: &mut T, what: &str) -> io::Result<
     Ok(())
 }
 
+fn inet_socket() -> io::Result<OwnedFd> {
+    // SAFETY: plain socket creation. The result is checked before use.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(os_error("socket(AF_INET)"));
+    }
+    // SAFETY: `raw` is a fresh descriptor nobody else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn bring_up(fd: RawFd, interface: &str) -> io::Result<()> {
+    let mut req = ifreq(interface)?;
+    ioctl(
+        fd,
+        SIOCGIFFLAGS,
+        &mut req,
+        &format!("get flags of {interface}"),
+    )?;
+    // SAFETY: SIOCGIFFLAGS filled the `flags` member.
+    let flags = unsafe { req.data.flags };
+    req.data.flags = flags | (libc::IFF_UP | libc::IFF_RUNNING) as c_short;
+    ioctl(fd, SIOCSIFFLAGS, &mut req, &format!("bring up {interface}"))
+}
+
+/// Brings `interface` up, as it is.
+pub fn link_up(interface: &str) -> io::Result<()> {
+    let sock = inet_socket()?;
+    bring_up(sock.as_raw_fd(), interface)
+}
+
 /// Assigns `address/prefix_len` to `interface`, brings it up, and adds a
 /// default route through `gateway`.
 pub fn configure_interface(
@@ -636,13 +666,7 @@ pub fn configure_interface(
     }
     let netmask = Ipv4Addr::from(u32::MAX.checked_shl(32 - prefix_len).unwrap_or(0));
 
-    // SAFETY: plain socket creation. The result is checked before use.
-    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if raw < 0 {
-        return Err(os_error("socket(AF_INET)"));
-    }
-    // SAFETY: `raw` is a fresh descriptor nobody else owns.
-    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    let sock = inet_socket()?;
     let fd = sock.as_raw_fd();
 
     let mut req = ifreq(interface)?;
@@ -663,17 +687,7 @@ pub fn configure_interface(
         &format!("set netmask on {interface}"),
     )?;
 
-    let mut req = ifreq(interface)?;
-    ioctl(
-        fd,
-        SIOCGIFFLAGS,
-        &mut req,
-        &format!("get flags of {interface}"),
-    )?;
-    // SAFETY: SIOCGIFFLAGS filled the `flags` member.
-    let flags = unsafe { req.data.flags };
-    req.data.flags = flags | (libc::IFF_UP | libc::IFF_RUNNING) as c_short;
-    ioctl(fd, SIOCSIFFLAGS, &mut req, &format!("bring up {interface}"))?;
+    bring_up(fd, interface)?;
 
     let device = cstr(interface)?;
     // SAFETY: an all-zero RtEntry is valid for every field.

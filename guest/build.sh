@@ -71,9 +71,9 @@ rustup target list --installed 2>/dev/null | grep -qx "$target" ||
 agent=$repo/target/$target/release/enclo-agent
 
 echo "==> system.erofs"
-# libkrun's init mounts /dev, /proc and /sys on this image before it runs the
-# agent, and the agent mounts a tmpfs on /run. The image is read-only, so all
-# four directories have to exist in it.
+# The kernel mounts /dev on this image, and the agent, which it starts as
+# init, mounts /proc, /sys and a tmpfs on /run. The image is read-only, so
+# all four directories have to exist in it.
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
 chmod 0755 "$staging"

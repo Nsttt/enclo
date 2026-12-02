@@ -103,10 +103,53 @@ static UPPER_DEVICE: OnceLock<String> = OnceLock::new();
 /// PID 1 must never return.
 pub fn run() -> ! {
     let agent_start = sys::boot_ns();
+    prepare();
     if let Err(e) = session(agent_start) {
         eprintln!("enclo-agent: fatal: {e}");
     }
     sys::stop_guest()
+}
+
+/// What any init does first. The kernel starts the agent straight from
+/// the system image, with only `/dev` mounted, so the agent mounts the
+/// rest of what a Linux system expects and brings up loopback. Each step
+/// that fails is reported and the boot goes on: a guest without one of
+/// them still serves most commands, and the shim hears why the rest fail.
+fn prepare() {
+    let quiet = libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_RELATIME;
+    let mounts: [(&str, &str, &str, libc::c_ulong); 6] = [
+        // The kernel mounted this one already, and says EBUSY.
+        ("devtmpfs", "/dev", "devtmpfs", libc::MS_RELATIME),
+        ("proc", "/proc", "proc", quiet),
+        ("sysfs", "/sys", "sysfs", quiet),
+        ("cgroup2", "/sys/fs/cgroup", "cgroup2", quiet),
+        (
+            "devpts",
+            "/dev/pts",
+            "devpts",
+            libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_RELATIME,
+        ),
+        (
+            "tmpfs",
+            "/dev/shm",
+            "tmpfs",
+            libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_RELATIME,
+        ),
+    ];
+    for (source, target, fstype, flags) in mounts {
+        // The first three are in the system image, which is read-only. The
+        // others are on filesystems mounted here.
+        let _ = fs::create_dir(target);
+        match sys::mount(source, target, Some(fstype), flags, None) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
+            Err(e) => eprintln!("enclo-agent: mounting {target}: {e}"),
+        }
+    }
+    let _ = std::os::unix::fs::symlink("/proc/self/fd", "/dev/fd");
+    if let Err(e) = sys::link_up("lo") {
+        eprintln!("enclo-agent: {e}");
+    }
 }
 
 fn connect() -> io::Result<File> {
@@ -343,8 +386,8 @@ fn apply(configure: &Configure) -> io::Result<Ready> {
 
 /// Stacks the writable disk on the read-only root image with overlayfs.
 fn mount_root(root: &RootMount) -> io::Result<()> {
-    // The guest's init leaves every mount shared, and the kernel refuses
-    // pivot_root to a process whose root sits on a shared mount. A
+    // The kernel refuses pivot_root to a process whose root sits on a
+    // shared mount, and a mount made under a shared one is shared too. A
     // container runtime in the sandbox needs pivot_root, and nothing here
     // needs a mount to propagate, so every mount is private, and so is
     // each one made after this.

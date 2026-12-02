@@ -17,7 +17,7 @@ override ENCLO_HOME := $(or $(ENCLO_HOME),$(HOME)/.enclo)
 # makes of the default.
 check_home = $(if $(filter / // /.enclo,$(ENCLO_HOME)),$(error ENCLO_HOME is "$(ENCLO_HOME)", which cannot be enclo's own directory. Set ENCLO_HOME to the directory to install in, such as ~/.enclo))
 
-.PHONY: all guest shim cli test m0 bench install uninstall smoke e2e clean
+.PHONY: all guest vmm shim cli test m0 bench install uninstall smoke e2e clean
 
 all: guest shim cli
 
@@ -25,9 +25,14 @@ all: guest shim cli
 guest:
 	./guest/build.sh
 
+# libkrun 2 and libkrunfw 6, in guest/out/vmm, which the shim links. A
+# second run only checks them.
+vmm:
+	./scripts/build-vmm.sh
+
 # The host binary. macOS only lets a signed binary with the hypervisor
 # entitlement create a VM, and linking drops the signature, so sign each time.
-shim:
+shim: vmm
 	cargo build --release -p enclo-shim
 ifeq ($(shell uname -s),Darwin)
 	./scripts/sign-macos.sh $(SHIM)

@@ -7,18 +7,19 @@
 # They land in <outdir>/lib, by default guest/out/vmm/<os>-<arch>/lib, made
 # to be found beside the shim and nowhere else:
 #
-#   macOS   lib/libkrun.1.dylib     install name @rpath/libkrun.1.dylib
-#           lib/libkrunfw.5.dylib   install name @rpath/libkrunfw.5.dylib
-#   Linux   lib/libkrun.so.1        SONAME libkrun.so.1
-#           lib/libkrunfw.so.5      SONAME libkrunfw.so.5
+#   macOS   lib/libkrun.2.dylib     install name @rpath/libkrun.2.dylib
+#           lib/libkrunfw.6.dylib   install name @rpath/libkrunfw.6.dylib
+#   Linux   lib/libkrun.so.2        SONAME libkrun.so.2
+#           lib/libkrunfw.so.6      SONAME libkrunfw.so.6
 #
 # with libkrun.dylib or libkrun.so beside them for the linker. A shim
 # linked against them looks for both in its own rpath, which the release
 # sets to the tree's lib directory. Neither library holds a path of the
 # machine that built it.
 #
-# The sources are pinned: libkrun's release tarball, built here with the
-# block and network devices, and libkrunfw's. On macOS that is the
+# The sources are pinned: libkrun 2 from a commit of its main branch, which
+# has no release yet, built here with the block and network devices, and
+# libkrunfw 6's. On macOS that is the
 # prebuilt kernel bundle the libkrunfw project publishes for macOS
 # builders, kernel.c, compiled here into the dylib, so no Linux kernel is
 # built. On Linux it is the project's prebuilt shared library. The kernel's
@@ -27,29 +28,37 @@
 # libkrun embeds a small Linux init, which on macOS is cross-compiled with
 # Apple's clang, a Debian sysroot that libkrun's Makefile downloads, and an
 # ld.lld that this script makes from the rust-lld every Rust toolchain
-# ships. bindgen needs libclang, which the Command Line Tools have. So the
-# macOS build needs Rust, the Command Line Tools, curl and xz, and nothing
-# from Homebrew. The Linux build needs what scripts/install-libkrun.sh
-# needs.
+# ships. bindgen needs libclang, which the Command Line Tools have. The
+# init is Rust, built for <arch>-unknown-linux-musl, so that target has to
+# be installed: rustup target add aarch64-unknown-linux-musl. So the macOS
+# build needs Rust with that target, the Command Line Tools, curl and xz,
+# and nothing from Homebrew. The Linux build needs what
+# scripts/install-libkrun.sh needs. enclo boots the guest kernel straight
+# into its own agent and does not use that init, but libkrun carries it.
 #
 # Downloads and builds are kept in guest/out/cache, so a second run with
 # the same versions does nothing but check them.
 
 set -euo pipefail
 
-LIBKRUN_VERSION=1.19.8
-LIBKRUN_SHA256=8896c71117462f868f41d26efd157c3270091814eaab3af27ca70c6857a85eb2
-LIBKRUNFW_VERSION=5.6.4
+# libkrun's main branch is version 2.0.0 and has no tag. This is its commit
+# of 2026-11-30.
+LIBKRUN_COMMIT=737df7fd84b9d1cbdbe1be602969af478e80cc25
+LIBKRUN_VERSION=2.0.0
+LIBKRUN_SHA256=98d2f56d38d52a77ce08678f0df1a60842a8f6761875468f7f4e676d30e51e1e
+LIBKRUNFW_VERSION=6.0.0
 # The prebuilt kernel bundle for macOS builders, and the prebuilt libraries
 # for Linux.
-LIBKRUNFW_PREBUILT_SHA256_aarch64=db126ed9775e0f92fc910a90a8b7ff52bdf55644b5edc75977115f81603e48c9
-LIBKRUNFW_SHA256_x86_64=25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64
-LIBKRUNFW_SHA256_aarch64=c031d9b582b766b921701e2427c0feb318e63c38207796ef196b613f311de98e
+LIBKRUNFW_PREBUILT_SHA256_aarch64=e78a6bbc217260d58ff21999c885db9a988c1d5c050206a80f662652857d14fe
+LIBKRUNFW_SHA256_x86_64=fdc1ff9ea506d20f1334af4fe64ba20f5a8dedeccbfacaf5fc8b030cb0465fe0
+LIBKRUNFW_SHA256_aarch64=11c3501f9d652bd28e71ba3d521005c50fba9dae3b8b3a73c45881b17ca01455
 # libkrunfw's source, for the licences the Linux libraries come without.
-LIBKRUNFW_SOURCE_SHA256=5b92b6f2a5ee6a16583bd37014a37794451a00d120fceee104f84404118757d0
-# The kernel the guest kernel library was built from: its source is what a
-# binary release of it has to be accompanied by.
-KERNEL_SOURCE=https://github.com/libkrun/linux/archive/refs/tags/v5.6.4-6.12.115.tar.gz
+LIBKRUNFW_SOURCE_SHA256=1844142c8f79beac0dd47ae700b8a3d756d4d5d2338f9f53967c419d1e7ff4c7
+# The kernel the guest kernel library was built from, Linux 7.3.6: its
+# source is what a binary release of it has to be accompanied by.
+# libkrunfw 6.0.0 builds the head of libkrun/linux's libkrunfw-linux-7.3.x
+# branch, which was this commit when it was released.
+KERNEL_SOURCE=https://github.com/libkrun/linux/archive/68236f25ff94d308744506a41071f9e5bea49e88.tar.gz
 
 die() {
     echo "build-vmm: $*" >&2
@@ -108,19 +117,21 @@ fetch() {
     mv "$file.tmp" "$file"
 }
 
-echo "==> libkrun $LIBKRUN_VERSION, from source"
-source_tarball=$cache/libkrun-$LIBKRUN_VERSION.tar.gz
-fetch "https://github.com/libkrun/libkrun/archive/refs/tags/v$LIBKRUN_VERSION.tar.gz" \
+echo "==> libkrun $LIBKRUN_VERSION at ${LIBKRUN_COMMIT:0:12}, from source"
+source_tarball=$cache/libkrun-$LIBKRUN_COMMIT.tar.gz
+fetch "https://github.com/libkrun/libkrun/archive/$LIBKRUN_COMMIT.tar.gz" \
     "$source_tarball" "$LIBKRUN_SHA256"
-build=$cache/libkrun-$LIBKRUN_VERSION
+build=$cache/libkrun-$LIBKRUN_COMMIT
 if [ ! -f "$build/Makefile" ]; then
     rm -rf "$build"
     tar -xzf "$source_tarball" -C "$cache"
 fi
 
 # Rust keeps the paths of source files for its panic messages, which would
-# put this machine's home directory into the libraries.
-remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo --remap-path-prefix=$build=/libkrun"
+# put this machine's home directory into the libraries. libkrun's guest
+# init builds the standard library from source, so rustup's directory is
+# one of them.
+remap="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/git/checkouts=/cargo-git --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup --remap-path-prefix=$build=/libkrun"
 
 if [ "$os" = Darwin ]; then
     for tool in cargo curl xzcat clang xcrun; do
@@ -155,10 +166,10 @@ if [ "$os" = Darwin ]; then
         make -C "$build" BLK=1 NET=1
     built=$build/target/release/libkrun.$LIBKRUN_VERSION.dylib
     [ -f "$built" ] || die "the build did not make $built"
-    install -m 0755 "$built" "$out/lib/libkrun.1.dylib"
-    install_name_tool -id @rpath/libkrun.1.dylib "$out/lib/libkrun.1.dylib"
-    install_name_tool -delete_rpath "$clt_lib" "$out/lib/libkrun.1.dylib" 2>/dev/null || true
-    ln -sf libkrun.1.dylib "$out/lib/libkrun.dylib"
+    install -m 0755 "$built" "$out/lib/libkrun.2.dylib"
+    install_name_tool -id @rpath/libkrun.2.dylib "$out/lib/libkrun.2.dylib"
+    install_name_tool -delete_rpath "$clt_lib" "$out/lib/libkrun.2.dylib" 2>/dev/null || true
+    ln -sf libkrun.2.dylib "$out/lib/libkrun.dylib"
 
     echo "==> libkrunfw $LIBKRUNFW_VERSION, from the prebuilt kernel bundle"
     bundle=$cache/libkrunfw-prebuilt-$LIBKRUNFW_VERSION-$arch.tgz
@@ -172,18 +183,18 @@ if [ "$os" = Darwin ]; then
     # release needs. The linker notes that it lowers the kernel's 64 KiB
     # alignment to a page, which libkrun does not depend on.
     (cd "$fw/libkrunfw" &&
-        cc -fPIC -DABI_VERSION=5 -shared -install_name @rpath/libkrunfw.5.dylib \
-            -o "$out/lib/libkrunfw.5.dylib" kernel.c 2>&1 |
+        cc -fPIC -DABI_VERSION=6 -shared -install_name @rpath/libkrunfw.6.dylib \
+            -o "$out/lib/libkrunfw.6.dylib" kernel.c 2>&1 |
         grep -v 'reducing alignment of section __DATA,__data' || true)
-    [ -f "$out/lib/libkrunfw.5.dylib" ] || die "libkrunfw did not build"
+    [ -f "$out/lib/libkrunfw.6.dylib" ] || die "libkrunfw did not build"
     cp "$fw/libkrunfw/LICENSE-LGPL-2.1-only" "$fw/libkrunfw/LICENSE-GPL-2.0-only" "$out/"
 
     # install_name_tool leaves the linker's ad-hoc signature broken, and
     # an arm64 Mac does not load a library whose signature does not verify.
-    codesign --force --sign - "$out/lib/libkrun.1.dylib" "$out/lib/libkrunfw.5.dylib"
+    codesign --force --sign - "$out/lib/libkrun.2.dylib" "$out/lib/libkrunfw.6.dylib"
 
     # Nothing of this machine may be left in either library.
-    for lib in libkrun.1.dylib libkrunfw.5.dylib; do
+    for lib in libkrun.2.dylib libkrunfw.6.dylib; do
         if LC_ALL=C grep -a -q -F -e "$HOME" -e "$repo" "$out/lib/$lib"; then
             die "$lib still holds a path under $HOME"
         fi
@@ -201,10 +212,10 @@ else
     RUSTFLAGS="$remap" make -C "$build" BLK=1 NET=1
     built=$(find "$build/target/release" -maxdepth 1 -name 'libkrun.so.*.*.*' | head -n 1)
     [ -n "$built" ] || die "the build did not make libkrun.so"
-    install -m 0755 "$built" "$out/lib/libkrun.so.1"
-    patchelf --set-soname libkrun.so.1 "$out/lib/libkrun.so.1"
-    patchelf --remove-rpath "$out/lib/libkrun.so.1"
-    ln -sf libkrun.so.1 "$out/lib/libkrun.so"
+    install -m 0755 "$built" "$out/lib/libkrun.so.2"
+    patchelf --set-soname libkrun.so.2 "$out/lib/libkrun.so.2"
+    patchelf --remove-rpath "$out/lib/libkrun.so.2"
+    ln -sf libkrun.so.2 "$out/lib/libkrun.so"
 
     echo "==> libkrunfw $LIBKRUNFW_VERSION ($arch, prebuilt)"
     fw_tarball=$cache/libkrunfw-$LIBKRUNFW_VERSION-$arch.tgz
@@ -217,7 +228,7 @@ else
     tar -xzf "$fw_tarball" -C "$fw"
     fw_library=$fw/lib/$arch-linux-gnu/libkrunfw.so.$LIBKRUNFW_VERSION
     [ -f "$fw_library" ] || die "$(basename "$fw_tarball") does not hold the library where it is expected"
-    install -m 0755 "$fw_library" "$out/lib/libkrunfw.so.5"
+    install -m 0755 "$fw_library" "$out/lib/libkrunfw.so.6"
     # The prebuilt library comes without its licences. They are in the
     # source of the same tag.
     fw_source=$cache/libkrunfw-$LIBKRUNFW_VERSION-source.tar.gz
@@ -228,7 +239,7 @@ else
     done
 fi
 
-printf 'libkrun %s\nlibkrunfw %s\nkernel source %s\n' \
-    "$LIBKRUN_VERSION" "$LIBKRUNFW_VERSION" "$KERNEL_SOURCE" >"$out/VERSIONS"
+printf 'libkrun %s (%s)\nlibkrunfw %s\nkernel source %s\n' \
+    "$LIBKRUN_VERSION" "$LIBKRUN_COMMIT" "$LIBKRUNFW_VERSION" "$KERNEL_SOURCE" >"$out/VERSIONS"
 echo "==> done: $out/lib"
 ls -l "$out/lib"

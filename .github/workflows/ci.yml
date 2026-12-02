@@ -168,7 +168,7 @@ jobs:
           "$tree/bin/enclo" version
           codesign --verify "$tree/libexec/enclo-shim"
           codesign -d --entitlements - "$tree/libexec/enclo-shim" 2>&1 | grep -q com.apple.security.hypervisor
-          otool -L "$tree/libexec/enclo-shim" | grep -q '@rpath/libkrun.1.dylib'
+          otool -L "$tree/libexec/enclo-shim" | grep -q '@rpath/libkrun.2.dylib'
           # Copies the runtime into a home and checks it against the
           # signed manifest, which is what a first `enclo` call does.
           ENCLO_HOME="$RUNNER_TEMP/home" "$tree/bin/enclo" doctor || true
@@ -255,7 +255,7 @@ jobs:
           # The shim finds the bundled VMM through $ORIGIN/../lib.
           ldd "$tree/libexec/enclo-shim" | tee "$RUNNER_TEMP/ldd"
           if grep -q 'not found' "$RUNNER_TEMP/ldd"; then exit 1; fi
-          grep -q "libkrun.so.1 => $tree/libexec/../lib/libkrun.so.1" "$RUNNER_TEMP/ldd"
+          grep -q "libkrun.so.2 => $tree/libexec/../lib/libkrun.so.2" "$RUNNER_TEMP/ldd"
           # Copies the runtime into a home and checks it against the
           # signed manifest, which is what a first `enclo` call does. The
           # runner has no KVM, so the boot check fails and is ignored.

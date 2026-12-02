@@ -278,13 +278,9 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
         root: RootDisk {
             device: "/dev/vda".to_owned(),
             fstype: "erofs".to_owned(),
-            // The device is read-only, and the kernel refuses to mount a
-            // read-only device unless the mount is too.
-            options: Some("ro".to_owned()),
         },
         init: Init {
             path: "/enclo-agent".to_owned(),
-            args: Vec::new(),
             env: Vec::new(),
         },
         net,
