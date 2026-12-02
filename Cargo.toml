@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# scripts/build-vmm.sh builds libkrun under guest/out/cache, and cargo would
+# take libkrun's guest init, which has no workspace of its own, for a member.
+exclude = ["guest/out"]
 
 [workspace.package]
 version = "0.3.0"

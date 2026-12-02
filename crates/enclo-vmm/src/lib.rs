@@ -1,81 +1,166 @@
 //! Boots one microVM through libkrun. This is the only crate that links it.
 //!
-//! Written against the libkrun 1.19.x release header and its context API. The
-//! builder API on libkrun's main branch is a different shape and is not used.
+//! Written against libkrun 2's C API, `include/libkrun.h` on its main
+//! branch at the commit `scripts/build-vmm.sh` pins, with libkrunfw 6 for
+//! the guest kernel. Version 2 builds a VM from objects: a payload, which
+//! is the kernel and its command line, devices gathered in a device
+//! manager, and a builder that takes both and makes the VM.
 //!
 //! There are two things to use. Describe a VM with [`VmConfig`], then call
-//! [`enter`]. `krun_start_enter` takes over the calling process and ends
-//! it with `_exit` when the guest stops, so `enter` never returns on success
-//! and no destructor or `atexit` handler in the process runs afterwards. That
-//! is why one process hosts exactly one VM.
+//! [`enter`]. `krun_vmm_run` takes over the calling process and ends it
+//! with `_exit` when the guest stops, so `enter` never returns on success
+//! and no destructor or `atexit` handler in the process runs afterwards.
+//! That is why one process hosts exactly one VM.
 //!
-//! Milestone 0 scope: there is no trait here yet. The design calls for one, so
-//! a second VMM could slot in behind it, but with a single implementation and
-//! no pause or resume in this libkrun release, the crate boundary is the
-//! abstraction. No libkrun type crosses it.
+//! The guest kernel mounts the root device itself and starts the program
+//! [`Init`] names as PID 1. libkrun's own init, which would need a virtiofs
+//! root of its own, is not used. No libkrun type crosses this crate's
+//! boundary.
 
 use std::convert::Infallible;
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{c_char, c_int, c_void};
 use std::fmt;
+use std::fs::OpenOptions;
 use std::os::fd::{IntoRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 mod ffi {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{c_char, c_int, c_void};
 
+    pub type Handle = *mut c_void;
+    pub type KrunResult = u64;
+    pub const KRUN_RESULT_SUCCESS: KrunResult = 0;
     pub const KRUN_DISK_FORMAT_RAW: u32 = 0;
+    pub const KRUN_LOG_STYLE_NEVER: u32 = 2;
+    pub const KRUN_LOG_OPTIONS_NO_ENV: u32 = 1;
+    pub const KRUN_PUSH_STR_TYPE_TAG: u32 = 16777228;
+    /// The guest's vsock address. Any value from 3 up is a guest's.
+    pub const GUEST_CID: u64 = 3;
 
-    // Signatures copied from include/libkrun.h at v1.19.4.
+    /// Not NUL-terminated: libkrun reads `len` bytes, which must be UTF-8.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KrunStr {
+        pub data: *const c_char,
+        pub len: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KrunBytes {
+        pub data: *const u8,
+        pub len: usize,
+    }
+
+    #[repr(C)]
+    pub struct KrunTermSize {
+        pub cols: u16,
+        pub rows: u16,
+    }
+
+    /// A borrowed object made of a vtable and its data, for callbacks.
+    #[repr(C)]
+    pub struct KrunVtableHandle {
+        pub type_tag: u32,
+        pub metadata: u32,
+        pub vtable_ptr: *const c_void,
+        pub user_data: *const c_void,
+    }
+
+    #[repr(C)]
+    pub struct KrunPushStrVtable {
+        /// Method slots after `drop`: one, `push`.
+        pub num_slots: u16,
+        pub reserved1: u16,
+        pub reserved2: u32,
+        pub drop: Option<unsafe extern "C" fn(*mut c_void)>,
+        pub push: unsafe extern "C" fn(*mut c_void, KrunStr) -> bool,
+    }
+
+    // Signatures copied from include/libkrun.h at the pinned commit. A
+    // function that makes an object returns NULL when it fails, and one
+    // that returns a KrunResult returns something other than success. Both
+    // then leave an error object in `err_out`.
     unsafe extern "C" {
-        pub fn krun_set_log_level(level: u32) -> i32;
-        pub fn krun_create_ctx() -> i32;
-        pub fn krun_free_ctx(ctx_id: u32) -> i32;
-        pub fn krun_set_vm_config(ctx_id: u32, num_vcpus: u8, ram_mib: u32) -> i32;
-        pub fn krun_add_disk2(
-            ctx_id: u32,
-            block_id: *const c_char,
-            disk_path: *const c_char,
-            disk_format: u32,
-            read_only: bool,
-        ) -> i32;
-        pub fn krun_set_root_disk_remount(
-            ctx_id: u32,
-            device: *const c_char,
-            fstype: *const c_char,
-            options: *const c_char,
-        ) -> i32;
-        pub fn krun_add_net_unixstream(
-            ctx_id: u32,
-            c_path: *const c_char,
+        pub fn krun_init_log(
+            target: c_int,
+            level: u32,
+            style: u32,
+            options: u32,
+            err_out: *mut Handle,
+        ) -> KrunResult;
+
+        pub fn krun_error_message(handle: Handle, writer: *const KrunVtableHandle);
+        pub fn krun_error_destroy(handle: Handle);
+        pub fn krun_result_message(r: KrunResult) -> KrunStr;
+
+        pub fn krun_payload_load_krunfw(err_out: *mut Handle) -> Handle;
+        pub fn krun_payload_append_cmdline(handle: Handle, extra: KrunStr);
+
+        pub fn krun_mmio_device_manager_new() -> Handle;
+        /// Takes `device`.
+        pub fn krun_mmio_device_manager_add(handle: Handle, device: Handle);
+
+        pub fn krun_block_device_new(
+            id: KrunStr,
+            disk_image_path: KrunStr,
+            format: u32,
+            err_out: *mut Handle,
+        ) -> Handle;
+        pub fn krun_block_device_set_read_only(handle: Handle, read_only: bool);
+
+        /// Takes `fd`.
+        pub fn krun_net_device_new_unixstream_fd(
+            id: KrunStr,
             fd: c_int,
-            c_mac: *mut u8,
+            mac: KrunBytes,
             features: u32,
             flags: u32,
-        ) -> i32;
-        pub fn krun_disable_implicit_vsock(ctx_id: u32) -> i32;
-        pub fn krun_add_vsock(ctx_id: u32, tsi_features: u32) -> i32;
-        pub fn krun_add_vsock_port2(
-            ctx_id: u32,
-            port: u32,
-            c_filepath: *const c_char,
-            listen: bool,
-        ) -> i32;
-        pub fn krun_set_console_output(ctx_id: u32, c_filepath: *const c_char) -> i32;
-        pub fn krun_set_exec(
-            ctx_id: u32,
-            exec_path: *const c_char,
-            argv: *const *const c_char,
-            envp: *const *const c_char,
-        ) -> i32;
-        pub fn krun_start_enter(ctx_id: u32) -> i32;
-    }
-}
+            err_out: *mut Handle,
+        ) -> Handle;
 
-/// libkrun reads argument and environment arrays as slices of this many
-/// pointers, whatever their real length. Arrays handed to it are padded to
-/// this size so that read stays in bounds.
-const KRUN_MAX_ARGS: usize = 4096;
+        pub fn krun_vsock_device_new(cid: u64, tsi_features: u32, err_out: *mut Handle) -> Handle;
+        pub fn krun_vsock_device_add_unix_port(
+            handle: Handle,
+            port: u32,
+            path: KrunStr,
+            listen: bool,
+        );
+
+        pub fn krun_console_device_builder() -> Handle;
+        /// Borrows both descriptors until the VM ends. A negative one is
+        /// none.
+        pub fn krun_console_builder_add_inout_port(
+            handle: Handle,
+            name: KrunStr,
+            input_fd: c_int,
+            output_fd: c_int,
+            term_size: *const KrunTermSize,
+            result: *mut u32,
+            err_out: *mut Handle,
+        ) -> KrunResult;
+        pub fn krun_console_builder_build(handle: Handle, err_out: *mut Handle) -> Handle;
+
+        pub fn krun_vmm_builder_new() -> Handle;
+        pub fn krun_vmm_builder_vcpus(
+            handle: *mut Handle,
+            count: u8,
+            err_out: *mut Handle,
+        ) -> KrunResult;
+        pub fn krun_vmm_builder_ram_mib(
+            handle: *mut Handle,
+            mib: u32,
+            err_out: *mut Handle,
+        ) -> KrunResult;
+        /// Takes `payload`.
+        pub fn krun_vmm_builder_payload(handle: *mut Handle, payload: Handle);
+        /// Takes `devices`.
+        pub fn krun_vmm_builder_devices(handle: *mut Handle, devices: Handle);
+        pub fn krun_vmm_builder_build(handle: *mut Handle, err_out: *mut Handle) -> Handle;
+        pub fn krun_vmm_run(handle: Handle);
+    }
+
+}
 
 /// How much libkrun itself logs to stderr.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,23 +186,23 @@ pub struct Disk {
     pub read_only: bool,
 }
 
-/// The block device the guest kernel's first root is switched to.
+/// The block device the guest kernel mounts, read-only, as its root.
 #[derive(Clone, Debug)]
 pub struct RootDisk {
     /// Guest device path, for example `/dev/vda`.
     pub device: String,
     pub fstype: String,
-    /// Comma-separated mount options, passed as the mount data string.
-    pub options: Option<String>,
 }
 
-/// The program that becomes PID 1 once the root disk is mounted.
+/// The program the kernel starts as PID 1 from the root disk.
 #[derive(Clone, Debug)]
 pub struct Init {
     /// Path inside the root disk.
     pub path: String,
-    pub args: Vec<String>,
-    /// `KEY=VALUE` entries. These travel on the kernel command line.
+    /// `KEY=VALUE` entries. These travel on the kernel command line, and
+    /// the kernel hands them to init as its environment. Init gets no
+    /// arguments: on x86-64 libkrun puts the devices at the end of the
+    /// command line, where arguments would have to go.
     pub env: Vec<String>,
 }
 
@@ -150,16 +235,17 @@ pub struct VmConfig {
     /// `None` gives the guest no network device at all.
     pub net: Option<NetDevice>,
     pub vsock_ports: Vec<VsockPort>,
-    /// Guest console output is written here. Guest stdin is not connected.
+    /// The guest's console, kernel messages and what init writes, goes
+    /// here. Guest stdin is not connected.
     pub console_log: PathBuf,
     pub log_level: LogLevel,
 }
 
-/// A libkrun call that returned an error.
+/// A libkrun call that failed.
 #[derive(Debug)]
 pub struct Error {
     call: &'static str,
-    errno: i32,
+    message: String,
     detail: Option<String>,
 }
 
@@ -173,7 +259,7 @@ impl Error {
     fn invalid(call: &'static str, detail: impl Into<String>) -> Self {
         Error {
             call,
-            errno: libc::EINVAL,
+            message: "invalid argument".to_owned(),
             detail: Some(detail.into()),
         }
     }
@@ -181,8 +267,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let os = std::io::Error::from_raw_os_error(self.errno);
-        write!(f, "{} failed: {os}", self.call)?;
+        write!(f, "{} failed: {}", self.call, self.message)?;
         if let Some(detail) = &self.detail {
             write!(f, " ({detail})")?;
         }
@@ -192,71 +277,282 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn check(call: &'static str, rc: i32) -> Result<i32, Error> {
-    if rc < 0 {
-        return Err(Error {
-            call,
-            errno: -rc,
-            detail: None,
-        });
+unsafe extern "C" fn push_to_string(data: *mut c_void, s: ffi::KrunStr) -> bool {
+    // SAFETY: `data` is the String that `error_text` passed, and `s` is
+    // valid for the call.
+    unsafe {
+        let text = &mut *data.cast::<String>();
+        if !s.data.is_null() {
+            let bytes = std::slice::from_raw_parts(s.data.cast::<u8>(), s.len);
+            text.push_str(&String::from_utf8_lossy(bytes));
+        }
     }
-    Ok(rc)
+    true
 }
 
-fn c_string(call: &'static str, value: &str) -> Result<CString, Error> {
-    CString::new(value).map_err(|_| Error::invalid(call, format!("NUL byte in {value:?}")))
-}
-
-fn c_path(call: &'static str, path: &Path) -> Result<CString, Error> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| Error::invalid(call, format!("NUL byte in {}", path.display())))
-}
-
-/// A NULL-terminated pointer array over `strings`, padded to the length
-/// libkrun reads. The pointers are only valid while `strings` is alive.
-fn pointer_array(strings: &[CString]) -> Vec<*const c_char> {
-    let mut pointers = vec![std::ptr::null(); KRUN_MAX_ARGS.max(strings.len() + 1)];
-    for (slot, string) in pointers.iter_mut().zip(strings) {
-        *slot = string.as_ptr();
+/// The message of a libkrun error object, which this frees.
+///
+/// # Safety
+///
+/// `handle` is an error object libkrun returned, or null.
+unsafe fn error_text(handle: ffi::Handle) -> Option<String> {
+    if handle.is_null() {
+        return None;
     }
-    pointers
+    let mut text = String::new();
+    let vtable = ffi::KrunPushStrVtable {
+        num_slots: 1,
+        reserved1: 0,
+        reserved2: 0,
+        drop: None,
+        push: push_to_string,
+    };
+    let writer = ffi::KrunVtableHandle {
+        type_tag: ffi::KRUN_PUSH_STR_TYPE_TAG,
+        metadata: 0,
+        vtable_ptr: (&raw const vtable).cast(),
+        user_data: (&raw mut text).cast(),
+    };
+    // SAFETY: the writer, its vtable and the String outlive the call, and
+    // libkrun only borrows them.
+    unsafe {
+        ffi::krun_error_message(handle, &writer);
+        ffi::krun_error_destroy(handle);
+    }
+    Some(text)
+}
+
+/// The text libkrun gives a result code.
+fn result_text(result: ffi::KrunResult) -> String {
+    // SAFETY: libkrun returns a static string for any code.
+    let s = unsafe { ffi::krun_result_message(result) };
+    if s.data.is_null() {
+        return format!("error {result:#x}");
+    }
+    // SAFETY: the string is valid for `len` bytes and lives as long as
+    // the library.
+    let bytes = unsafe { std::slice::from_raw_parts(s.data.cast::<u8>(), s.len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Turns a KrunResult and its error object into a Result.
+///
+/// # Safety
+///
+/// `err` is what the call left in its `err_out`.
+unsafe fn check(call: &'static str, result: ffi::KrunResult, err: ffi::Handle) -> Result<(), Error> {
+    if result == ffi::KRUN_RESULT_SUCCESS {
+        return Ok(());
+    }
+    // SAFETY: as the caller promised.
+    let message = unsafe { error_text(err) }.unwrap_or_else(|| result_text(result));
+    Err(Error {
+        call,
+        message,
+        detail: None,
+    })
+}
+
+/// Turns an object a call made, and its error object, into a Result.
+///
+/// # Safety
+///
+/// `err` is what the call left in its `err_out`.
+unsafe fn made(call: &'static str, handle: ffi::Handle, err: ffi::Handle) -> Result<ffi::Handle, Error> {
+    if !handle.is_null() {
+        return Ok(handle);
+    }
+    // SAFETY: as the caller promised.
+    let message = unsafe { error_text(err) }.unwrap_or_else(|| "it returned nothing".to_owned());
+    Err(Error {
+        call,
+        message,
+        detail: None,
+    })
+}
+
+/// A borrowed KrunStr over `s`, valid while `s` is.
+fn kstr(s: &str) -> ffi::KrunStr {
+    ffi::KrunStr {
+        data: s.as_ptr().cast::<c_char>(),
+        len: s.len(),
+    }
+}
+
+/// A path as a KrunStr, which has to be UTF-8.
+fn path_str<'a>(call: &'static str, path: &'a Path) -> Result<&'a str, Error> {
+    path.to_str()
+        .ok_or_else(|| Error::invalid(call, format!("{} is not UTF-8", path.display())))
 }
 
 /// Configures a VM from `config`, boots it, and runs it on the calling thread
 /// until the guest stops.
 ///
 /// On success this never returns: libkrun ends the process when the guest
-/// stops. It returns only if configuration or boot fails.
+/// stops. It returns only if configuration or boot fails. The objects made
+/// on the way are not freed then: the caller is about to exit, and libkrun
+/// owns some of them once they are handed on.
 pub fn enter(config: VmConfig) -> Result<Infallible, Error> {
     validate(&config)?;
     check_hypervisor()?;
-
-    // SAFETY: every call below passes pointers to NUL-terminated strings or
-    // arrays that outlive the call. libkrun copies what it keeps.
+    // SAFETY: every call passes objects libkrun made and has not taken,
+    // and strings and buffers that outlive the call.
     unsafe {
+        let mut err: ffi::Handle = std::ptr::null_mut();
+        let level = config.log_level as u32;
         check(
-            "krun_set_log_level",
-            ffi::krun_set_log_level(config.log_level as u32),
+            "krun_init_log",
+            ffi::krun_init_log(
+                libc::STDERR_FILENO,
+                level,
+                ffi::KRUN_LOG_STYLE_NEVER,
+                ffi::KRUN_LOG_OPTIONS_NO_ENV,
+                &mut err,
+            ),
+            err,
         )?;
-        let ctx = check("krun_create_ctx", ffi::krun_create_ctx())? as u32;
+        let vmm = build(config)?;
+        ffi::krun_vmm_run(vmm);
+    }
+    // krun_vmm_run returns only when its event loop failed, which it
+    // logged.
+    Err(Error {
+        call: "krun_vmm_run",
+        message: "the VM's event loop stopped".to_owned(),
+        detail: None,
+    })
+}
 
-        let result = configure_and_start(ctx, config);
-        // Only reached when something failed. The context is unused.
-        ffi::krun_free_ctx(ctx);
-        result
+/// # Safety
+///
+/// libkrun's logging is set up.
+unsafe fn build(config: VmConfig) -> Result<ffi::Handle, Error> {
+    let mut err: ffi::Handle = std::ptr::null_mut();
+    unsafe {
+        let payload = ffi::krun_payload_load_krunfw(&mut err);
+        let payload = made("krun_payload_load_krunfw", payload, err).map_err(|mut e| {
+            e.detail = Some(
+                "libkrun could not load libkrunfw 6, the library that holds the guest \
+                 kernel. Is it installed beside libkrun?"
+                    .to_owned(),
+            );
+            e
+        })?;
+        let cmdline = kernel_cmdline(&config);
+        ffi::krun_payload_append_cmdline(payload, kstr(&cmdline));
+
+        let devices = ffi::krun_mmio_device_manager_new();
+
+        // The console comes first, so it is hvc0, the console the kernel
+        // command line names.
+        let console_file = OpenOptions::new()
+            .append(true)
+            .open(&config.console_log)
+            .map_err(|e| Error {
+                call: "opening the console log",
+                message: e.to_string(),
+                detail: Some(config.console_log.display().to_string()),
+            })?;
+        // libkrun borrows the descriptor until the process ends.
+        let console_fd: c_int = console_file.into_raw_fd();
+        let console = ffi::krun_console_device_builder();
+        let size = ffi::KrunTermSize { cols: 80, rows: 24 };
+        let mut port = 0u32;
+        check(
+            "krun_console_builder_add_inout_port",
+            ffi::krun_console_builder_add_inout_port(
+                console,
+                kstr("console"),
+                -1,
+                console_fd,
+                &size,
+                &mut port,
+                &mut err,
+            ),
+            err,
+        )?;
+        let console = ffi::krun_console_builder_build(console, &mut err);
+        let console = made("krun_console_builder_build", console, err)?;
+        ffi::krun_mmio_device_manager_add(devices, console);
+
+        for disk in &config.disks {
+            let path = path_str("krun_block_device_new", &disk.path)?;
+            let block = ffi::krun_block_device_new(
+                kstr(&disk.id),
+                kstr(path),
+                ffi::KRUN_DISK_FORMAT_RAW,
+                &mut err,
+            );
+            let block = made("krun_block_device_new", block, err)?;
+            ffi::krun_block_device_set_read_only(block, disk.read_only);
+            ffi::krun_mmio_device_manager_add(devices, block);
+        }
+
+        if let Some(net) = config.net {
+            let fd: c_int = net.socket.into_raw_fd();
+            // No offload features: the guest computes and checks its own
+            // checksums, which is what a userspace stack on the other end
+            // expects. No flags: the agent configures the interface.
+            let mac = ffi::KrunBytes {
+                data: net.mac.as_ptr(),
+                len: net.mac.len(),
+            };
+            let device =
+                ffi::krun_net_device_new_unixstream_fd(kstr("net"), fd, mac, 0, 0, &mut err);
+            let device = made("krun_net_device_new_unixstream_fd", device, err)?;
+            ffi::krun_mmio_device_manager_add(devices, device);
+        }
+
+        // One vsock device with no TSI, the mode that proxies guest sockets
+        // through the VMM, and only the listed ports mapped.
+        let vsock = ffi::krun_vsock_device_new(ffi::GUEST_CID, 0, &mut err);
+        let vsock = made("krun_vsock_device_new", vsock, err)?;
+        for port in &config.vsock_ports {
+            let path = path_str("krun_vsock_device_add_unix_port", &port.socket_path)?;
+            ffi::krun_vsock_device_add_unix_port(vsock, port.port, kstr(path), false);
+        }
+        ffi::krun_mmio_device_manager_add(devices, vsock);
+
+        let mut builder = ffi::krun_vmm_builder_new();
+        check(
+            "krun_vmm_builder_vcpus",
+            ffi::krun_vmm_builder_vcpus(&mut builder, config.vcpus, &mut err),
+            err,
+        )?;
+        check(
+            "krun_vmm_builder_ram_mib",
+            ffi::krun_vmm_builder_ram_mib(&mut builder, config.memory_mib, &mut err),
+            err,
+        )?;
+        ffi::krun_vmm_builder_payload(&mut builder, payload);
+        ffi::krun_vmm_builder_devices(&mut builder, devices);
+        let vmm = ffi::krun_vmm_builder_build(&mut builder, &mut err);
+        made("krun_vmm_builder_build", vmm, err)
     }
 }
 
-/// How many bytes of the kernel command line the init arguments and
-/// environment may take, and how many entries of each there may be.
+/// What enclo adds to libkrun's kernel command line: the root device and
+/// its init, then init's environment.
+fn kernel_cmdline(config: &VmConfig) -> String {
+    let mut line = format!(
+        "root={} rootfstype={} ro init={}",
+        config.root.device, config.root.fstype, config.init.path
+    );
+    for entry in &config.init.env {
+        line.push(' ');
+        line.push_str(entry);
+    }
+    line
+}
+
+/// How many bytes of the kernel command line init's environment may take,
+/// and how many entries it may have.
 ///
-/// The guest kernel reads 2048 bytes of command line. libkrun's own text and,
-/// on x86-64, one entry for every device come first, so what is left for init
-/// is about 1400 bytes there. Past the limit an x86-64 guest silently loses
-/// the end of the line, devices included, and on arm64 libkrun aborts. The
-/// kernel also gives up above 32 arguments or 32 variables, some of which
-/// libkrun uses itself. Anything bigger belongs in the agent's configure
-/// message.
+/// The guest kernel reads 2048 bytes of command line. libkrun's own text
+/// and, on x86-64, one entry for every device come first, so what is left
+/// is about 1400 bytes there. libkrun panics, which aborts the process,
+/// when the line does not fit. The kernel also gives up above 32
+/// variables. Anything bigger belongs in the agent's configure message.
 const INIT_CMDLINE_BYTES: usize = 1024;
 const INIT_MAX_ENTRIES: usize = 16;
 
@@ -299,34 +595,40 @@ fn validate(config: &VmConfig) -> Result<(), Error> {
         ));
     }
 
-    let init = &config.init;
-    if init.args.len() > INIT_MAX_ENTRIES || init.env.len() > INIT_MAX_ENTRIES {
+    let env = &config.init.env;
+    if env.len() > INIT_MAX_ENTRIES {
         return Err(Error::invalid(
             "configure",
-            format!("init takes at most {INIT_MAX_ENTRIES} arguments and as many variables"),
+            format!("init takes at most {INIT_MAX_ENTRIES} variables"),
         ));
     }
-    // Each entry costs its bytes, quotes around it, and a separator.
-    let init_bytes: usize = init.args.iter().chain(&init.env).map(|v| v.len() + 3).sum();
+    // Each entry costs its bytes and a separator.
+    let init_bytes: usize = env.iter().map(|v| v.len() + 1).sum();
     if init_bytes > INIT_CMDLINE_BYTES {
         return Err(Error::invalid(
             "configure",
             format!(
-                "init arguments and environment take {init_bytes} bytes of the kernel command \
-                 line, and {INIT_CMDLINE_BYTES} is the most that fits"
+                "init's environment takes {init_bytes} bytes of the kernel command line, and \
+                 {INIT_CMDLINE_BYTES} is the most that fits"
             ),
         ));
     }
     // Everything on the kernel command line is split on spaces and quotes by
-    // the guest kernel, and libkrun aborts on anything that is not printable
+    // the guest kernel, and libkrun refuses anything that is not printable
     // ASCII, so reject values that would change its meaning or end the
-    // process.
-    for value in init
-        .args
+    // process. An environment entry without `=` would reach init as an
+    // argument instead.
+    for entry in env {
+        if !entry.contains('=') || entry.starts_with('=') {
+            return Err(Error::invalid(
+                "configure",
+                format!("{entry:?} is not a KEY=VALUE entry"),
+            ));
+        }
+    }
+    for value in env
         .iter()
-        .chain(&init.env)
-        .chain([&init.path, &config.root.device, &config.root.fstype])
-        .chain(&config.root.options)
+        .chain([&config.init.path, &config.root.device, &config.root.fstype])
     {
         let plain = value.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
         if value.is_empty() || !plain {
@@ -354,7 +656,7 @@ fn check_hypervisor() -> Result<(), Error> {
     {
         return Err(Error {
             call: "opening /dev/kvm",
-            errno: err.raw_os_error().unwrap_or(libc::EIO),
+            message: err.to_string(),
             detail: Some(
                 "KVM is missing on this host, or this user may not use it, which on \
                  most distributions takes membership of the kvm group"
@@ -365,143 +667,11 @@ fn check_hypervisor() -> Result<(), Error> {
     Ok(())
 }
 
-/// # Safety
-///
-/// `ctx` must be a context returned by `krun_create_ctx` that has not been
-/// started or freed.
-unsafe fn configure_and_start(ctx: u32, config: VmConfig) -> Result<Infallible, Error> {
-    unsafe {
-        check(
-            "krun_set_vm_config",
-            ffi::krun_set_vm_config(ctx, config.vcpus, config.memory_mib),
-        )?;
-
-        for disk in &config.disks {
-            let id = c_string("krun_add_disk2", &disk.id)?;
-            let path = c_path("krun_add_disk2", &disk.path)?;
-            check(
-                "krun_add_disk2",
-                ffi::krun_add_disk2(
-                    ctx,
-                    id.as_ptr(),
-                    path.as_ptr(),
-                    ffi::KRUN_DISK_FORMAT_RAW,
-                    disk.read_only,
-                ),
-            )?;
-        }
-
-        // The kernel first boots a tiny virtual root that holds only
-        // libkrun's own init. That init mounts this device, moves into it,
-        // and then runs ours.
-        let device = c_string("krun_set_root_disk_remount", &config.root.device)?;
-        let fstype = c_string("krun_set_root_disk_remount", &config.root.fstype)?;
-        let options = config
-            .root
-            .options
-            .as_deref()
-            .map(|o| c_string("krun_set_root_disk_remount", o))
-            .transpose()?;
-        check(
-            "krun_set_root_disk_remount",
-            ffi::krun_set_root_disk_remount(
-                ctx,
-                device.as_ptr(),
-                fstype.as_ptr(),
-                options.as_ref().map_or(std::ptr::null(), |o| o.as_ptr()),
-            ),
-        )?;
-
-        // Adding any network device turns off TSI, libkrun's mode that
-        // proxies guest sockets from inside the VMM. With no device at all,
-        // the explicit vsock below keeps it off too.
-        if let Some(net) = config.net {
-            let mut mac = net.mac;
-            let fd: c_int = net.socket.into_raw_fd();
-            // No offload features: the guest computes and checks its own
-            // checksums, which is what a userspace stack on the other end
-            // expects. No flags: the agent configures the interface.
-            check(
-                "krun_add_net_unixstream",
-                ffi::krun_add_net_unixstream(ctx, std::ptr::null(), fd, mac.as_mut_ptr(), 0, 0),
-            )?;
-        }
-
-        // One vsock device with socket hijacking off, and only the listed
-        // ports mapped.
-        check(
-            "krun_disable_implicit_vsock",
-            ffi::krun_disable_implicit_vsock(ctx),
-        )?;
-        check("krun_add_vsock", ffi::krun_add_vsock(ctx, 0))?;
-        for port in &config.vsock_ports {
-            let path = c_path("krun_add_vsock_port2", &port.socket_path)?;
-            check(
-                "krun_add_vsock_port2",
-                ffi::krun_add_vsock_port2(ctx, port.port, path.as_ptr(), false),
-            )?;
-        }
-
-        let console = c_path("krun_set_console_output", &config.console_log)?;
-        check(
-            "krun_set_console_output",
-            ffi::krun_set_console_output(ctx, console.as_ptr()),
-        )?;
-
-        // Passing NULL for the environment would copy this process's own
-        // environment into the guest, so an explicit list is always given.
-        // KRUN_INIT_PID1 makes libkrun's init exec ours in place instead of
-        // forking it, so ours is PID 1.
-        let init_path = c_string("krun_set_exec", &config.init.path)?;
-        let args = config
-            .init
-            .args
-            .iter()
-            .map(|a| c_string("krun_set_exec", a))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut env = vec![c_string("krun_set_exec", "KRUN_INIT_PID1=1")?];
-        for entry in &config.init.env {
-            env.push(c_string("krun_set_exec", entry)?);
-        }
-        let argv = pointer_array(&args);
-        let envp = pointer_array(&env);
-        check(
-            "krun_set_exec",
-            ffi::krun_set_exec(ctx, init_path.as_ptr(), argv.as_ptr(), envp.as_ptr()),
-        )?;
-
-        let rc = ffi::krun_start_enter(ctx);
-        // Reaching this line means the VM never started. libkrun prints its
-        // own reason to stderr and returns only a number. One of them has a
-        // single cause worth naming.
-        let detail = (rc == -libc::ENOENT).then(|| {
-            "libkrun could not load libkrunfw, the library that holds the guest kernel. \
-             Is it installed where the dynamic loader looks?"
-                .to_owned()
-        });
-        Err(Error {
-            call: "krun_start_enter",
-            errno: if rc < 0 { -rc } else { libc::EIO },
-            detail,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn pointer_array_is_padded_and_terminated() {
-        let strings = [CString::new("a").unwrap(), CString::new("b").unwrap()];
-        let pointers = pointer_array(&strings);
-        assert_eq!(pointers.len(), KRUN_MAX_ARGS);
-        assert_eq!(pointers[0], strings[0].as_ptr());
-        assert_eq!(pointers[1], strings[1].as_ptr());
-        assert!(pointers[2..].iter().all(|p| p.is_null()));
-    }
-
-    fn config(memory_mib: u32, args: Vec<String>, env: Vec<String>) -> VmConfig {
+    fn config(memory_mib: u32, env: Vec<String>) -> VmConfig {
         VmConfig {
             vcpus: 1,
             memory_mib,
@@ -513,11 +683,9 @@ mod tests {
             root: RootDisk {
                 device: "/dev/vda".to_owned(),
                 fstype: "erofs".to_owned(),
-                options: Some("ro".to_owned()),
             },
             init: Init {
                 path: "/enclo-agent".to_owned(),
-                args,
                 env,
             },
             net: None,
@@ -529,8 +697,16 @@ mod tests {
 
     #[test]
     fn a_plain_configuration_is_valid() {
-        let env = vec!["MODE=test".to_owned()];
-        validate(&config(1024, vec!["--verbose".to_owned()], env)).unwrap();
+        validate(&config(1024, vec!["MODE=test".to_owned()])).unwrap();
+    }
+
+    #[test]
+    fn the_command_line_names_the_root_and_init_then_the_environment() {
+        let line = kernel_cmdline(&config(1024, vec!["A=1".to_owned(), "B=2".to_owned()]));
+        assert_eq!(
+            line,
+            "root=/dev/vda rootfstype=erofs ro init=/enclo-agent A=1 B=2"
+        );
     }
 
     #[test]
@@ -548,26 +724,27 @@ mod tests {
 
     #[test]
     fn init_cannot_outgrow_the_kernel_command_line() {
-        let long = vec!["x".repeat(INIT_CMDLINE_BYTES)];
-        let err = validate(&config(1024, long, Vec::new())).unwrap_err();
+        let long = vec![format!("A={}", "x".repeat(INIT_CMDLINE_BYTES))];
+        let err = validate(&config(1024, long)).unwrap_err();
         assert!(err.to_string().contains("kernel command line"), "{err}");
 
         let many = vec!["A=1".to_owned(); INIT_MAX_ENTRIES + 1];
-        let err = validate(&config(1024, Vec::new(), many)).unwrap_err();
+        let err = validate(&config(1024, many)).unwrap_err();
         assert!(err.to_string().contains("at most"), "{err}");
     }
 
     #[test]
-    fn values_the_kernel_would_split_or_libkrun_would_abort_on_are_refused() {
-        for bad in [
-            "two words",
-            "quo\"te",
-            "tab\there",
-            "",
-            "caf\u{e9}",
-            "bell\u{7}",
-        ] {
-            let err = validate(&config(1024, vec![bad.to_owned()], Vec::new())).unwrap_err();
+    fn an_entry_without_a_value_is_refused() {
+        for bad in ["word", "=1"] {
+            let err = validate(&config(1024, vec![bad.to_owned()])).unwrap_err();
+            assert!(err.to_string().contains("KEY=VALUE"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn values_the_kernel_would_split_or_libkrun_would_refuse_are_refused() {
+        for bad in ["A=two words", "A=quo\"te", "A=tab\there", "A=caf\u{e9}", "A=bell\u{7}"] {
+            let err = validate(&config(1024, vec![bad.to_owned()])).unwrap_err();
             assert!(
                 err.to_string().contains("kernel command line"),
                 "{bad:?}: {err}"
@@ -577,9 +754,9 @@ mod tests {
 
     #[test]
     fn error_names_the_call_and_the_reason() {
-        let err = check("krun_add_disk2", -libc::ENOENT).unwrap_err();
+        let err = Error::invalid("krun_block_device_new", "no such file");
         let text = err.to_string();
-        assert!(text.starts_with("krun_add_disk2 failed: "), "{text}");
-        assert!(text.contains("No such file"), "{text}");
+        assert!(text.starts_with("krun_block_device_new failed: "), "{text}");
+        assert!(text.contains("no such file"), "{text}");
     }
 }

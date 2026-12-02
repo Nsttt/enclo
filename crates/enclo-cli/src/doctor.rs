@@ -176,7 +176,7 @@ fn confinement_detail(record: Option<&[u8]>, dist: &Dist) -> Result<String> {
         .filter(|dir| dir.file_name().is_some_and(|name| name == "libexec"))
         .and_then(Path::parent)
         .map(|root| root.join("lib"))
-        .filter(|lib| lib.join("libkrun.1.dylib").is_file())
+        .filter(|lib| lib.join("libkrun.2.dylib").is_file())
         .and_then(|lib| lib.canonicalize().ok());
     let libkrun = record["libkrun"].as_str().map(Path::new);
     if let (Some(lib), Some(libkrun)) = (&bundled, libkrun) {
@@ -615,14 +615,14 @@ mod tests {
         let tmp = TempDir::new("doctor-confinement");
         let dev = Dist::in_dir(tmp.path());
         let seatbelt =
-            br#"{"confinement":"seatbelt","libkrun":"/opt/homebrew/lib/libkrun.1.dylib"}"#;
+            br#"{"confinement":"seatbelt","libkrun":"/opt/homebrew/lib/libkrun.2.dylib"}"#;
         let detail = confinement_detail(Some(seatbelt), &dev).unwrap();
         assert!(
             detail.starts_with("the VM process ran under its Seatbelt profile"),
             "{detail}"
         );
         assert!(
-            detail.ends_with("It ran libkrun from /opt/homebrew/lib/libkrun.1.dylib."),
+            detail.ends_with("It ran libkrun from /opt/homebrew/lib/libkrun.2.dylib."),
             "{detail}"
         );
         let none = confinement_detail(Some(br#"{"confinement":"none"}"#), &dev).unwrap();
@@ -636,7 +636,7 @@ mod tests {
         let root = tmp.path().join("release");
         fs::create_dir_all(root.join("libexec")).unwrap();
         fs::create_dir_all(root.join("lib")).unwrap();
-        fs::write(root.join("lib/libkrun.1.dylib"), "").unwrap();
+        fs::write(root.join("lib/libkrun.2.dylib"), "").unwrap();
         let release = Dist {
             shim: root.join("libexec/enclo-shim"),
             ..dev.clone()
@@ -648,7 +648,7 @@ mod tests {
         assert!(err.contains("not the libkrun bundled in"), "{err}");
         let lib = root.join("lib").canonicalize().unwrap();
         let ours = format!(
-            r#"{{"confinement":"seatbelt","libkrun":"{}/libkrun.1.dylib"}}"#,
+            r#"{{"confinement":"seatbelt","libkrun":"{}/libkrun.2.dylib"}}"#,
             lib.display()
         );
         let detail = confinement_detail(Some(ours.as_bytes()), &release).unwrap();

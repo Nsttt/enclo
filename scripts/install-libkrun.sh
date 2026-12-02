@@ -1,31 +1,34 @@
 #!/usr/bin/env bash
-# Installs libkrun and libkrunfw on a Linux host whose distribution does not
-# package the versions enclo needs.
+# Installs libkrun and libkrunfw system-wide on a Linux host.
 #
 #   scripts/install-libkrun.sh [prefix]
 #
-# Fedora 43 and openSUSE Tumbleweed package both. Their libkrun-devel package
-# was all it took there on arm64, in containers, and this script has not been
-# run on either. Debian and Ubuntu releases do not package them, so this
-# builds libkrun from its source release and unpacks the libkrunfw binary its
-# project publishes, which saves building a kernel.
+# enclo needs libkrun 2 and libkrunfw 6, which no distribution packages yet:
+# Fedora and openSUSE package libkrun 1, whose API is a different one. This
+# builds libkrun from the commit of its main branch that
+# scripts/build-vmm.sh pins, and unpacks the libkrunfw binary its project
+# publishes, which saves building a kernel. `make shim` does not need this:
+# it uses scripts/build-vmm.sh's copies in guest/out/vmm.
 #
 # Both end up in <prefix>/lib64, with the header in <prefix>/include. The
 # default prefix is /usr/local, which needs root, and root needs cargo on its
 # PATH. Any other directory works without root: the build then finds the
 # libraries through LIBKRUN_LIB_DIR, which this script prints at the end.
 #
-# Needs cargo, a C compiler with the static C library (libc6-dev on Debian,
+# Needs cargo with the <arch>-unknown-linux-musl target, for libkrun's guest
+# init, a C compiler with the static C library (libc6-dev on Debian,
 # glibc-static on Fedora), libclang, make, curl and tar. Downloads and the
 # build tree are kept in guest/out/cache, so a second run is quick.
 
 set -euo pipefail
 
-LIBKRUN_VERSION=1.19.8
-LIBKRUN_SHA256=8896c71117462f868f41d26efd157c3270091814eaab3af27ca70c6857a85eb2
-LIBKRUNFW_VERSION=5.6.4
-LIBKRUNFW_SHA256_x86_64=25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64
-LIBKRUNFW_SHA256_aarch64=c031d9b582b766b921701e2427c0feb318e63c38207796ef196b613f311de98e
+# The same pins as scripts/build-vmm.sh.
+LIBKRUN_COMMIT=737df7fd84b9d1cbdbe1be602969af478e80cc25
+LIBKRUN_VERSION=2.0.0
+LIBKRUN_SHA256=98d2f56d38d52a77ce08678f0df1a60842a8f6761875468f7f4e676d30e51e1e
+LIBKRUNFW_VERSION=6.0.0
+LIBKRUNFW_SHA256_x86_64=fdc1ff9ea506d20f1334af4fe64ba20f5a8dedeccbfacaf5fc8b030cb0465fe0
+LIBKRUNFW_SHA256_aarch64=11c3501f9d652bd28e71ba3d521005c50fba9dae3b8b3a73c45881b17ca01455
 
 die() {
     echo "install-libkrun: $*" >&2
@@ -103,17 +106,17 @@ install -m 0755 "$fw_library" "$libdir/"
 ln -sf "libkrunfw.so.$LIBKRUNFW_VERSION" "$libdir/libkrunfw.so.${LIBKRUNFW_VERSION%%.*}"
 ln -sf "libkrunfw.so.${LIBKRUNFW_VERSION%%.*}" "$libdir/libkrunfw.so"
 
-echo "==> libkrun $LIBKRUN_VERSION (from source)"
-source_tarball=$cache/libkrun-$LIBKRUN_VERSION.tar.gz
-fetch "https://github.com/libkrun/libkrun/archive/refs/tags/v$LIBKRUN_VERSION.tar.gz" \
+echo "==> libkrun $LIBKRUN_VERSION at ${LIBKRUN_COMMIT:0:12} (from source)"
+source_tarball=$cache/libkrun-$LIBKRUN_COMMIT.tar.gz
+fetch "https://github.com/libkrun/libkrun/archive/$LIBKRUN_COMMIT.tar.gz" \
     "$source_tarball" "$LIBKRUN_SHA256"
-build=$cache/libkrun-$LIBKRUN_VERSION
+build=$cache/libkrun-$LIBKRUN_COMMIT
 if [ ! -f "$build/Makefile" ]; then
     rm -rf "$build"
     tar -xzf "$source_tarball" -C "$cache"
 fi
 # BLK and NET turn on the block and network devices. Without them the
-# library lacks three of the functions enclo calls. PREFIX is on both lines
+# library lacks two of the functions enclo calls. PREFIX is on both lines
 # because the build writes it into libkrun.pc.
 make -C "$build" BLK=1 NET=1 PREFIX="$prefix"
 make -C "$build" BLK=1 NET=1 PREFIX="$prefix" install

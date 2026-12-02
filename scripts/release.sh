@@ -13,9 +13,9 @@
 #     install.sh                            Linux: installs the tree under a prefix
 #     bin/enclo
 #     libexec/enclo-shim                    on macOS signed with the hypervisor entitlement
-#     lib/libkrun.1.dylib                   the project's own builds, found by the
-#     lib/libkrunfw.5.dylib                 shim at @loader_path/../lib, or on Linux
-#                                           lib/libkrun.so.1 and lib/libkrunfw.so.5
+#     lib/libkrun.2.dylib                   the project's own builds, found by the
+#     lib/libkrunfw.6.dylib                 shim at @loader_path/../lib, or on Linux
+#                                           lib/libkrun.so.2 and lib/libkrunfw.so.6
 #                                           at $ORIGIN/../lib
 #     share/enclo/system.erofs              the guest agent
 #     share/enclo/rootfs.json               the pin of the image sandboxes boot
@@ -187,7 +187,7 @@ if [ "$platform" = linux-x86_64 ]; then
 fi
 install -m 0755 "$shim" "$stage/libexec/enclo-shim"
 if [ "$platform" = darwin-arm64 ]; then
-    install -m 0755 "$vmm/lib/libkrun.1.dylib" "$vmm/lib/libkrunfw.5.dylib" "$stage/lib/"
+    install -m 0755 "$vmm/lib/libkrun.2.dylib" "$vmm/lib/libkrunfw.6.dylib" "$stage/lib/"
 
     # The shim was linked against the libraries in $vmm/lib, whose install
     # names are already @rpath/..., and the build added that directory as an
@@ -196,11 +196,11 @@ if [ "$platform" = darwin-arm64 ]; then
         install_name_tool -delete_rpath "$rpath" "$stage/libexec/enclo-shim"
     done
     install_name_tool -add_rpath @loader_path/../lib "$stage/libexec/enclo-shim"
-    otool -L "$stage/libexec/enclo-shim" | grep -q '@rpath/libkrun\.1\.dylib' ||
-        die "the shim does not link @rpath/libkrun.1.dylib: $(otool -L "$stage/libexec/enclo-shim" | grep -i krun)"
+    otool -L "$stage/libexec/enclo-shim" | grep -q '@rpath/libkrun\.2\.dylib' ||
+        die "the shim does not link @rpath/libkrun.2.dylib: $(otool -L "$stage/libexec/enclo-shim" | grep -i krun)"
     [ "$(otool -l "$stage/libexec/enclo-shim" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')" = @loader_path/../lib ] ||
         die "the shim's rpaths are not just @loader_path/../lib"
-    for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.1.dylib" "$stage/lib/libkrunfw.5.dylib"; do
+    for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.2.dylib" "$stage/lib/libkrunfw.6.dylib"; do
         ! holds_home "$binary" || die "$binary still holds a path of this build"
     done
     # Changing the load commands breaks the signature, and the shim needs the
@@ -208,25 +208,25 @@ if [ "$platform" = darwin-arm64 ]; then
     scripts/sign-macos.sh "$stage/libexec/enclo-shim"
     codesign -d --entitlements - "$stage/libexec/enclo-shim" 2>&1 | grep -q com.apple.security.hypervisor ||
         die "the staged shim is signed without the hypervisor entitlement"
-    for file in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.1.dylib" "$stage/lib/libkrunfw.5.dylib" \
+    for file in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.2.dylib" "$stage/lib/libkrunfw.6.dylib" \
         "$stage/bin/enclo"; do
         codesign --verify "$file" || die "$file's signature does not verify"
     done
 else
-    install -m 0755 "$vmm/lib/libkrun.so.1" "$vmm/lib/libkrunfw.so.5" "$stage/lib/"
+    install -m 0755 "$vmm/lib/libkrun.so.2" "$vmm/lib/libkrunfw.so.6" "$stage/lib/"
 
     # libkrun opens libkrunfw by name while it runs, which only the older
     # DT_RPATH covers, so the shim gets that and not DT_RUNPATH.
     patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$stage/libexec/enclo-shim"
     readelf -d "$stage/libexec/enclo-shim" | grep -q 'Library rpath: \[\$ORIGIN/../lib\]' ||
         die "the shim's rpath is not just \$ORIGIN/../lib: $(readelf -d "$stage/libexec/enclo-shim" | grep -i path)"
-    readelf -d "$stage/libexec/enclo-shim" | grep -q 'NEEDED.*\[libkrun\.so\.1\]' ||
-        die "the shim does not link libkrun.so.1"
-    for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.so.1" "$stage/lib/libkrunfw.so.5"; do
+    readelf -d "$stage/libexec/enclo-shim" | grep -q 'NEEDED.*\[libkrun\.so\.2\]' ||
+        die "the shim does not link libkrun.so.2"
+    for binary in "$stage/libexec/enclo-shim" "$stage/lib/libkrun.so.2" "$stage/lib/libkrunfw.so.6"; do
         ! holds_home "$binary" || die "$binary still holds a path of this build"
     done
     # The newest glibc symbol version each binary asks for.
-    for binary in "$stage/bin/enclo" "$stage/libexec/enclo-shim" "$stage/lib/libkrun.so.1"; do
+    for binary in "$stage/bin/enclo" "$stage/libexec/enclo-shim" "$stage/lib/libkrun.so.2"; do
         newest=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
         if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$GLIBC_BASELINE" | sort -V | tail -n 1)" != "$GLIBC_BASELINE" ]; then
             die "$(basename "$binary") needs glibc $newest, newer than $GLIBC_BASELINE. Build on an older distribution"
@@ -246,8 +246,11 @@ mv "$repo/target/dist/rootfs.json" "$stage/share/enclo/rootfs.json"
 # source a binary has to come with, and Wolfi is a collection of its own.
 licenses=$stage/share/licenses
 mkdir -p "$licenses/libkrun" "$licenses/libkrunfw" "$licenses/wolfi"
-tar -xzOf "guest/out/cache/libkrun-$(sed -n 's/^libkrun //p' "$vmm/VERSIONS").tar.gz" \
-    "libkrun-$(sed -n 's/^libkrun //p' "$vmm/VERSIONS")/LICENSE" >"$licenses/libkrun/LICENSE"
+# VERSIONS says `libkrun 2.0.0 (<commit>)`, and the source is that commit's.
+libkrun_commit=$(sed -n 's/^libkrun .*(\(.*\))$/\1/p' "$vmm/VERSIONS")
+[ -n "$libkrun_commit" ] || die "$vmm/VERSIONS names no libkrun commit. Run scripts/build-vmm.sh again"
+tar -xzOf "guest/out/cache/libkrun-$libkrun_commit.tar.gz" \
+    "libkrun-$libkrun_commit/LICENSE" >"$licenses/libkrun/LICENSE"
 cp "$vmm/LICENSE-LGPL-2.1-only" "$vmm/LICENSE-GPL-2.0-only" "$licenses/libkrunfw/"
 cat >"$licenses/libkrunfw/SOURCE" <<EOF
 The libkrunfw in lib/ is libkrunfw $(sed -n 's/^libkrunfw //p' "$vmm/VERSIONS"): on macOS built here

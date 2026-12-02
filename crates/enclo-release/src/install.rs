@@ -8,8 +8,8 @@
 //!   bin/enclo
 //!   libexec/enclo-shim                 signed with the hypervisor entitlement
 //!   libexec/mkfs.erofs
-//!   lib/libkrun.1.dylib                the project's own builds, found by the
-//!   lib/libkrunfw.5.dylib              shim at @loader_path/../lib
+//!   lib/libkrun.2.dylib                the project's own builds, found by the
+//!   lib/libkrunfw.6.dylib              shim at @loader_path/../lib
 //!   share/enclo/system.erofs
 //!   share/enclo/rootfs.json            the pin of the root image sandboxes
 //!                                      boot, which is downloaded on first use
@@ -254,7 +254,7 @@ mod tests {
         let files: &[(&str, &[u8])] = &[
             ("bin/enclo", b"cli"),
             ("libexec/enclo-shim", b"shim"),
-            ("lib/libkrun.1.dylib", b"vmm"),
+            ("lib/libkrun.2.dylib", b"vmm"),
             ("share/enclo/system.erofs", b"system"),
             ("LICENSE", b"MIT"),
         ];
@@ -289,7 +289,7 @@ mod tests {
         for name in [
             "bin/enclo",
             "libexec/enclo-shim",
-            "lib/libkrun.1.dylib",
+            "lib/libkrun.2.dylib",
             "share/enclo/system.erofs",
             "share/enclo/sandbox-template.ext4.sparse",
             "LICENSE",
@@ -335,7 +335,7 @@ mod tests {
             .unwrap();
         assert_eq!(copy, dist.join("0.3.0"));
         assert_eq!(fs::read(copy.join("libexec/enclo-shim")).unwrap(), b"shim");
-        assert_eq!(fs::read(copy.join("lib/libkrun.1.dylib")).unwrap(), b"vmm");
+        assert_eq!(fs::read(copy.join("lib/libkrun.2.dylib")).unwrap(), b"vmm");
         assert_eq!(
             fs::read(copy.join("share/enclo/system.erofs")).unwrap(),
             b"system"
