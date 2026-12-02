@@ -12,10 +12,14 @@
 //! direction, and a boot that fails halfway. A guest that stopped with its
 //! disk mounted would cost the sandbox its latest writes.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -32,6 +36,7 @@ use crate::mounts::{self, Tried};
 use crate::reaper;
 use crate::sys;
 use crate::table::{self, Table};
+use crate::user;
 
 /// Where the agent assembles the workload root. `/run` is a tmpfs, because
 /// the system image the agent boots from is read-only.
@@ -41,9 +46,30 @@ const RW_DIR: &str = "/run/enclo/rw";
 const UPPER_DIR: &str = "/run/enclo/rw/upper";
 const WORK_DIR: &str = "/run/enclo/rw/work";
 pub const ROOT_DIR: &str = "/run/enclo/root";
+/// The bind mount that pins the workload's mount namespace, whose root is
+/// `ROOT_DIR`. Commands, the boot hook and the file helpers join it.
+pub const WORKLOAD_NS: &str = "/run/enclo/workload.ns";
+
+/// Set once the workload's namespace is pinned. Without it, commands
+/// enter `ROOT_DIR` with chroot, as they did before there was one.
+pub static NAMESPACED: AtomicBool = AtomicBool::new(false);
 
 /// Kernel filesystems the workload expects, bound from the agent's own mounts.
 const BOUND: [&str; 3] = ["dev", "proc", "sys"];
+
+/// Directories of the image that are kept on the writable disk itself, by
+/// the name of their directory on it, and bound into the root instead of
+/// sitting in the overlay. Docker stacks overlays of its own in
+/// `/var/lib/docker`, and the kernel refuses an overlay whose upper
+/// directory is on another overlay. Only an image that has the directory
+/// gets it.
+const ON_DISK: [(&str, &str); 1] = [("var/lib/docker", "docker")];
+
+/// What an image runs at every boot, as root and in the background, such
+/// as the service that starts Docker. Its output goes to `BOOT_LOG`. Both
+/// are paths in the workload root.
+const BOOT_HOOK: &str = "/etc/enclo/boot";
+const BOOT_LOG: &str = "var/log/enclo-boot.log";
 
 /// What the writable disk is mounted with when it is ext4. An error makes
 /// it read-only, which a command sees as failed writes, where the default
@@ -129,6 +155,7 @@ fn session(agent_start: u64) -> io::Result<()> {
                 capability::FS_FREEZE,
                 capability::CLOCK,
                 capability::FS_TAR,
+                capability::EXEC_USER,
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -296,6 +323,11 @@ fn apply(configure: &Configure) -> io::Result<Ready> {
         configure_network(network)?;
     }
     let network_up_boot_ns = sys::boot_ns();
+    // A hook that cannot start is the image's problem, and the sandbox
+    // still serves commands.
+    if let Err(e) = start_boot_hook() {
+        eprintln!("enclo-agent: the image's boot hook did not start: {e}");
+    }
 
     Ok(Ready {
         kernel_release: fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -311,6 +343,12 @@ fn apply(configure: &Configure) -> io::Result<Ready> {
 
 /// Stacks the writable disk on the read-only root image with overlayfs.
 fn mount_root(root: &RootMount) -> io::Result<()> {
+    // The guest's init leaves every mount shared, and the kernel refuses
+    // pivot_root to a process whose root sits on a shared mount. A
+    // container runtime in the sandbox needs pivot_root, and nothing here
+    // needs a mount to propagate, so every mount is private, and so is
+    // each one made after this.
+    sys::mount("none", "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
     sys::mount(
         "tmpfs",
         RUN_DIR,
@@ -356,7 +394,105 @@ fn mount_root(root: &RootMount) -> io::Result<()> {
             None,
         )?;
     }
+
+    for (path, name) in ON_DISK {
+        let target = format!("{ROOT_DIR}/{path}");
+        // A real directory only: a link could point the bind anywhere.
+        if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let source = format!("{RW_DIR}/{name}");
+        if !Path::new(&source).is_dir() {
+            fs::create_dir(&source)?;
+            // The directory in the image says who may enter it.
+            let mode = fs::metadata(&target)?.permissions().mode() & 0o7777;
+            fs::set_permissions(&source, fs::Permissions::from_mode(mode))?;
+        }
+        sys::mount(&source, &target, None, libc::MS_BIND, None)?;
+    }
+
+    // Last, so the namespace starts with every mount above. A guest
+    // without one still serves commands, from a chroot.
+    match sys::make_root_namespace(ROOT_DIR, WORKLOAD_NS) {
+        Ok(()) => NAMESPACED.store(true, Ordering::SeqCst),
+        Err(e) => eprintln!("enclo-agent: commands run in a chroot: {e}"),
+    }
     Ok(())
+}
+
+/// Puts a child of the agent in the workload root, by its namespace when
+/// there is one and by chroot when not. The caller opens `ns` before the
+/// fork. Async-signal-safe.
+///
+/// # Safety
+///
+/// For the time between fork and exec: it makes system calls only.
+pub unsafe fn enter_workload(ns: Option<std::os::fd::RawFd>, root: &std::ffi::CStr) -> bool {
+    // SAFETY: system calls on a descriptor and a string the caller owns.
+    unsafe {
+        match ns {
+            Some(fd) => sys::enter_namespace(fd) == 0,
+            None => libc::chroot(root.as_ptr()) == 0 && libc::chdir(c"/".as_ptr()) == 0,
+        }
+    }
+}
+
+/// The workload's namespace, opened for a child to join, when there is one.
+pub fn workload_ns() -> io::Result<Option<File>> {
+    if NAMESPACED.load(Ordering::SeqCst) {
+        File::open(WORKLOAD_NS).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Starts the image's boot hook, when it has one, and returns at once. It
+/// runs as root in the workload root, in a session of its own, with the
+/// image's environment. Nothing waits for it: the reaper collects it like
+/// any other orphan, and a power-off ends it with everything else.
+fn start_boot_hook() -> io::Result<()> {
+    let root = Path::new(ROOT_DIR);
+    let hook = root.join(BOOT_HOOK.trim_start_matches('/'));
+    match fs::metadata(&hook) {
+        Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => {}
+        _ => return Ok(()),
+    }
+    let log_path = root.join(BOOT_LOG);
+    if let Some(dir) = log_path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let log = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)?;
+    let mut command = Command::new(BOOT_HOOK);
+    command
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .envs(user::image_env(root))
+        .env("HOME", "/root")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    let root = std::ffi::CString::new(ROOT_DIR).expect("constant has no NUL");
+    let ns = workload_ns()?;
+    let ns_fd = ns.as_ref().map(AsRawFd::as_raw_fd);
+    // SAFETY: setsid and the calls of enter_workload are async-signal-safe,
+    // and the string and the descriptor were made before the fork.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || !enter_workload(ns_fd, &root) {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // Dropped without a wait: the reaper collects it.
+    command.spawn().map(drop)
 }
 
 fn parse_v4(what: &str, value: &str) -> io::Result<Ipv4Addr> {
@@ -552,6 +688,13 @@ fn teardown(table: &Table, grace_ms: u32) -> (bool, String) {
 
     sys::sync();
     clear_the_root(&mut problems);
+    // With no process left in it, the namespace goes with its pin, and
+    // with it every mount a command made there.
+    if NAMESPACED.load(Ordering::SeqCst) {
+        if let Err(e) = unmount(WORKLOAD_NS.as_bytes(), libc::MNT_DETACH) {
+            problems.push(e.to_string());
+        }
+    }
     let clean = mounts::release_disk(&mut Mounts, ROOT_DIR, RW_DIR, &mut problems);
     if let Err(e) = unmount(LOWER_DIR.as_bytes(), 0) {
         problems.push(e.to_string());

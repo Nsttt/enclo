@@ -77,6 +77,97 @@ pub fn umount(target: &[u8], flags: c_int) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes the workload's mount namespace: a copy of this one whose root is
+/// `root`, as a real system's is, and pins it with a bind mount on `pin`,
+/// a file in this namespace. A command enters it with [`enter_namespace`].
+///
+/// A child does the work, because a process with threads, as the agent
+/// has, cannot leave its mount namespace. It copies the namespace, turns
+/// `root` into the namespace's root with pivot_root, drops the old root
+/// beneath it, and waits for the agent to pin the result.
+///
+/// A chroot would do for most programs, and enclo used one. But a process
+/// that joins a namespace with setns lands at the namespace's root, so in
+/// a chroot `docker exec` finds the agent's system image there and not the
+/// container.
+pub fn make_root_namespace(root: &str, pin: &str) -> io::Result<()> {
+    let c_root = cstr(root)?;
+    let c_dot = cstr(".")?;
+    let c_slash = cstr("/")?;
+    std::fs::File::create(pin)?;
+    let mut ready = [0 as c_int; 2];
+    let mut go = [0 as c_int; 2];
+    // SAFETY: two arrays of two descriptors each.
+    if unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+        || unsafe { libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+    {
+        return Err(os_error("pipe"));
+    }
+    // SAFETY: the child calls only async-signal-safe functions, on memory
+    // allocated before the fork, and ends with _exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(os_error("fork"));
+    }
+    if pid == 0 {
+        // SAFETY: as above.
+        unsafe {
+            let ok = libc::unshare(libc::CLONE_NEWNS) == 0
+                && libc::chdir(c_root.as_ptr()) == 0
+                && libc::syscall(libc::SYS_pivot_root, c_dot.as_ptr(), c_dot.as_ptr()) == 0
+                && libc::umount2(c_dot.as_ptr(), libc::MNT_DETACH) == 0
+                && libc::chdir(c_slash.as_ptr()) == 0;
+            let byte: u8 = u8::from(ok);
+            libc::write(ready[1], (&byte as *const u8).cast(), 1);
+            let mut scratch = 0u8;
+            libc::read(go[0], (&mut scratch as *mut u8).cast(), 1);
+            libc::_exit(0);
+        }
+    }
+    // SAFETY: descriptors this process made above, each closed once.
+    unsafe {
+        libc::close(ready[1]);
+        libc::close(go[0]);
+    }
+    let mut byte = 0u8;
+    // SAFETY: one byte into a local.
+    let read = unsafe { libc::read(ready[0], (&mut byte as *mut u8).cast(), 1) };
+    let pinned = if read == 1 && byte == 1 {
+        mount(
+            &format!("/proc/{pid}/ns/mnt"),
+            pin,
+            None,
+            libc::MS_BIND,
+            None,
+        )
+    } else {
+        Err(io::Error::other(
+            "the child that makes the workload's mount namespace could not pivot into it",
+        ))
+    };
+    // SAFETY: the release, then the wait for the child, which exits at once.
+    unsafe {
+        libc::write(go[1], [1u8].as_ptr().cast(), 1);
+        libc::close(go[1]);
+        libc::close(ready[0]);
+        let mut status: c_int = 0;
+        libc::waitpid(pid, &mut status, 0);
+    }
+    pinned
+}
+
+/// Joins the mount namespace pinned at `ns`, which puts the caller at its
+/// root. Meant for a child between fork and exec, so it allocates nothing:
+/// `ns` is a descriptor the parent opened.
+///
+/// # Safety
+///
+/// Async-signal-safe: it makes one system call.
+pub unsafe fn enter_namespace(ns: RawFd) -> c_int {
+    // SAFETY: setns on a descriptor; the kernel checks what it is.
+    unsafe { libc::setns(ns, libc::CLONE_NEWNS) }
+}
+
 /// Whether some filesystem still holds the block device `device`.
 ///
 /// An exclusive open of a block device is refused while a filesystem is

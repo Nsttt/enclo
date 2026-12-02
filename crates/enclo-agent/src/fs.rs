@@ -7,7 +7,9 @@
 //! are the workload's.
 //!
 //! - `tar-in DEST` makes DEST and its parents, then extracts the archive on
-//!   stdin into it with `enclo_tar::Unpacker`, owned by root. SIGTERM ends
+//!   stdin into it with `enclo_tar::Unpacker`. What it makes belongs to the
+//!   image's own user, the one commands run as, or to root in an image
+//!   that names none. SIGTERM ends
 //!   it with the file it was writing removed, so a cut transfer leaves only
 //!   whole files.
 //! - `tar-out PATH` writes PATH to stdout: a directory as `.` and the tree
@@ -30,7 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use enclo_tar::{Error, Policy, Reader, Unpacker, Writer, pack};
 
-use crate::guest::ROOT_DIR;
+use crate::guest::{ROOT_DIR, WORKLOAD_NS};
+use crate::user;
 
 const EXIT_OK: i32 = 0;
 const EXIT_FAILED: i32 = 1;
@@ -44,6 +47,9 @@ const NAMED_SKIPS: usize = 20;
 /// Raised by SIGTERM during `tar-in`.
 static TERMINATED: AtomicBool = AtomicBool::new(false);
 
+/// The path the helper works on, with `~` expanded, for the summary line.
+static RESOLVED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 extern "C" fn on_term(_: libc::c_int) {
     TERMINATED.store(true, Ordering::Relaxed);
 }
@@ -56,8 +62,8 @@ pub fn helper(args: &[OsString]) -> ! {
             EXIT_FAILED
         }
         Ok(()) => match args {
-            [op, dest] if op == "tar-in" => tar_in(Path::new(dest)),
-            [op, path] if op == "tar-out" => tar_out(Path::new(path)),
+            [op, dest] if op == "tar-in" => tar_in(&expand_home(dest)),
+            [op, path] if op == "tar-out" => tar_out(&expand_home(path)),
             _ => {
                 eprintln!("usage: enclo-agent fs tar-in DEST | tar-out PATH");
                 EXIT_USAGE
@@ -67,7 +73,18 @@ pub fn helper(args: &[OsString]) -> ! {
     std::process::exit(code)
 }
 
+/// Enters the workload's mount namespace, so the helper sees what its
+/// commands see, mounts they made included. Into its root by chroot when
+/// the agent could not make one: the pin is then an empty file, which
+/// setns refuses.
 fn enter_root() -> io::Result<()> {
+    if let Ok(ns) = File::open(WORKLOAD_NS) {
+        // SAFETY: one system call on a descriptor this process holds; it
+        // has no other threads.
+        if unsafe { crate::sys::enter_namespace(std::os::fd::AsRawFd::as_raw_fd(&ns)) } == 0 {
+            return std::env::set_current_dir("/");
+        }
+    }
     let root = CString::new(ROOT_DIR).expect("a constant without NUL");
     // SAFETY: a NUL-terminated path; this process has no other threads.
     if unsafe { libc::chroot(root.as_ptr()) } != 0 {
@@ -76,11 +93,56 @@ fn enter_root() -> io::Result<()> {
     std::env::set_current_dir("/")
 }
 
+/// `~` and `~/...` in the home of the image's user, the one commands run
+/// as. Anything else as it is.
+fn expand_home(path: &OsString) -> std::path::PathBuf {
+    let bytes = path.as_bytes();
+    let rest = match bytes {
+        b"~" => Some(&b""[..]),
+        [b'~', b'/', rest @ ..] => Some(rest),
+        _ => None,
+    };
+    let expanded = match rest {
+        Some(rest) => {
+            let home = user::resolve(Path::new("/"), "")
+                .map_or_else(|_| "/root".to_owned(), |account| account.home);
+            let mut full = Path::new(&home).to_path_buf();
+            if !rest.is_empty() {
+                full.push(std::ffi::OsStr::from_bytes(rest));
+            }
+            full
+        }
+        None => Path::new(path).to_path_buf(),
+    };
+    let _ = RESOLVED.set(expanded.to_string_lossy().into_owned());
+    expanded
+}
+
+/// A JSON string, for the one value in the summary that is not a number.
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Prints the summary line and returns `code`.
 fn report(code: i32, files: u64, dirs: u64, links: u64, bytes: u64, skipped: usize) -> i32 {
+    let path = RESOLVED
+        .get()
+        .map(|path| format!(",\"path\":{}", json_string(path)))
+        .unwrap_or_default();
     eprintln!(
         "{{\"files\":{files},\"dirs\":{dirs},\"links\":{links},\"bytes\":{bytes},\
-         \"skipped\":{skipped}}}"
+         \"skipped\":{skipped}{path}}}"
     );
     code
 }
@@ -92,6 +154,29 @@ fn exit_for(e: &Error) -> i32 {
         }
         _ => EXIT_FAILED,
     }
+}
+
+/// `create_dir_all`, with each directory it makes given to `owner`, so a
+/// push to a path that did not exist leaves no directory the user cannot
+/// write to between its home and the files.
+fn make_dirs(dest: &Path, owner: (u32, u32)) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut at = Some(dest);
+    while let Some(dir) = at {
+        if fs::symlink_metadata(dir).is_ok() {
+            break;
+        }
+        missing.push(dir);
+        at = dir.parent();
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => std::os::unix::fs::chown(dir, Some(owner.0), Some(owner.1))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn tar_in(dest: &Path) -> i32 {
@@ -109,7 +194,15 @@ fn tar_in(dest: &Path) -> i32 {
         eprintln!("enclo-agent fs: {} is not an absolute path", dest.display());
         return report(EXIT_USAGE, 0, 0, 0, 0, 0);
     }
-    if let Err(e) = fs::create_dir_all(dest) {
+    // The helper is already in the workload root, so its files are `/`.
+    let owner = match user::resolve(Path::new("/"), "") {
+        Ok(account) => (account.uid, account.gid),
+        Err(e) => {
+            eprintln!("enclo-agent fs: finding the image's user: {e}");
+            return report(EXIT_FAILED, 0, 0, 0, 0, 0);
+        }
+    };
+    if let Err(e) = make_dirs(dest, owner) {
         eprintln!("enclo-agent fs: making {}: {e}", dest.display());
         let code = exit_for(&Error::Io(e));
         return report(code, 0, 0, 0, 0, 0);
@@ -130,12 +223,7 @@ fn tar_in(dest: &Path) -> i32 {
     // filesystem is synced through a copy of it.
     // SAFETY: dup of a descriptor this process holds.
     let sync_copy = unsafe { libc::dup(sync_fd) };
-    let mut unpacker = Unpacker::new(
-        dir,
-        Policy {
-            owner: Some((0, 0)),
-        },
-    );
+    let mut unpacker = Unpacker::new(dir, Policy { owner: Some(owner) });
     unpacker.cancel_on(&TERMINATED);
     let stdin = io::stdin();
     let mut reader = Reader::new(stdin.lock());
