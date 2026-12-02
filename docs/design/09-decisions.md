@@ -1645,9 +1645,9 @@ each release moves them to whatever was locked. Docker's daemon holds
 about 117 MiB of a sandbox's memory while idle. Sandboxes made before this
 run their commands as `user` now, and what they kept in `/root` needs
 `sudo`. The image carries Claude Code and the Cursor agent, whose licences
-are their vendors' own: publishing the image redistributes them, which
-needs their terms to allow it, or those two installed at first boot
-instead. Only macOS arm64 has built and booted the image.
+are their vendors' own; their terms were checked before a release
+published the image. macOS arm64 has built and booted the image, and CI
+has built the x86-64 one, which has not booted yet.
 
 **Revisit if.** The download is a problem for the people who install enclo,
 which would mean layered images that share a base; a vendor's terms rule

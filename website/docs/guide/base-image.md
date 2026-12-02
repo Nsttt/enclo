@@ -12,11 +12,12 @@ ready when the first command runs.
 
 ## The first sandbox downloads it
 
-The image holds about 4 GB, so it is not part of the enclo you install. The
-first sandbox you start downloads it, about 2.8 GB compressed, checks it
-against the checksum your enclo release pins, and keeps it in
-`~/.enclo/data/rootfs/`. That happens once: every later sandbox boots from
-the same copy, and an upgrade that ships the same image downloads nothing.
+The image holds about 4 GB, so it is not part of the enclo you install.
+`enclo setup` downloads it while it checks the install, or else the first
+sandbox you start does: about 2.8 GB compressed, checked against the
+checksum your enclo release pins, and kept in `~/.enclo/data/rootfs/`. That
+happens once: every later sandbox boots from the same copy, and an upgrade
+that ships the same image downloads nothing.
 
 While it downloads, `enclo exec` and `enclo run` say how far it is and wait.
 An agent's `run` call answers that the image is downloading, and works when

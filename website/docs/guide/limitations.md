@@ -50,8 +50,8 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
 - The first sandbox downloads the image, 2.8 GB compressed and about 4 GB
   on disk, once. Until it is there, a command waits up to 30 seconds and
   then says how far the download is.
-- The image has only been built and booted on macOS arm64. The x86-64 build
-  from the same locks has not run yet.
+- The image has been built and booted on macOS arm64. The x86-64 build from
+  the same locks has been made in CI and has not booted yet.
 - The default guest is Wolfi Linux. Another image takes `--image` or the
   MCP `image` argument, runs its commands as root, and its first use waits
   on a registry pull.

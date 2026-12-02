@@ -587,13 +587,17 @@ manifest and a software bill of materials. The public key that verifies the
 manifest is compiled into the CLI. A hash of the tarball could not be
 compiled in, because the Linux tarball contains the Linux CLI.
 
-A release is self-contained. It holds `enclo`, `enclo-shim`, the project's
-own builds of the VMM and the guest kernel library, the system image, the
-Wolfi root image that sandboxes and doctor boot, a pinned
-`mkfs.erofs`, and a writable-disk template. An install pulls in no other
-package, so it trusts one download and one signature. The VMM, the guest
-kernel library, and `erofs-utils` are pinned by version and hash. The guest
-kernel config is in the repository.
+A release is self-contained apart from its root image. It holds `enclo`,
+`enclo-shim`, the project's own builds of the VMM and the guest kernel
+library, the system image, a pinned `mkfs.erofs`, a writable-disk template,
+and `rootfs.json`, the pin of the Wolfi root image that sandboxes and doctor
+boot. That image is about 4 GB, so it is published beside the release in
+parts and downloaded on first use (D41). The signed manifest covers the
+pin, and the pin names the SHA-256 of every part and of the image, so the
+image is trusted exactly as far as the release that pins it. An install
+pulls in no other package, so it trusts one release and one signature. The
+VMM, the guest kernel library, and `erofs-utils` are pinned by version and
+hash. The guest kernel config is in the repository.
 
 The install script of milestone 2 is weaker than that. It checks the tarball
 against a checksum manifest it fetched from the same host, and it verifies no

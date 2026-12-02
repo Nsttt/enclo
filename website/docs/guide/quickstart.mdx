@@ -60,7 +60,8 @@ enclo setup
 
 `enclo setup` boots a sandbox to verify the installation, then registers
 `enclo mcp` as an MCP server for Claude Code and Codex (whichever are on your
-`PATH`).
+`PATH`). The first time, that check waits for the sandbox image to
+download, 2.8 GB, and prints how far it is.
 
 Start a new harness session afterward. Harnesses load MCP tools at startup, so
 existing sessions will not pick them up.

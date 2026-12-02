@@ -203,8 +203,9 @@ has not been chosen. Milestone 0 measured a 1 GiB template, described under
 [Storage](03-storage.md#sandbox-disks), and the interim command uses a
 64 GiB sparse one since D34.
 
-The install downloads nothing beyond the release. The first image pull
-happens in `enclo setup`.
+The install downloads nothing beyond the release. The root image, which
+the release pins rather than carries (D41), and the first image pull both
+happen in `enclo setup`, whose checks boot a sandbox.
 
 **Why the libraries are bundled.** The pins today are the VMM's 1.19.8
 release and the guest kernel library's 5.6.4 release, the versions the
@@ -355,8 +356,8 @@ compromised release host, since the script came from the same place.
 
 `enclo setup` is the second and last command of a local install.
 
-1. It runs the doctor checks. They boot the bundled Wolfi image, so they
-   need no registry.
+1. It runs the doctor checks. They boot the Wolfi root image, downloading
+   it first when it is not there yet, so they need no registry.
 2. It creates `~/.enclo` with mode 0700.
 3. It starts the per-user daemon, the way any client does. On the first
    start of a version, the daemon copies that release's shim, libraries and

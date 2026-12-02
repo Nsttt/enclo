@@ -17,15 +17,24 @@ brew install nsttt/enclo/enclo
 ```
 
 This needs internet access and no sudo. The release carries the VMM and
-pins the image sandboxes boot, which is about 4 GB: the first sandbox
-downloads it, 2.8 GB compressed, and every later one starts from that copy.
-`enclo image pull default` downloads it ahead of time.
+pins the image sandboxes boot, which is about 4 GB: `enclo setup`, or else
+the first sandbox, downloads it, 2.8 GB compressed, and every later one
+starts from that copy. `enclo image pull default` downloads it ahead of
+time.
 
-On Linux there is no package yet, so you build from a clone on a machine
-with `/dev/kvm`. [Building from source](docs/building.md) has the steps for
-each distribution tested. Run `make install` in place of the `make m0` that
-ends them. It installs under `~/.enclo` and prints the `PATH` line to add
-to your shell's startup file.
+On Linux x86-64 with glibc 2.34 or newer and a `/dev/kvm` your user can
+open, install the release tarball:
+
+```
+curl -fLO https://github.com/Nsttt/homebrew-enclo/releases/download/v0.3.0/enclo-0.3.0-linux-x86_64.tar.gz
+tar -xzf enclo-0.3.0-linux-x86_64.tar.gz
+./enclo-0.3.0-linux-x86_64/install.sh
+```
+
+It installs into `~/.local`, needs no sudo, and prints the `PATH` line to
+add if `~/.local/bin` is not on your `PATH`. Linux arm64 has no release
+yet: build from a clone, following [Building from source](docs/building.md),
+and run `make install` in place of the `make m0` that ends its steps.
 
 ### 2. Connect your harness
 
@@ -33,8 +42,9 @@ to your shell's startup file.
 enclo setup
 ```
 
-Setup boots a sandbox to check the install, then registers `enclo mcp` as an
-MCP server with Claude Code and Codex, whichever are on your `PATH`. It runs
+Setup boots a sandbox to check the install, which the first time waits for
+the image to download, then registers `enclo mcp` as an MCP server with
+Claude Code and Codex, whichever are on your `PATH`. It runs
 these for you, with the path of your `enclo`. After a build from source
 that path is `~/.enclo/bin/enclo`:
 
@@ -225,13 +235,18 @@ change what a new sandbox comes with.
   Max with macOS 27.0.1 and an M4 Max with macOS 27.2.1. No other Mac and no
   earlier macOS has run it.
 - Release 0.1.0 was tested on macOS arm64, and on Linux arm64 in a virtual
-  machine. Version 0.2.0, which keeps sandboxes up, has run only on macOS
-  arm64 so far: its Linux host code is compiled and not yet run. On a Linux
-  host that is itself a virtual machine, boot is slow and grows with the
-  sandbox's memory: about 15 s at the default 2048 MiB and under 2 s at
-  1024 MiB on the one we tried. `enclo doctor` says so when it sees it, and
-  `enclo config set sandbox.defaults.memory 1024MiB` changes the default.
-  Linux x86-64 has not run the `enclo` command.
+  machine. Version 0.2.0, which keeps sandboxes up, ran only on macOS arm64.
+  On a Linux host that is itself a virtual machine, boot is slow and grows
+  with the sandbox's memory: about 15 s at the default 2048 MiB and under
+  2 s at 1024 MiB on the one we tried. `enclo doctor` says so when it sees
+  it, and `enclo config set sandbox.defaults.memory 1024MiB` changes the
+  default.
+- Release 0.3.0 for Linux x86-64 was installed with its `install.sh` on one
+  Debian 13 virtual machine with nested KVM, where `enclo doctor` passed and
+  a sandbox booted in under a second. Bare metal and other distributions
+  have not run it yet.
+- The full sandbox image has been built and booted on macOS arm64. Its
+  x86-64 build has been made in CI and has not booted yet.
 - `enclo setup` was run against temporary Claude Code and Codex
   configuration directories, never a real one. A Claude Code session then
   used the server as setup registered it. For Codex, setup wrote the
