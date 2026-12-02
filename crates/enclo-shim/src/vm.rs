@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use enclo_ctl::files;
 use enclo_proto::AGENT_PORT;
-use enclo_vmm::{Disk, Init, LogLevel, NetDevice, RootDisk, VmConfig, VsockPort};
+use enclo_vmm::{Disk, Init, LogLevel, NetDevice, NetLink, RootDisk, VmConfig, VsockPort};
 
 use crate::seatbelt;
 use crate::spec::Spec;
@@ -237,7 +237,7 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
 
     let net = match (&spec.network, inherited.net) {
         (Some(_), Some(socket)) => Some(NetDevice {
-            socket,
+            link: NetLink::Socket(socket),
             mac: GUEST_MAC,
         }),
         (None, None) => None,

@@ -10,3 +10,6 @@ links = "krun"
 
 [dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+enclo-proto.workspace = true

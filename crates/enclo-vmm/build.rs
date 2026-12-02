@@ -17,6 +17,10 @@
 //! `DEP_KRUN_LIBDIR` and `DEP_KRUN_FWDIR`, and the binary that links this
 //! crate adds them as runtime search paths. Override the second with
 //! `LIBKRUNFW_LIB_DIR`.
+//!
+//! On Windows the linker takes libkrun's import library, `krun.lib`, and
+//! `krun.dll` and `libkrunfw.dll` are found at run time beside the
+//! executable or on `PATH`. Windows has no runtime search path to record.
 
 use std::env;
 use std::fs;
@@ -87,8 +91,14 @@ fn main() {
     if let Some(dir) = &own_build {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
+    // libkrun's import library on Windows, its shared library elsewhere.
+    let krun_prefix = if target_os == "windows" {
+        "krun."
+    } else {
+        "libkrun."
+    };
     let own_build = own_build
-        .filter(|dir| has_library(&dir.to_string_lossy(), "libkrun."))
+        .filter(|dir| has_library(&dir.to_string_lossy(), krun_prefix))
         .and_then(|dir| dir.canonicalize().ok())
         .map(|dir| dir.to_string_lossy().into_owned());
 
@@ -110,7 +120,9 @@ fn main() {
             // libkrun, which CI and the release use, are named
             // @rpath/libkrun.2.dylib, so without this the tests cannot load
             // it.
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
+            if target_os != "windows" {
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
+            }
         }
         None => {
             // Cargo keeps a build script's answer until one of its inputs
