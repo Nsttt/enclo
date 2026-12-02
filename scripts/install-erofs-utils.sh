@@ -13,10 +13,10 @@
 #
 # The default prefix is /usr/local, which needs root. Any other directory
 # works without it: put its bin on PATH before guest/build.sh runs. Needs a
-# C compiler, make, autoconf, automake, libtool, pkg-config, liblz4 and its
-# headers, and curl. On Debian and Ubuntu:
+# C compiler, make, autoconf, automake, libtool, pkg-config, the headers of
+# liblz4 and libuuid, and curl. On Debian and Ubuntu:
 #
-#   sudo apt install gcc make autoconf automake libtool pkg-config liblz4-dev curl
+#   sudo apt install gcc make autoconf automake libtool pkg-config liblz4-dev uuid-dev curl
 #
 # The download and the build tree are kept in guest/out/cache.
 
@@ -76,8 +76,12 @@ echo "==> erofs-utils $EROFS_UTILS_VERSION, from source"
 # No FUSE mount, which nothing here uses. LZ4 is the one compressor the
 # guest kernel reads.
 (cd "$build" && ./autogen.sh >/dev/null && ./configure --quiet --prefix="$prefix" --disable-fuse \
-    --with-lz4 && make --quiet -j"$(getconf _NPROCESSORS_ONLN)")
+    && make --quiet -j"$(getconf _NPROCESSORS_ONLN)")
 mkdir -p "$prefix" 2>/dev/null || true
 [ -w "$prefix" ] || die "cannot write to $prefix. Run this as root, or pass a prefix you own"
 make -C "$build" --quiet install
+# configure turns LZ4 on when it finds the library, and quietly off when it
+# does not, which would leave a mkfs.erofs that cannot write the root image.
+"$prefix/bin/mkfs.erofs" --help 2>&1 | grep -q lz4hc ||
+    die "$prefix/bin/mkfs.erofs was built without LZ4. Install liblz4's headers and run this again"
 "$prefix/bin/mkfs.erofs" -V
