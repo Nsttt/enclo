@@ -6,7 +6,7 @@ description: The OS image every sandbox boots and the versions of its languages,
 # Base image and pre-installed tools
 
 Every sandbox starts from the same image: [Wolfi](https://wolfi.dev) Linux
-with glibc 2.44 on a Linux 6.12 kernel, for your host's architecture
+with glibc 2.44 on a Linux 7.3 kernel, for your host's architecture
 (`aarch64` on Apple silicon, `x86_64` on Linux x86-64). The tools below are
 ready when the first command runs.
 

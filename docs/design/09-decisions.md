@@ -1653,3 +1653,42 @@ has built the x86-64 one, which has not booted yet.
 which would mean layered images that share a base; a vendor's terms rule
 out carrying its tool; or Docker's memory matters, which would mean
 starting it on first use of its socket.
+
+## D42. libkrun 2 and libkrunfw 6, and the kernel starts the agent
+
+**Decision.** enclo builds against libkrun 2, the object API on libkrun's
+main branch, pinned to a commit of 2026-11-30 because 2.0 has no release
+yet, and libkrunfw 6.0.0, whose guest kernel is Linux 7.3.6 with TSIv4.
+libkrun 2 refuses any other libkrunfw ABI, so the two move together. The
+release bundles `libkrun.2.dylib` and `libkrunfw.6.dylib`, or
+`libkrun.so.2` and `libkrunfw.so.6`, and `scripts/build-vmm.sh` is the
+only supported source of them: Homebrew and the distributions package
+libkrun 1, whose API is a different one.
+
+The guest kernel now mounts the system image as its root, from
+`root=/dev/vda rootfstype=erofs ro` on its command line, and starts the
+agent as PID 1 with `init=/enclo-agent`. libkrun's init is gone from the
+boot, and the agent does the little of its work that enclo used: the
+pseudo-filesystems, `/dev/fd`, and loopback.
+
+**Considered.** libkrun 2's own init, through `libkrun_init`: it can still
+remount a block device as root and exec the agent in place, but it needs a
+virtio-fs root of its own with an overlay for its files, and a third
+library in the release, for work the agent does in twenty lines. Staying
+on libkrun 1.19: it works, but it is the end of that line, and libkrun's
+Windows backend, on Windows Hypervisor Platform, is only in 2.
+
+**Why.** libkrun 2 is where the project goes, including Windows hosts,
+which enclo wants. A kernel that starts the agent directly is one fewer
+program between the VMM and enclo, the same boot on every host, and needs
+nothing from libkrun but devices.
+
+**Cost.** A pinned commit of a branch whose API "may change further before
+the first stable release", which libkrun's README says, so moving the pin
+can mean changing `enclo-vmm`. The build needs the musl Rust target for
+libkrun's own init, which enclo does not run. The x86-64 memory range D22
+refuses was measured on 1.19.8 and has not been measured again. Sandboxes
+made before this boot as they did, since nothing on their disks changes.
+
+**Revisit if.** libkrun 2.0 is released, which means pinning the release;
+or its API changes under the pin.

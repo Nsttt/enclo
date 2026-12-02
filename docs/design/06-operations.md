@@ -207,18 +207,12 @@ The install downloads nothing beyond the release. The root image, which
 the release pins rather than carries (D41), and the first image pull both
 happen in `enclo setup`, whose checks boot a sandbox.
 
-**Why the libraries are bundled.** The pins today are the VMM's 1.19.8
-release and the guest kernel library's 5.6.4 release, the versions the
-milestone 0 Linux run used. Homebrew's core tap has both at those versions
-today, and a formula could depend on them the way krunkit's does. The release
-bundles its own builds for one reason. Homebrew upgrades the VMM without a
-pin, and the VMM's C API keeps changing. On Linux a release cannot count on a
-package either. Debian 13 has none. Fedora 43 packages the VMM at 1.19.8 with
-the guest kernel library at 5.6.2, and openSUSE Tumbleweed had 1.19.7 with
-5.5.0 on 27 November 2026. Both pairs booted the milestone 0 guest on Linux
-arm64, in containers inside a VM under nested virtualization, and neither is
-the pair pinned here. D29 in the [decision log](09-decisions.md) has the
-reasoning.
+**Why the libraries are bundled.** The pins today are libkrun 2, from a
+commit of its main branch, and libkrunfw 6.0.0 (D42). Nobody packages
+libkrun 2 yet: Homebrew, Fedora and openSUSE have libkrun 1, whose API is a
+different one. Before D42 the reason was the same in a milder form:
+Homebrew upgrades the VMM without a pin, and the VMM's C API keeps
+changing. D29 in the [decision log](09-decisions.md) has the reasoning.
 
 **What bundling costs in CI.** Less than these documents first expected.
 The guest kernel library's project publishes no macOS library, but it does

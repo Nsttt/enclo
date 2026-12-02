@@ -11,8 +11,8 @@ enclo-<version>-darwin-arm64/
   LICENSE  VERSION
   bin/enclo
   libexec/enclo-shim                    ad-hoc signed, hypervisor entitlement
-  lib/libkrun.1.dylib                   our builds, @rpath install names
-  lib/libkrunfw.5.dylib
+  lib/libkrun.2.dylib                   our builds, @rpath install names
+  lib/libkrunfw.6.dylib
   share/enclo/system.erofs              the guest agent
   share/enclo/rootfs.json               the pin of the root image, published beside it
   share/enclo/sandbox-template.ext4.sparse
@@ -49,9 +49,10 @@ removes a file a running sandbox uses. D29 in the
 [decision log](design/09-decisions.md) has the reasons.
 
 `scripts/build-vmm.sh` builds the two libraries from pinned sources:
-libkrun from its release tarball, and libkrunfw from the prebuilt kernel
-bundle its project publishes for macOS builders. It needs Rust and the
-Command Line Tools, and nothing from Homebrew. `guest/build.sh` builds the
+libkrun 2 from a pinned commit of its main branch, and libkrunfw 6 from
+the prebuilt kernel bundle its project publishes for macOS builders. It
+needs Rust with the aarch64-unknown-linux-musl target and the Command Line
+Tools, and nothing from Homebrew. `guest/build.sh` builds the
 images, and needs Homebrew's `erofs-utils`, `e2fsprogs`, `apko` and `zstd`
 on the machine that builds a release, not on the machines that install one.
 The Wolfi image is built from the packages `guest/wolfi.lock` pins, and the
@@ -64,8 +65,8 @@ commit the lock before building the release.
 
 ## The Linux release
 
-`enclo-<version>-linux-x86_64.tar.gz` has the same tree with `lib/libkrun.so.1`
-and `lib/libkrunfw.so.5`, which the shim finds through the rpath
+`enclo-<version>-linux-x86_64.tar.gz` has the same tree with `lib/libkrun.so.2`
+and `lib/libkrunfw.so.6`, which the shim finds through the rpath
 `$ORIGIN/../lib`, and an `install.sh` at its top:
 
 ```sh

@@ -232,8 +232,9 @@ Two settings are fixed for every image we build.
 ### What the guest kernel supports
 
 The stock kernel in the guest kernel library, at 5.5.0 and 5.6.4, is Linux
-6.12 and has EROFS, overlayfs and ext4 built in, so Enclo does not need its
-own kernel build. This was read from `/proc/filesystems` in running arm64
+6.12, and at 6.0.0, which enclo uses since D42, Linux 7.3.6, built from the
+same configuration. Each has EROFS, overlayfs and ext4 built in, so Enclo
+does not need its own kernel build. This was read from `/proc/filesystems` in running arm64
 and x86-64 guests. Both also listed XFS, Btrfs and virtio-fs.
 
 The two kernels are not the same build. The x86-64 one has no squashfs, and
