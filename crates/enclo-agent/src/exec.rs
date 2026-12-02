@@ -13,6 +13,7 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -22,9 +23,10 @@ use std::time::Instant;
 use enclo_proto::{Body, ExecExit, ExecOutput, ExecStart, ExecWindow, Frame, STREAM_WINDOW};
 
 use crate::flow::{self, Credit, Link, Output, Queue, Regrant};
-use crate::guest::ROOT_DIR;
+use crate::guest::{self, ROOT_DIR};
 use crate::sys;
 use crate::table::{Entry, State, Table};
+use crate::user::{self, Account};
 
 const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -93,27 +95,61 @@ pub fn spawn(link: &Arc<Wire>, table: &Arc<Table>, stream: u32, start: ExecStart
     link.send(&exit_frame(stream, failed.code, 0, started));
 }
 
+/// The account a command of the workload runs as. A helper has none: it
+/// is the agent, and runs as root.
+fn account_of(start: &ExecStart) -> Result<Option<Account>, Failed> {
+    if !start.helper.is_empty() {
+        return Ok(None);
+    }
+    user::resolve(Path::new(ROOT_DIR), &start.user)
+        .map(Some)
+        .map_err(|e| Failed::cannot_execute(format!("cannot choose who runs it: {e}")))
+}
+
+/// The environment of a command of the workload: the image's, then the
+/// request's, which replaces a key the image set, then `PATH`, `HOME`,
+/// `USER` and `LOGNAME` for whatever is still missing.
+fn environment(start: &ExecStart, account: &Account) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut set = |key: &str, value: &str| match env.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = value.to_owned(),
+        None => env.push((key.to_owned(), value.to_owned())),
+    };
+    for (key, value) in user::image_env(Path::new(ROOT_DIR)) {
+        set(&key, &value);
+    }
+    for entry in &start.env {
+        if let Some((key, value)) = entry.split_once('=') {
+            set(key, value);
+        }
+    }
+    let (_, path) = DEFAULT_PATH.split_once('=').expect("constant has '='");
+    for (key, value) in [
+        ("PATH", path),
+        ("HOME", &account.home),
+        ("USER", &account.name),
+        ("LOGNAME", &account.name),
+    ] {
+        if !env.iter().any(|(k, _)| k == key) {
+            env.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    env
+}
+
 /// The program and its arguments, environment and pipes, with nothing
 /// started yet.
-fn command(start: &ExecStart) -> Result<Command, Failed> {
+fn command(start: &ExecStart, account: Option<&Account>) -> Result<Command, Failed> {
     let mut command;
-    if start.helper.is_empty() {
+    if let Some(account) = account {
         let Some((program, args)) = start.argv.split_first() else {
             return Err(Failed::cannot_execute("exec with an empty argv".to_owned()));
         };
         command = Command::new(program);
-        command.args(args).env_clear();
-        let mut has_path = false;
-        for entry in &start.env {
-            if let Some((key, value)) = entry.split_once('=') {
-                has_path |= key == "PATH";
-                command.env(key, value);
-            }
-        }
-        if !has_path {
-            let (key, value) = DEFAULT_PATH.split_once('=').expect("constant has '='");
-            command.env(key, value);
-        }
+        command
+            .args(args)
+            .env_clear()
+            .envs(environment(start, account));
     } else {
         // A helper is the agent itself, run outside the workload root, so
         // it works whatever the workload did to its own programs. It gets
@@ -137,14 +173,31 @@ fn command(start: &ExecStart) -> Result<Command, Failed> {
 }
 
 /// Makes the child lead a session of its own and, for a command of the
-/// workload, enter the workload root and its working directory.
-fn confine(command: &mut Command, start: &ExecStart) -> Result<(), Failed> {
-    let in_workload = start.helper.is_empty();
+/// workload, enter the workload root, become its account and go to its
+/// working directory, which is the account's home unless one is named.
+fn confine(
+    command: &mut Command,
+    start: &ExecStart,
+    account: Option<&Account>,
+) -> Result<(), Failed> {
+    let in_workload = account.is_some();
+    let root_account = Account::root();
+    let account = account.unwrap_or(&root_account);
     let cwd = if start.cwd.is_empty() {
-        "/"
+        account.home.as_str()
     } else {
         &start.cwd
     };
+    let ns = if in_workload {
+        guest::workload_ns().map_err(|e| {
+            Failed::cannot_execute(format!("cannot open the workload's namespace: {e}"))
+        })?
+    } else {
+        None
+    };
+    let (uid, gid) = (account.uid, account.gid);
+    let groups: Vec<libc::gid_t> = account.groups.clone();
+    let switch = uid != 0 || gid != 0 || groups != [0];
     // Everything the child needs is built here, before the fork. The agent
     // has other threads, and one of them may hold the allocator's lock at
     // the moment of the fork. The child would wait for it for ever.
@@ -154,9 +207,10 @@ fn confine(command: &mut Command, start: &ExecStart) -> Result<(), Failed> {
     })?;
     let cannot_enter = format!("enclo-agent: cannot enter {cwd}: ").into_bytes();
     // SAFETY: the closure runs in the forked child before exec, where only
-    // async-signal-safe calls are allowed. It calls setsid, chroot, chdir,
-    // write and _exit, reads errno, and touches only memory that was
-    // allocated before the fork. It allocates nothing and takes no lock.
+    // async-signal-safe calls are allowed. It calls setsid, chroot,
+    // setgroups, setgid, setuid, chdir, write and _exit, reads errno, and
+    // touches only memory that was allocated before the fork. It allocates
+    // nothing and takes no lock.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
@@ -167,7 +221,19 @@ fn confine(command: &mut Command, start: &ExecStart) -> Result<(), Failed> {
                 // opened what it needs from outside.
                 return Ok(());
             }
-            if libc::chroot(root.as_ptr()) != 0 {
+            // The namespace is moved in here, so its descriptor stays open
+            // until the command has started.
+            let ns_fd = ns.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+            if !guest::enter_workload(ns_fd, &root) {
+                return Err(io::Error::last_os_error());
+            }
+            // Groups and the group first: once the uid is not root, neither
+            // can be changed.
+            if switch
+                && (libc::setgroups(groups.len(), groups.as_ptr()) != 0
+                    || libc::setgid(gid) != 0
+                    || libc::setuid(uid) != 0)
+            {
                 return Err(io::Error::last_os_error());
             }
             if libc::chdir(c_cwd.as_ptr()) == 0 {
@@ -208,8 +274,9 @@ fn launch(
     // Asked before any work is done, and again under the hold that inserts.
     table.lock().check(stream).map_err(refused)?;
 
-    let mut command = command(&start)?;
-    confine(&mut command, &start)?;
+    let account = account_of(&start)?;
+    let mut command = command(&start, account.as_ref())?;
+    confine(&mut command, &start, account.as_ref())?;
     let name = if start.helper.is_empty() {
         start.argv[0].clone()
     } else {

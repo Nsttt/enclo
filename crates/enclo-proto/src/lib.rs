@@ -63,6 +63,10 @@ pub mod capability {
     pub const CLOCK: &str = "clock";
     /// Runs the `tar-in` and `tar-out` helpers named in `ExecStart::helper`.
     pub const FS_TAR: &str = "fs.tar";
+    /// Runs a command as `ExecStart::user`, and as the image's own user
+    /// when that is empty, with the image's environment from
+    /// `/etc/enclo/env`.
+    pub const EXEC_USER: &str = "exec.user";
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -231,7 +235,7 @@ pub struct ExecStart {
     /// `KEY=VALUE` entries. The agent adds a default `PATH` if none is given.
     #[prost(string, repeated, tag = "2")]
     pub env: Vec<String>,
-    /// Empty means `/`.
+    /// Empty means the home directory of the user it runs as.
     #[prost(string, tag = "3")]
     pub cwd: String,
     /// Give the command a pipe as stdin and feed it with `ExecStdin`. False
@@ -248,6 +252,11 @@ pub struct ExecStart {
     /// Stderr is never limited.
     #[prost(uint64, tag = "6")]
     pub out_window: u64,
+    /// Who runs the command: a name in the workload's `/etc/passwd`, or a
+    /// number. Empty means the image's own user, the one `/etc/enclo/user`
+    /// names, and root when the image names none. A helper ignores it.
+    #[prost(string, tag = "7")]
+    pub user: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -456,6 +465,7 @@ mod tests {
                     argv: vec!["/root".into()],
                     env: vec!["A=b".into()],
                     cwd: "/tmp".into(),
+                    user: String::new(),
                     stdin: true,
                     helper: "tar-in".into(),
                     out_window: STREAM_WINDOW,
@@ -577,6 +587,7 @@ mod tests {
                     argv: vec!["true".into()],
                     env: Vec::new(),
                     cwd: "/".into(),
+                    user: String::new(),
                     stdin: false,
                     helper: String::new(),
                     out_window: 0,
@@ -602,6 +613,7 @@ mod tests {
                 argv: vec!["true".into()],
                 env: Vec::new(),
                 cwd: String::new(),
+                user: String::new(),
                 stdin: true,
                 helper: "tar-out".into(),
                 out_window: 9,

@@ -8,8 +8,8 @@
 //!
 //! The crate builds on every host so `cargo build` works at the workspace
 //! root, but it only does anything as a static Linux binary inside a guest.
-//! `guest/build.sh` cross-compiles it for the musl target. The three modules
-//! that hold rules and no system calls are compiled, and tested, everywhere.
+//! `guest/build.sh` cross-compiles it for the musl target. The modules that
+//! hold rules and no system calls are compiled, and tested, everywhere.
 
 #[cfg(target_os = "linux")]
 mod exec;
@@ -24,6 +24,9 @@ mod reaper;
 #[cfg(target_os = "linux")]
 mod sys;
 mod table;
+// Its callers are Linux only. Its rules are tested everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod user;
 
 fn main() {
     #[cfg(target_os = "linux")]
