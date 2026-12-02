@@ -16,18 +16,38 @@
 //! [`Init`] names as PID 1. libkrun's own init, which would need a virtiofs
 //! root of its own, is not used. No libkrun type crosses this crate's
 //! boundary.
+//!
+//! On Windows libkrun runs the VM on the Windows Hypervisor Platform. Its C
+//! API there takes handles where it takes descriptors on Unix, and it has
+//! no call that takes a connected socket for the network, so the network
+//! link is a socket path the VMM connects to: [`NetLink::Path`].
 
 use std::convert::Infallible;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_void};
 use std::fmt;
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::fd::{IntoRawFd, OwnedFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 use std::path::{Path, PathBuf};
 
 mod ffi {
-    use std::ffi::{c_char, c_int, c_void};
+    #[cfg(unix)]
+    use std::ffi::c_int;
+    use std::ffi::{c_char, c_void};
 
     pub type Handle = *mut c_void;
+    /// What the API takes for an open file: a descriptor on Unix, where a
+    /// negative one is none, and a HANDLE on Windows, where null is none.
+    #[cfg(unix)]
+    pub type RawIo = c_int;
+    #[cfg(windows)]
+    pub type RawIo = *mut c_void;
+    #[cfg(unix)]
+    pub const NO_IO: RawIo = -1;
+    #[cfg(windows)]
+    pub const NO_IO: RawIo = std::ptr::null_mut();
     pub type KrunResult = u64;
     pub const KRUN_RESULT_SUCCESS: KrunResult = 0;
     pub const KRUN_DISK_FORMAT_RAW: u32 = 0;
@@ -83,7 +103,7 @@ mod ffi {
     // then leave an error object in `err_out`.
     unsafe extern "C" {
         pub fn krun_init_log(
-            target: c_int,
+            target: RawIo,
             level: u32,
             style: u32,
             options: u32,
@@ -110,9 +130,19 @@ mod ffi {
         pub fn krun_block_device_set_read_only(handle: Handle, read_only: bool);
 
         /// Takes `fd`.
+        #[cfg(unix)]
         pub fn krun_net_device_new_unixstream_fd(
             id: KrunStr,
             fd: c_int,
+            mac: KrunBytes,
+            features: u32,
+            flags: u32,
+            err_out: *mut Handle,
+        ) -> Handle;
+        /// The VMM connects to `path` when it builds the device.
+        pub fn krun_net_device_new_unixstream_path(
+            id: KrunStr,
+            path: KrunStr,
             mac: KrunBytes,
             features: u32,
             flags: u32,
@@ -128,13 +158,12 @@ mod ffi {
         );
 
         pub fn krun_console_device_builder() -> Handle;
-        /// Borrows both descriptors until the VM ends. A negative one is
-        /// none.
+        /// Borrows both until the VM ends. [`NO_IO`] is none.
         pub fn krun_console_builder_add_inout_port(
             handle: Handle,
             name: KrunStr,
-            input_fd: c_int,
-            output_fd: c_int,
+            input_fd: RawIo,
+            output_fd: RawIo,
             term_size: *const KrunTermSize,
             result: *mut u32,
             err_out: *mut Handle,
@@ -205,14 +234,23 @@ pub struct Init {
     pub env: Vec<String>,
 }
 
-/// A virtio-net device backed by one end of a Unix stream socket pair. Each
-/// Ethernet frame on the socket is prefixed with its length as a big-endian
-/// `u32`.
+/// A virtio-net device backed by a Unix stream socket. Each Ethernet frame
+/// on the socket is prefixed with its length as a big-endian `u32`.
 #[derive(Debug)]
 pub struct NetDevice {
-    /// The VMM's end of the pair. libkrun takes ownership.
-    pub socket: OwnedFd,
+    pub link: NetLink,
     pub mac: [u8; 6],
+}
+
+/// The socket a [`NetDevice`] sends its frames over.
+#[derive(Debug)]
+pub enum NetLink {
+    /// The VMM's end of a connected pair. libkrun takes ownership.
+    #[cfg(unix)]
+    Socket(OwnedFd),
+    /// A listening Unix socket the VMM connects to while the VM is built.
+    /// The only kind there is on Windows, whose libkrun takes no socket.
+    Path(PathBuf),
 }
 
 /// A guest vsock port forwarded to a Unix socket on the host. When the guest
@@ -407,10 +445,14 @@ pub fn enter(config: VmConfig) -> Result<Infallible, Error> {
     unsafe {
         let mut err: ffi::Handle = std::ptr::null_mut();
         let level = config.log_level as u32;
+        #[cfg(unix)]
+        let stderr = libc::STDERR_FILENO;
+        #[cfg(windows)]
+        let stderr = std::io::stderr().as_raw_handle();
         check(
             "krun_init_log",
             ffi::krun_init_log(
-                libc::STDERR_FILENO,
+                stderr,
                 level,
                 ffi::KRUN_LOG_STYLE_NEVER,
                 ffi::KRUN_LOG_OPTIONS_NO_ENV,
@@ -460,8 +502,11 @@ unsafe fn build(config: VmConfig) -> Result<ffi::Handle, Error> {
                 message: e.to_string(),
                 detail: Some(config.console_log.display().to_string()),
             })?;
-        // libkrun borrows the descriptor until the process ends.
-        let console_fd: c_int = console_file.into_raw_fd();
+        // libkrun borrows it until the process ends.
+        #[cfg(unix)]
+        let console_fd: ffi::RawIo = console_file.into_raw_fd();
+        #[cfg(windows)]
+        let console_fd: ffi::RawIo = console_file.into_raw_handle();
         let console = ffi::krun_console_device_builder();
         let size = ffi::KrunTermSize { cols: 80, rows: 24 };
         let mut port = 0u32;
@@ -470,7 +515,7 @@ unsafe fn build(config: VmConfig) -> Result<ffi::Handle, Error> {
             ffi::krun_console_builder_add_inout_port(
                 console,
                 kstr("console"),
-                -1,
+                ffi::NO_IO,
                 console_fd,
                 &size,
                 &mut port,
@@ -496,7 +541,6 @@ unsafe fn build(config: VmConfig) -> Result<ffi::Handle, Error> {
         }
 
         if let Some(net) = config.net {
-            let fd: c_int = net.socket.into_raw_fd();
             // No offload features: the guest computes and checks its own
             // checksums, which is what a userspace stack on the other end
             // expects. No flags: the agent configures the interface.
@@ -504,9 +548,34 @@ unsafe fn build(config: VmConfig) -> Result<ffi::Handle, Error> {
                 data: net.mac.as_ptr(),
                 len: net.mac.len(),
             };
-            let device =
-                ffi::krun_net_device_new_unixstream_fd(kstr("net"), fd, mac, 0, 0, &mut err);
-            let device = made("krun_net_device_new_unixstream_fd", device, err)?;
+            let device = match net.link {
+                #[cfg(unix)]
+                NetLink::Socket(socket) => {
+                    let fd = socket.into_raw_fd();
+                    let device = ffi::krun_net_device_new_unixstream_fd(
+                        kstr("net"),
+                        fd,
+                        mac,
+                        0,
+                        0,
+                        &mut err,
+                    );
+                    made("krun_net_device_new_unixstream_fd", device, err)?
+                }
+                NetLink::Path(path) => {
+                    let call = "krun_net_device_new_unixstream_path";
+                    let path = path_str(call, &path)?;
+                    let device = ffi::krun_net_device_new_unixstream_path(
+                        kstr("net"),
+                        kstr(path),
+                        mac,
+                        0,
+                        0,
+                        &mut err,
+                    );
+                    made(call, device, err)?
+                }
+            };
             ffi::krun_mmio_device_manager_add(devices, device);
         }
 
