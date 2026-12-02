@@ -214,7 +214,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "enclo-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "enclo-proto",
  "enclo-tar",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "enclo-ctl",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "enclo-api",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-ctl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-image"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "enclo-api",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "smoltcp",
@@ -317,14 +317,14 @@ dependencies = [
 
 [[package]]
 name = "enclo-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "prost",
 ]
 
 [[package]]
 name = "enclo-release"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "ed25519-compact",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-shim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "enclo-ctl",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "enclo-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -357,14 +357,14 @@ dependencies = [
 
 [[package]]
 name = "enclo-tar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "enclo-vmm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
