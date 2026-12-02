@@ -12,10 +12,10 @@ starts.
 ```sh
 enclo doctor                    # checks the install and boots a sandbox
 enclo new --name dev            # prints an id such as sb_k3m9x2pq
-enclo exec dev "apk add python3 && python3 --version"
-enclo exec dev -- ls -la /root
-enclo push dev ~/code/app       # to /root/app, without what .gitignore leaves out
-enclo pull dev /root/app/dist . # back out, as cp would
+enclo exec dev "python3 --version && docker info"
+enclo exec dev -- ls -la /home/user
+enclo push dev ~/code/app       # to ~/app, without what .gitignore leaves out
+enclo pull dev ~/app/dist .     # back out, as cp would
 enclo ls
 enclo kill dev                  # ends the running command, the sandbox stays up
 enclo stop dev                  # shuts it down, keeping its disk
@@ -35,8 +35,8 @@ Pass a command either as a single string argument (executed via
 `sh -c COMMAND`) or as separate arguments after `--`:
 
 ```sh
-enclo exec current "apk add python3 && python3 --version"
-enclo exec current -- ls -la /root
+enclo exec current "sudo apk add htop && htop --version"
+enclo exec current -- ls -la /home/user
 ```
 
 `enclo run` creates a temporary sandbox, runs one command, and deletes the

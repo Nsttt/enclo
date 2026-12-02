@@ -43,10 +43,18 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
 
 ## Inside a sandbox
 
-- Docker and other container runtimes do not work inside a sandbox. Start
-  services directly.
+- Commands run as `user`, with passwordless sudo. Sandboxes made before
+  this release kept their files in `/root`, which now needs `sudo`.
+- Docker runs inside a sandbox and starts a few seconds after it boots. Its
+  daemon holds about 117 MiB of the sandbox's memory while idle.
+- The first sandbox downloads the image, 2.8 GB compressed and about 4 GB
+  on disk, once. Until it is there, a command waits up to 30 seconds and
+  then says how far the download is.
+- The image has only been built and booted on macOS arm64. The x86-64 build
+  from the same locks has not run yet.
 - The default guest is Wolfi Linux. Another image takes `--image` or the
-  MCP `image` argument, and its first use waits on a registry pull.
+  MCP `image` argument, runs its commands as root, and its first use waits
+  on a registry pull.
 - Sandboxes made while the default was Alpine cannot run commands on the
   Wolfi image. `enclo pull` still copies their files out.
 - Output written by a background process after its starting command returns is
