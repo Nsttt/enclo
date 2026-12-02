@@ -11,7 +11,7 @@
 #   out/sandbox-template.ext4   the same, larger, for the sandboxes of the
 #                               `enclo` command
 #
-# Needs cargo, apko, curl, unzip, mkfs.erofs (erofs-utils 1.7 or newer) and
+# Needs cargo, apko, curl, unzip, mkfs.erofs (erofs-utils 1.9 or newer) and
 # mke2fs (e2fsprogs), and about 13 GB free in guest/out. Runs
 # without root on macOS and Linux. The guest architecture is the host's.
 

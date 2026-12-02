@@ -94,7 +94,13 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q gcc libc6-dev libclang-dev make pkg-config curl patchelf erofs-utils e2fsprogs
+          sudo apt-get install -y -q gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs autoconf automake libtool liblz4-dev
+      # Ubuntu's erofs-utils 1.7.1 writes a root image the guest kernel
+      # cannot read all of. See scripts/install-erofs-utils.sh.
+      - name: erofs-utils
+        run: |
+          scripts/install-erofs-utils.sh "$HOME/.local/erofs-utils"
+          echo "$HOME/.local/erofs-utils/bin" >> "$GITHUB_PATH"
       - name: Rust
         run: |
           rustup toolchain install stable --profile minimal -c clippy,rustfmt
@@ -194,7 +200,11 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q gcc libc6-dev libclang-dev make pkg-config curl patchelf erofs-utils e2fsprogs zstd
+          sudo apt-get install -y -q gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs zstd autoconf automake libtool liblz4-dev
+      - name: erofs-utils
+        run: |
+          scripts/install-erofs-utils.sh "$HOME/.local/erofs-utils"
+          echo "$HOME/.local/erofs-utils/bin" >> "$GITHUB_PATH"
       # The root image's build holds about 20 GB at once: the package tree,
       # the image and its compressed parts. The runner's preinstalled SDKs
       # make room for it.

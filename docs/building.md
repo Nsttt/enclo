@@ -17,7 +17,7 @@ the root of your clone.
 With [Homebrew](https://brew.sh) and Rust from [rustup](https://rustup.rs):
 
 ```
-brew install libkrun libkrunfw erofs-utils e2fsprogs apko
+brew install erofs-utils e2fsprogs apko
 rustup target add aarch64-unknown-linux-musl
 make m0
 ```
@@ -28,12 +28,12 @@ On Debian 13 and Ubuntu 24.04. Your user must be able to open `/dev/kvm`. If
 it cannot, run `sudo usermod -aG kvm "$USER"` and log in again.
 
 ```
-sudo apt install gcc libc6-dev libclang-dev make pkg-config curl erofs-utils e2fsprogs
+sudo apt install gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs \
+    autoconf automake libtool liblz4-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
-scripts/install-libkrun.sh ~/.local/enclo
-export LIBKRUN_LIB_DIR=~/.local/enclo/lib64
+scripts/install-erofs-utils.sh ~/.local
 scripts/install-apko.sh
 export PATH="$HOME/.local/bin:$PATH"
 make m0
@@ -135,23 +135,15 @@ containers as root, so without `sudo`. The `dnf` line pulls about 130
 packages, 633 MiB on a minimal system, because Fedora builds the VMM with GPU
 and sound support. `install-libkrun.sh` is untested on both.
 
-Debian 12 packages `erofs-utils` 1.5 and Ubuntu 22.04 packages 1.4, and both
-are too old. Debian's backports have nothing newer, and the Debian 13 package
-does not install on Debian 12. Follow [On Linux](#on-linux), and build 1.8.6
-from source before `make m0`:
-
-```
-sudo apt install autoconf automake libtool liblz4-dev zlib1g-dev uuid-dev
-curl -fsSLO https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.8.6.tar.gz
-tar -xzf erofs-utils-1.8.6.tar.gz && cd erofs-utils-1.8.6
-./autogen.sh && ./configure --prefix=/usr/local --disable-fuse && make && sudo make install
-```
-
-`zlib1g-dev` was required while the root image came from Alpine's
-`.tar.gz`. The Wolfi build and image pulls both give `mkfs.erofs` a plain
-tar, so a build without zlib now works too. `uuid-dev` is optional. If the
-build still calls `mkfs.erofs` too old, its message names the binary it
-found.
+`scripts/install-erofs-utils.sh` builds erofs-utils 1.9.4 from its pinned
+source, and every Linux build needs it: Ubuntu 24.04 packages 1.7.1, Debian
+12 packages 1.5 and Ubuntu 22.04 1.4. 1.7.1 writes the 4 GB root image
+wrongly, marking some files as big pclusters without saying so in the
+superblock, and the guest kernel refuses to read those files,
+`/etc/sudoers.d/enclo` among them. The image build therefore asks for 1.9 or
+newer, and reads every root image back with `fsck.erofs`, which 1.9.4
+finds that fault with. If the build calls `mkfs.erofs` too old, its message
+names the binary it found.
 
 The benchmarks, `make bench` and `scripts/m0-bench.py`, need `python3`, and
 so does the second half of `make e2e`. No package line on this page installs
@@ -161,7 +153,7 @@ it, and minimal and container images do not have it. `make m0` and
 ### Three things to check on Linux
 
 Your user must be able to open `/dev/kvm`, which on most distributions means
-being in the `kvm` group. `erofs-utils` must be 1.7 or newer. The build looks for `mkfs.erofs` in `/usr/sbin` and `/sbin` as well as
+being in the `kvm` group. `erofs-utils` must be 1.9 or newer. The build looks for `mkfs.erofs` in `/usr/sbin` and `/sbin` as well as
 on `PATH`, because openSUSE installs it in `/usr/sbin` and keeps that off a
 regular user's `PATH`. And Rust has to come from rustup, because the guest
 agent needs the musl target.
