@@ -245,8 +245,9 @@ change what a new sandbox comes with.
   Debian 13 virtual machine with nested KVM, where `enclo doctor` passed and
   a sandbox booted in under a second. Bare metal and other distributions
   have not run it yet.
-- The full sandbox image has been built and booted on macOS arm64. Its
-  x86-64 build has been made in CI and has not booted yet.
+- The full sandbox image, on libkrun 2, has been built and booted on macOS
+  arm64, and its x86-64 build from CI booted under WSL2 on Windows 11 with
+  nested KVM, where its tools and Docker ran.
 - `enclo setup` was run against temporary Claude Code and Codex
   configuration directories, never a real one. A Claude Code session then
   used the server as setup registered it. For Codex, setup wrote the

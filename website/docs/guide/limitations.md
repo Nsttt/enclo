@@ -51,7 +51,8 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
   on disk, once. Until it is there, a command waits up to 30 seconds and
   then says how far the download is.
 - The image has been built and booted on macOS arm64. The x86-64 build from
-  the same locks has been made in CI and has not booted yet.
+  CI has booted under WSL2 on Windows 11, with nested KVM, where its tools
+  and Docker ran. Bare-metal Linux has not booted it yet.
 - The default guest is Wolfi Linux. Another image takes `--image` or the
   MCP `image` argument, runs its commands as root, and its first use waits
   on a registry pull.
