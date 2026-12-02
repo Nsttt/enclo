@@ -30,7 +30,7 @@ pub mod uninstall;
 
 pub use enclo_daemon::{
     base64, clock, config, ctl, error, exec, files, home, id, ignore, lock, output, pull, push,
-    store, transfer, units, vm,
+    rootfs, store, transfer, units, vm,
 };
 pub use enclo_mcp::{mcp, tools};
 

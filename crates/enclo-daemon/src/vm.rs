@@ -408,6 +408,10 @@ fn boot(home: &Home, dist: &Dist, id: &SandboxId, held: &Lock) -> Result<()> {
     home.check_private()
         .map_err(|e| coded(Code::InvalidArgument, format!("{e:#}")))?;
     let meta = store::load(home, id)?;
+    // enclo's own image, which a release downloads the first time.
+    if meta.root_image.is_none() {
+        crate::rootfs::ensure(dist, Some(crate::rootfs::BOOT_WAIT))?;
+    }
     let paths = home.sandbox(id);
     exec::check_free_space(paths.dir(), exec::MIN_FREE_BYTES)
         .map_err(|e| coded(Code::InsufficientStorage, format!("{e:#}")))?;
@@ -1068,6 +1072,7 @@ mod tests {
                 argv: vec!["true".to_owned()],
                 env: Vec::new(),
                 cwd: "/root".to_owned(),
+                user: String::new(),
                 timeout_secs: 5,
             }],
             stop_on_failure: true,

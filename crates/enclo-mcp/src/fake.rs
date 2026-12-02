@@ -474,6 +474,11 @@ impl Backend for Fake {
         _deadline: Instant,
     ) -> Result<PushJob> {
         let dest = dest.map_or_else(|| crate::push::default_dest(dir), str::to_owned);
+        // As the sandbox's helper does, in the home of enclo's image.
+        let dest = match dest.strip_prefix('~') {
+            Some(rest) => format!("/home/user{rest}"),
+            None => dest,
+        };
         let mut rules = Rules::new(dir, &options.excludes, options.no_ignore);
         let mut writer = enclo_tar::Writer::new(Vec::new());
         let packed = enclo_tar::pack(

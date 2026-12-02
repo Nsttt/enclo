@@ -299,16 +299,16 @@ printf 'one\n' >"$tmp/tree/a"
 head -c 300000 /dev/urandom >"$tmp/tree/sub/b"
 chmod 755 "$tmp/tree/a"
 COPYFILE_DISABLE=1 tar -cf "$tmp/tree.tar" -C "$tmp/tree" a sub
-ctl stream --helper tar-in --timeout 60 -- /root/tree <"$tmp/tree.tar" >/dev/null 2>"$tmp/tarin.err"
+ctl stream --helper tar-in --timeout 60 -- /home/user/tree <"$tmp/tree.tar" >/dev/null 2>"$tmp/tarin.err"
 same "tar-in takes the host's archive" "$?" 0
-ctl stream --helper tar-out --timeout 60 -- /root/tree </dev/null >"$tmp/tree.out.tar" 2>"$tmp/tarout.err"
+ctl stream --helper tar-out --timeout 60 -- /home/user/tree </dev/null >"$tmp/tree.out.tar" 2>"$tmp/tarout.err"
 same "tar-out sends it back" "$?" 0
 mkdir -p "$tmp/tree.back"
 tar -xf "$tmp/tree.out.tar" -C "$tmp/tree.back"
 same "and the host's tar reads the same tree out of it" \
     "$(diff -r "$tmp/tree" "$tmp/tree.back" >/dev/null && echo same)" same
 same "with its modes" "$(mode_of "$tmp/tree.back/a")" 755
-ctl stream --helper tar-out --timeout 60 -- /root/nothing-here </dev/null >/dev/null 2>"$tmp/tarout.err"
+ctl stream --helper tar-out --timeout 60 -- /home/user/nothing-here </dev/null >/dev/null 2>"$tmp/tarout.err"
 same "tar-out of a path that is not there exits 66" "$?" 66
 
 echo "==> a request's timeout is checked"
@@ -322,7 +322,7 @@ same "the VM is still up after them" "$(field "$(ctl status)" state)" running
 
 echo "==> a freeze stalls writes and lets them go on"
 ctl exec --detach --timeout 60 -- sh -c \
-    'i=0; while :; do i=$((i + 1)); echo $i >> /root/ticks; echo $i; sleep 0.1; done' >"$tmp/writer.out"
+    'i=0; while :; do i=$((i + 1)); echo $i >> /home/user/ticks; echo $i; sleep 0.1; done' >"$tmp/writer.out"
 writer=$(field "$(cat "$tmp/writer.out")" exec)
 sleep 1
 mkfifo "$tmp/hold"

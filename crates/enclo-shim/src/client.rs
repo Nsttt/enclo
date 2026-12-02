@@ -96,6 +96,7 @@ fn run(args: &[String]) -> Result<ExitCode, Failed> {
                     argv: argv.to_vec(),
                     env: Vec::new(),
                     cwd: String::new(),
+                    user: String::new(),
                     timeout_secs: option(options, "--timeout")?.unwrap_or(120),
                 }],
                 stop_on_failure: false,

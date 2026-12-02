@@ -355,6 +355,10 @@ pub struct Command {
     pub env: Vec<String>,
     #[serde(default)]
     pub cwd: String,
+    /// Who runs it, as `ExecStart::user` says. Empty for the image's own
+    /// user. A supervisor older than this field runs it as root.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -1076,6 +1080,7 @@ mod tests {
                 argv: vec!["sh".into(), "-c".into(), "true".into()],
                 env: vec!["A=1".into()],
                 cwd: "/root".into(),
+                user: String::new(),
                 timeout_secs: 7,
             }],
             stop_on_failure: true,

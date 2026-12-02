@@ -2,7 +2,8 @@
 //!
 //! Five checks, in the order they depend on each other:
 //!
-//! 1. the shim and the guest images are where the dist says they are,
+//! 1. the shim and the guest images are where the dist says they are, and
+//!    the root image a release pins is downloaded, if it is not yet,
 //! 2. the hypervisor will let the shim create a VM: on macOS the shim must
 //!    carry the hypervisor entitlement, on Linux `/dev/kvm` must open,
 //! 3. a throwaway sandbox boots and runs `echo ok`,
@@ -127,6 +128,12 @@ pub fn run(home: &Home, report: &mut dyn FnMut(&Check)) -> bool {
     let hypervisor = Check::new("hypervisor", hypervisor(&dist));
     report(&hypervisor);
     if !hypervisor.ok {
+        return false;
+    }
+
+    let image = Check::new("sandbox image", sandbox_image(&dist));
+    report(&image);
+    if !image.ok {
         return false;
     }
 
@@ -402,6 +409,33 @@ fn hypervisor(_dist: &Dist) -> Result<String> {
 /// Boots a sandbox made for the purpose, runs one command, shuts it down
 /// and removes it. The shutdown's outcome is there when the boot passed,
 /// and so is the VM process's confinement record, if it wrote one.
+/// The root image sandboxes boot: here, or downloaded now when the release
+/// pins it, saying how far the download is on stderr while it runs.
+fn sandbox_image(dist: &Dist) -> Result<String> {
+    let mut downloaded = false;
+    loop {
+        match crate::rootfs::ensure(dist, Some(std::time::Duration::from_secs(15))) {
+            Ok(()) => break,
+            Err(err)
+                if crate::error::is_retry(&err)
+                    && format!("{err}").starts_with(crate::rootfs::DOWNLOADING) =>
+            {
+                downloaded = true;
+                let text = format!("{err}");
+                eprintln!("{}", text.split(". ").next().unwrap_or(&text));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let size = fs::metadata(&dist.root_image).map_or(0, |m| m.len());
+    Ok(format!(
+        "{}{}, {:.1} GB",
+        if downloaded { "downloaded " } else { "" },
+        dist.root_image.display(),
+        size as f64 / 1e9
+    ))
+}
+
 fn boot(home: &Home, dist: &Dist) -> (Result<Booted>, Option<Result<Stopped>>, Option<Vec<u8>>) {
     let options = CreateOptions {
         label: Some("doctor".to_owned()),

@@ -18,7 +18,7 @@
 #                                           lib/libkrun.so.1 and lib/libkrunfw.so.5
 #                                           at $ORIGIN/../lib
 #     share/enclo/system.erofs              the guest agent
-#     share/enclo/rootfs.erofs              Wolfi, the image sandboxes boot
+#     share/enclo/rootfs.json               the pin of the image sandboxes boot
 #     share/enclo/sandbox-template.ext4.sparse
 #     share/enclo/files.sha256              every file in the tree, signed
 #     share/enclo/files.sha256.sig
@@ -28,6 +28,14 @@
 # Homebrew formula. On first use, `enclo` copies its runtime to
 # ~/.enclo/dist/<version>/ and checks every file against the signed
 # manifest. enclo-release's install.rs and D29 in the decision log say why.
+#
+# The image sandboxes boot is several GB, so the tree pins it instead of
+# carrying it: rootfs.json names its checksum and the parts it is published
+# in, and the first sandbox downloads them. Beside the tarball this writes
+# those parts, enclo-rootfs-<version>-<arch>.erofs.zst.00 and on, which go
+# on the GitHub release next to it. ENCLO_ROOTFS_URL_BASE says where they
+# will be, by default that release's download URL. scripts/pack-rootfs.sh
+# makes them.
 #
 # The manifest is signed with the release key when ENCLO_RELEASE_SIGNING_KEY
 # holds it, which only the release workflow has. Without it, this makes a
@@ -61,8 +69,8 @@ die() {
 }
 
 case "$(uname -s)/$(uname -m)" in
-    Darwin/arm64) platform=darwin-arm64 vmm_dir=darwin-aarch64 ;;
-    Linux/x86_64) platform=linux-x86_64 vmm_dir=linux-x86_64 ;;
+    Darwin/arm64) platform=darwin-arm64 vmm_dir=darwin-aarch64 guest_arch=aarch64 ;;
+    Linux/x86_64) platform=linux-x86_64 vmm_dir=linux-x86_64 guest_arch=x86_64 ;;
     *) die "a release is defined for macOS arm64 and Linux x86-64, and this is $(uname -sm)" ;;
 esac
 # The newest glibc a Linux release may ask for.
@@ -78,6 +86,9 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 [ -n "$version" ] || die "could not read the version from Cargo.toml"
 commit=$(git rev-parse HEAD)
 name=enclo-$version-$platform
+rootfs_name=enclo-rootfs-$version-$guest_arch.erofs
+rootfs_url_base=${ENCLO_ROOTFS_URL_BASE:-https://github.com/Nsttt/homebrew-enclo/releases/download/v$version}
+command -v zstd >/dev/null || die "zstd not found, which packs the root image. On macOS: brew install zstd"
 
 # A lock file that does not match Cargo.toml would be rewritten by the
 # build, and the release would then hold dependencies no commit records.
@@ -224,7 +235,9 @@ else
 fi
 
 install -m 0644 guest/out/system.erofs "$stage/share/enclo/system.erofs"
-install -m 0644 guest/out/rootfs.erofs "$stage/share/enclo/rootfs.erofs"
+echo "==> the root image, in parts, and its pin"
+scripts/pack-rootfs.sh guest/out/rootfs.erofs "$repo/target/dist" "$rootfs_url_base" "$rootfs_name"
+mv "$repo/target/dist/rootfs.json" "$stage/share/enclo/rootfs.json"
 "$tool" pack-sparse guest/out/sandbox-template.ext4 \
     "$stage/share/enclo/sandbox-template.ext4.sparse"
 
@@ -249,14 +262,20 @@ and the libkrunfw source of the same version:
   https://github.com/libkrun/libkrunfw/archive/refs/tags/v$(sed -n 's/^libkrunfw //p' "$vmm/VERSIONS").tar.gz
 EOF
 cat >"$licenses/wolfi/SOURCE" <<'EOF'
-share/enclo/rootfs.erofs is Wolfi, built with apko from the packages that
+The root image sandboxes boot, which share/enclo/rootfs.json pins and enclo
+downloads on first use, is Wolfi, built with apko from the packages that
 guest/wolfi.yaml in enclo's source lists, at the versions guest/wolfi.lock
-pins, and holds nothing else. Each package is under its own licence:
-PACKAGES beside this file lists every package with its version and licence,
-as /usr/lib/apk/db/installed in the image does. Wolfi builds each package
+pins. Each package is under its own licence: PACKAGES beside this file
+lists every package with its version and licence, as
+/usr/lib/apk/db/installed in the image does. Wolfi builds each package
 from the recipe of the same name at https://github.com/wolfi-dev/os, which
 names the upstream source it is built from.
+
+The image also holds the tools guest/extras.lock pins, each under its
+vendor's own terms, which EXTRAS beside this file lists with where each
+came from, and the files of guest/rootfs in enclo's source.
 EOF
+grep -v '^#' guest/extras.lock | awk '{ print $1, $2, $3, $4 }' >"$licenses/wolfi/EXTRAS"
 # The image's own package database is the list, so it cannot drift from
 # what the image holds.
 tar -xOf "guest/out/cache/wolfi-rootfs-${vmm_dir#*-}.tar" usr/lib/apk/db/installed |
@@ -293,3 +312,8 @@ echo "For the cask, or enclo deploy --artifact:"
 echo
 echo "  version \"$version\""
 echo "  sha256 \"$sha\""
+echo
+echo "The root image goes on the release beside the tarball, where rootfs.json"
+echo "in it says it is ($rootfs_url_base):"
+echo
+ls -l "$dist/$rootfs_name".zst.[0-9][0-9] | awk '{ print "  " $NF "  " $5 " bytes" }'

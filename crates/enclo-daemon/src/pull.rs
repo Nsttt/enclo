@@ -31,7 +31,7 @@ use crate::ctl::Conn;
 use crate::error::{Code, coded};
 use crate::home::{Dist, Home};
 use crate::id::SandboxId;
-use crate::push::{self, check_guest_path};
+use crate::push::{self, check_transfer_path};
 use crate::vm;
 
 const STAGING_PREFIX: &str = ".enclo-pull-";
@@ -54,7 +54,7 @@ pub struct PullSummary {
 /// The name a path in the sandbox has, its last component.
 fn name_of(path: &str) -> Result<&str> {
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." || name == ".." || name == "~" {
         return Err(coded(
             Code::InvalidArgument,
             format!("{path:?} does not name a file or a directory to pull. Name one below /"),
@@ -91,7 +91,7 @@ struct Landing {
 
 impl Landing {
     fn new(path: &str, dest: &Path) -> Result<Landing> {
-        check_guest_path(path, "the path to pull")?;
+        check_transfer_path(path, "the path to pull")?;
         let name = name_of(path)?.to_owned();
         let target = target_of(dest, &name)?;
         let parent = target
@@ -218,7 +218,7 @@ impl TarOut {
         path: &str,
         deadline: Instant,
     ) -> Result<TarOut> {
-        check_guest_path(path, "the path to pull")?;
+        check_transfer_path(path, "the path to pull")?;
         let (exec, mut conn) = push::start(home, dist, id, "tar-out", path, deadline)?;
         // Nothing goes to the helper's stdin.
         let _ = conn.send_data(&[]);
@@ -498,6 +498,8 @@ mod tests {
         assert_eq!(name_of("/root/app/").unwrap(), "app");
         assert_eq!(name_of("/etc/hosts").unwrap(), "hosts");
         assert!(name_of("/").is_err());
+        assert_eq!(name_of("~/app").unwrap(), "app");
+        assert!(name_of("~").is_err());
         assert!(name_of("/a/..").is_err());
         fs::remove_dir_all(&base).unwrap();
     }

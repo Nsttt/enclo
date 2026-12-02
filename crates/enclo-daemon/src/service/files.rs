@@ -329,7 +329,7 @@ pub fn tar_in(d: &Daemon, id: &SandboxId, dest: &str, source: &mut dyn Read) -> 
         super::sandboxes::booted(d, id);
     }
     Ok(TarSummary {
-        path: dest.to_owned(),
+        path: told.path.clone().unwrap_or_else(|| dest.to_owned()),
         exec,
         files: told.files,
         dirs: told.dirs,

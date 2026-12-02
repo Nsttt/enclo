@@ -43,6 +43,9 @@ use crate::id::SandboxId;
 pub const SHIM: &str = "enclo-shim";
 pub const SYSTEM_IMAGE: &str = "system.erofs";
 pub const ROOT_IMAGE: &str = "rootfs.erofs";
+/// What a release carries in place of the root image: where to download
+/// it, and its checksum. See `enclo_image::remote`.
+pub const ROOT_PIN: &str = "rootfs.json";
 pub const TEMPLATE: &str = "sandbox-template.ext4";
 
 /// The root of everything enclo keeps: `ENCLO_HOME`, or `~/.enclo`.
@@ -94,6 +97,11 @@ impl Home {
     /// The file that holds the id `current` stands for.
     pub fn current_file(&self) -> PathBuf {
         self.root.join("current")
+    }
+
+    /// Where enclo's own root image goes when a release downloads it.
+    pub fn root_images(&self) -> PathBuf {
+        self.root.join("data").join("rootfs")
     }
 
     /// The settings `enclo config` writes. See `config.rs`.
@@ -299,9 +307,13 @@ impl ExecPaths {
 pub struct Dist {
     pub shim: PathBuf,
     pub system_image: PathBuf,
+    /// Where the root image is. With `root_pin`, where it goes once it is
+    /// downloaded, which `rootfs::ensure` does.
     pub root_image: PathBuf,
     /// The empty, formatted disk every new sandbox starts as a copy of.
     pub template: PathBuf,
+    /// A release's pin of the root image it does not carry.
+    pub root_pin: Option<PathBuf>,
 }
 
 impl Dist {
@@ -312,6 +324,7 @@ impl Dist {
             system_image: dir.join(SYSTEM_IMAGE),
             root_image: dir.join(ROOT_IMAGE),
             template: dir.join(TEMPLATE),
+            root_pin: None,
         }
     }
 
@@ -324,7 +337,24 @@ impl Dist {
             system_image: share.join(SYSTEM_IMAGE),
             root_image: share.join(ROOT_IMAGE),
             template: share.join(TEMPLATE),
+            root_pin: None,
         }
+    }
+
+    /// The same dist, with a release's pin in place of its root image when
+    /// it carries no image but a pin. The image then goes to `images`, the
+    /// home's directory for it, by its checksum.
+    pub fn pinned(mut self, images: &Path) -> Result<Dist> {
+        let pin = self.system_image.with_file_name(ROOT_PIN);
+        if self.root_image.is_file() || !pin.is_file() {
+            return Ok(self);
+        }
+        let text =
+            fs::read_to_string(&pin).with_context(|| format!("reading {}", pin.display()))?;
+        let parsed = enclo_image::remote::Pin::parse(&text)?;
+        self.root_image = images.join(parsed.file_name());
+        self.root_pin = Some(pin);
+        Ok(self)
     }
 
     /// The layout of a source tree: the shim from cargo, the images from
@@ -336,6 +366,7 @@ impl Dist {
             system_image: out.join(SYSTEM_IMAGE),
             root_image: out.join(ROOT_IMAGE),
             template: out.join(TEMPLATE),
+            root_pin: None,
         }
     }
 
@@ -348,9 +379,16 @@ impl Dist {
         ]
     }
 
+    /// What should be here and is not. A pinned root image is downloaded
+    /// when a sandbox first needs it, so only its pin has to be.
     fn missing(&self) -> Vec<String> {
+        let pinned = self.root_pin.as_deref();
         self.files()
             .into_iter()
+            .map(|path| match pinned {
+                Some(pin) if path == self.root_image => pin,
+                _ => path,
+            })
             .filter(|path| !path.is_file())
             .map(|path| path.display().to_string())
             .collect()
@@ -378,7 +416,7 @@ impl Dist {
     /// The search itself, with everything it depends on passed in.
     pub fn locate(from_env: Option<&Path>, home: &Home, exe: Option<&Path>) -> Result<Dist> {
         if let Some(dir) = from_env {
-            let dist = Dist::in_dir(dir);
+            let dist = Dist::in_dir(dir).pinned(&home.root_images())?;
             let missing = dist.missing();
             if !missing.is_empty() {
                 bail!(
@@ -400,14 +438,14 @@ impl Dist {
             let dir = release
                 .install(&home.root().join("dist"), env!("CARGO_PKG_VERSION"))
                 .context("preparing the runtime of this release")?;
-            return Ok(Dist::in_release(&dir));
+            return Dist::in_release(&dir).pinned(&home.root_images());
         }
 
         // A package ships the binary and its runtime together, so they are
         // the same version. It comes before the home, where an older
         // `make install` may have left another one.
         if let Some(packaged) = exe.and_then(package_of) {
-            let dist = Dist::in_dir(&packaged);
+            let dist = Dist::in_dir(&packaged).pinned(&home.root_images())?;
             let missing = dist.missing();
             if !missing.is_empty() {
                 bail!(
@@ -426,7 +464,7 @@ impl Dist {
 
         let installed = home.root().join("dist").join("current");
         if installed.exists() {
-            let dist = Dist::in_dir(&installed);
+            let dist = Dist::in_dir(&installed).pinned(&home.root_images())?;
             let missing = dist.missing();
             if !missing.is_empty() {
                 bail!(

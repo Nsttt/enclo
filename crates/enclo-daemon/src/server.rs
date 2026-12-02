@@ -314,6 +314,9 @@ async fn list_images(State(d): State<Shared>) -> Reply<Response> {
 async fn pull_image(State(d): State<Shared>, body: Body) -> Reply<Response> {
     let request: PullImage = body_of(body, true).await?;
     let info = blocking(&d, move |d| {
+        if images::is_bundled(&request.image) {
+            return images::pull_bundled(d);
+        }
         let image = images::pull(d, &request.image)?;
         images::list(d)?
             .into_iter()

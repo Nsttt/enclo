@@ -77,8 +77,9 @@ put() {
     mv -f "$to.new" "$to"
 }
 
-# The template is 64 GiB of mostly holes. Clone it where the filesystem can,
-# and keep the holes where it cannot, the way a sandbox's disk is made.
+# The template is 64 GiB of mostly holes, and the root image is about 4 GB.
+# Clone them where the filesystem can, and keep the holes where it cannot,
+# the way a sandbox's disk is made.
 put_sparse() {
     local from=$1 to=$2
     rm -f "$to.new"
@@ -100,7 +101,8 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 mv -f "$dist/enclo-shim.unsigned" "$dist/enclo-shim"
 put "$out/system.erofs" "$dist/system.erofs" 0644
-put "$out/rootfs.erofs" "$dist/rootfs.erofs" 0644
+# The root image is about 4 GB, so it is cloned too where it can be.
+put_sparse "$out/rootfs.erofs" "$dist/rootfs.erofs"
 put_sparse "$out/sandbox-template.ext4" "$dist/sandbox-template.ext4"
 # -n: replace the link itself, not something inside the directory it names.
 ln -sfn dev "$home/dist/current"

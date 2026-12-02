@@ -393,13 +393,20 @@ pub struct StartExec {
     /// The program and its arguments. `["sh", "-c", LINE]` runs a shell
     /// line.
     pub argv: Vec<String>,
-    /// Absolute, in the sandbox. Default `/root`.
+    /// Absolute, in the sandbox. Default the home directory of the user it
+    /// runs as, `/home/user` in enclo's image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Added to the default environment, `HOME=/root`, and replacing it
-    /// where a key is the same.
+    /// Added to the image's environment, and replacing it where a key is
+    /// the same. `PATH`, `HOME`, `USER` and `LOGNAME` are set when this
+    /// leaves them out.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Who runs it: a user name or a uid in the sandbox, such as `root`.
+    /// Default the image's own user, `user` in enclo's image, and root in an
+    /// image that names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// Default 600, at most a day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -423,6 +430,8 @@ pub struct RunExec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stdin: bool,
@@ -445,6 +454,7 @@ impl RunExec {
             argv: exec.argv,
             cwd: exec.cwd,
             env: exec.env,
+            user: exec.user,
             timeout_secs: exec.timeout_secs,
             stdin: exec.stdin,
             tty: exec.tty,
@@ -459,6 +469,7 @@ impl RunExec {
             argv: self.argv.clone(),
             cwd: self.cwd.clone(),
             env: self.env.clone(),
+            user: self.user.clone(),
             timeout_secs: self.timeout_secs,
             stdin: self.stdin,
             tty: self.tty,
@@ -610,6 +621,8 @@ pub struct FileWritten {
 /// What a tar stream into a sandbox, or out of it, carried.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TarSummary {
+    /// Absolute: a path under `~` is given in full, as the sandbox
+    /// expanded it.
     pub path: String,
     /// The exec that carried the stream in the sandbox.
     pub exec: u64,

@@ -851,6 +851,7 @@ impl Jobs {
                 argv: command.argv.clone(),
                 env: command.env.clone(),
                 cwd: command.cwd.clone(),
+                user: command.user.clone(),
                 ..ExecStart::default()
             };
             let ran = run_command(
@@ -2435,6 +2436,7 @@ pub(crate) mod tests {
                         argv: argv.iter().map(|w| w.to_string()).collect(),
                         env: Vec::new(),
                         cwd: String::new(),
+                        user: String::new(),
                         timeout_secs,
                     }],
                     stop_on_failure: false,
@@ -2578,6 +2580,7 @@ pub(crate) mod tests {
                     argv: vec!["echo".into(), "hi".into()],
                     env: Vec::new(),
                     cwd: String::new(),
+                    user: String::new(),
                     timeout_secs: 5,
                 }],
                 stop_on_failure: false,
@@ -2598,6 +2601,7 @@ pub(crate) mod tests {
                 argv: vec!["echo".into()],
                 env: Vec::new(),
                 cwd: String::new(),
+                user: String::new(),
                 timeout_secs: 5,
             }],
             stop_on_failure: false,
@@ -2870,6 +2874,7 @@ pub(crate) mod tests {
                     argv: vec!["sleep".into(), "100".into(), secret],
                     env: vec!["TOKEN=hunter2".into()],
                     cwd: "/root".into(),
+                    user: String::new(),
                     timeout_secs: 7,
                 }],
                 stop_on_failure: false,
@@ -2901,6 +2906,7 @@ pub(crate) mod tests {
             argv: argv.iter().map(|w| w.to_string()).collect(),
             env: Vec::new(),
             cwd: String::new(),
+            user: String::new(),
             timeout_secs: 5,
         };
         let job = bench

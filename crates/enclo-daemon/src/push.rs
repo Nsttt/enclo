@@ -60,16 +60,32 @@ pub struct PushSummary {
 }
 
 /// Where a push of `dir` lands when no destination is named:
-/// `/root/<name of dir>`.
+/// `~/<name of dir>`, in the home of the user commands run as, which is
+/// `/home/user` in enclo's image. The sandbox's helper expands the `~`.
 pub fn default_dest(dir: &Path) -> String {
     let name = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "push".to_owned());
-    format!("/root/{name}")
+    format!("~/{name}")
 }
 
-/// A path in the sandbox, as a helper takes one.
+/// A path a push or a pull takes: absolute, or `~` or `~/...` for one in
+/// the home of the user commands run as, which the sandbox's helper
+/// expands.
+pub fn check_transfer_path(path: &str, what: &str) -> Result<()> {
+    if path == "~" || path.starts_with("~/") {
+        return check_guest_path(&format!("/{}", &path[1..]), what);
+    }
+    check_guest_path(path, what).map_err(|_| {
+        coded(
+            Code::InvalidArgument,
+            format!("{what} must be an absolute path in the sandbox, or one under ~, got {path:?}"),
+        )
+    })
+}
+
+/// An absolute path in the sandbox.
 pub fn check_guest_path(path: &str, what: &str) -> Result<()> {
     if !path.starts_with('/') {
         return Err(coded(
@@ -110,7 +126,7 @@ pub fn push(
         ));
     }
     let dest = dest.map_or_else(|| default_dest(&dir), str::to_owned);
-    check_guest_path(&dest, "the destination")?;
+    check_transfer_path(&dest, "the destination")?;
     let mut rules = Rules::new(&dir, &options.excludes, options.no_ignore);
     let (exec, mut conn) = start(home, dist, id, "tar-in", &dest, deadline)?;
     on_start(exec);
@@ -152,7 +168,7 @@ pub fn push(
         )
     })?;
     Ok(PushSummary {
-        dest,
+        dest: told.path.clone().unwrap_or(dest),
         exec,
         files: told.files,
         dirs: told.dirs,
@@ -217,7 +233,7 @@ pub fn tar_in(
     on_start: &mut dyn FnMut(u64),
     source: &mut dyn Read,
 ) -> Result<(u64, Told)> {
-    check_guest_path(dest, "the destination")?;
+    check_transfer_path(dest, "the destination")?;
     let (exec, mut conn) = start(home, dist, id, "tar-in", dest, deadline)?;
     on_start(exec);
     let copied = {
@@ -321,7 +337,7 @@ pub fn finish(
 }
 
 /// The helper's own count, from the last line of its stderr.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Told {
     pub files: u64,
@@ -329,6 +345,10 @@ pub struct Told {
     pub links: u64,
     pub bytes: u64,
     pub skipped: u64,
+    /// The path the helper used, with `~` expanded. An agent older than
+    /// that leaves it out.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Turns a helper's result into its count, or into an error that says what
@@ -454,8 +474,14 @@ mod tests {
     use std::io::{Cursor, Read};
 
     #[test]
-    fn the_default_destination_is_under_root() {
-        assert_eq!(default_dest(Path::new("/home/me/project")), "/root/project");
+    fn the_default_destination_is_in_the_users_home() {
+        assert_eq!(default_dest(Path::new("/home/me/project")), "~/project");
+        assert!(check_transfer_path("~/project", "it").is_ok());
+        assert!(check_transfer_path("~", "it").is_ok());
+        assert!(check_transfer_path("~other/x", "it").is_err());
+        assert!(check_transfer_path("project", "it").is_err());
+        assert!(check_transfer_path("~/a\0b", "it").is_err());
+        assert!(check_guest_path("~/project", "it").is_err());
         assert!(check_guest_path("relative", "x").is_err());
         assert!(check_guest_path("/a\0b", "x").is_err());
         assert!(check_guest_path("/srv/app", "x").is_ok());
@@ -532,10 +558,20 @@ mod tests {
                 dirs: 1,
                 links: 0,
                 bytes: 10,
-                skipped: 1
+                skipped: 1,
+                path: None,
             })
         );
         assert_eq!(said, "skipped a: it is a hard link");
+        // The path the helper used, from an agent that names it.
+        fs::write(
+            &path,
+            "{\"files\":1,\"dirs\":0,\"links\":0,\"bytes\":3,\"skipped\":0,\
+             \"path\":\"/home/user/a \\\"b\\\"\"}\n",
+        )
+        .unwrap();
+        let (told, _) = read_stderr(&path);
+        assert_eq!(told.unwrap().path.as_deref(), Some("/home/user/a \"b\""));
         // Anything else in the last line is not a count.
         fs::write(
             &path,

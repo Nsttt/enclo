@@ -152,8 +152,9 @@ pub fn start_of(command: &CommandSpec) -> StartExec {
     }
     StartExec {
         argv: command.argv.clone(),
-        cwd: Some(command.cwd.clone()),
+        cwd: Some(command.cwd.clone()).filter(|cwd| !cwd.is_empty()),
         env,
+        user: Some(command.user.clone()).filter(|user| !user.is_empty()),
         timeout_secs: Some(command.timeout_secs),
         stdin: false,
         tty: false,

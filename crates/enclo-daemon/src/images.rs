@@ -13,6 +13,10 @@
 //! Each built image is a row in `state.db` too, named `img_` and twelve
 //! hex digits of its digest, so a sandbox's row says what it runs.
 //!
+//! A release does not carry its Wolfi root: it pins it, and `rootfs.rs`
+//! downloads it the first time a sandbox needs it. Pulling `default` or
+//! `wolfi` waits for that download.
+//!
 //! What it leaves out: a pinned `mkfs.erofs` in the release. Until there is
 //! one, a pull needs erofs-utils installed: Homebrew's on a Mac, the
 //! distribution's on Linux. And private registries.
@@ -33,6 +37,20 @@ pub const BUNDLED_ID: &str = "img_bundled";
 pub const BUNDLED_NAME: &str = "wolfi";
 /// The names that mean it.
 const BUNDLED_NAMES: [&str; 2] = ["wolfi", "default"];
+
+/// Whether `name` means the image that comes with enclo.
+pub fn is_bundled(name: &str) -> bool {
+    BUNDLED_NAMES.contains(&name) || name == BUNDLED_ID
+}
+
+/// Downloads the image that comes with enclo, when its release pins it and
+/// it is not here yet, waiting as long as that takes. Its row as `list`
+/// shows it.
+pub fn pull_bundled(d: &Daemon) -> Result<ImageInfo> {
+    let dist = Dist::find(&d.home)?;
+    crate::rootfs::ensure(&dist, Some(crate::rootfs::PULL_WAIT))?;
+    Ok(bundled_info(&d.home))
+}
 
 /// What a create request's `image` names: the bundled root, or a built
 /// image. `None` from [`resolve`] means it named nothing, so a copy keeps
