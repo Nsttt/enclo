@@ -29,7 +29,7 @@ it cannot, run `sudo usermod -aG kvm "$USER"` and log in again.
 
 ```
 sudo apt install gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs \
-    autoconf automake libtool liblz4-dev
+    autoconf automake libtool liblz4-dev uuid-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"

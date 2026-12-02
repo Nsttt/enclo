@@ -29,7 +29,7 @@ not, run `sudo usermod -aG kvm "$USER"` and log in again.
 
 ```sh
 sudo apt install gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs \
-    autoconf automake libtool liblz4-dev
+    autoconf automake libtool liblz4-dev uuid-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -54,9 +54,9 @@ steps are the same as on Debian, with these packages:
 
 ```sh
 sudo dnf install gcc glibc-static clang-devel make pkgconf curl patchelf e2fsprogs \
-    autoconf automake libtool lz4-devel                                           # Fedora
+    autoconf automake libtool lz4-devel libuuid-devel                                         # Fedora
 sudo zypper install gcc glibc-devel-static clang-devel make pkg-config curl patchelf \
-    e2fsprogs autoconf automake libtool liblz4-devel                              # openSUSE
+    e2fsprogs autoconf automake libtool liblz4-devel libuuid-devel                             # openSUSE
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
