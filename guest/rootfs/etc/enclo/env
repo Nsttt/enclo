@@ -1,0 +1,14 @@
+# The environment of every command in a sandbox, before the command's own.
+# enclo's agent reads it, one KEY=VALUE a line, taken as written: nothing
+# is quoted or expanded. /etc/profile.d/enclo.sh reads it too, for a login
+# shell. Edit it in a sandbox to change that sandbox's defaults.
+PATH=/home/user/.local/bin:/home/user/.bun/bin:/home/user/.cargo/bin:/home/user/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/jvm/default-jvm/bin
+LANG=en_US.UTF-8
+LC_ALL=en_US.UTF-8
+JAVA_HOME=/usr/lib/jvm/default-jvm
+DOTNET_ROOT=/usr/share/dotnet
+DOTNET_CLI_TELEMETRY_OPTOUT=1
+DOTNET_NOLOGO=1
+# The image pins the coding agents. Each sandbox gets a new copy from the
+# next image instead of updating its own.
+DISABLE_AUTOUPDATER=1

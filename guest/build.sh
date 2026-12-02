@@ -3,14 +3,16 @@
 #
 #   out/system.erofs            the agent, and the mount points its boot needs
 #   out/rootfs.erofs            Wolfi, the packages guest/wolfi.yaml lists at
-#                               the versions guest/wolfi.lock pins
+#                               the versions guest/wolfi.lock pins, with the
+#                               tools guest/extras.lock pins and the files of
+#                               guest/rootfs on top. About 4 GB
 #   out/upper-template.ext4     an empty, pre-formatted writable disk for the
 #                               milestone 0 spike
 #   out/sandbox-template.ext4   the same, larger, for the sandboxes of the
 #                               `enclo` command
 #
-# Needs cargo, apko, mkfs.erofs (erofs-utils 1.7 or newer) and mke2fs
-# (e2fsprogs). Runs
+# Needs cargo, apko, curl, unzip, mkfs.erofs (erofs-utils 1.7 or newer) and
+# mke2fs (e2fsprogs), and about 13 GB free in guest/out. Runs
 # without root on macOS and Linux. The guest architecture is the host's.
 
 set -euo pipefail
