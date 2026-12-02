@@ -59,6 +59,7 @@ pub mod output;
 pub mod policy;
 pub mod pull;
 pub mod push;
+pub mod rootfs;
 pub mod server;
 pub mod service;
 pub mod store;

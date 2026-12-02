@@ -2176,6 +2176,12 @@
           "tty": {
             "type": "boolean"
           },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "wait_ms": {
             "type": [
               "integer",
@@ -2381,11 +2387,11 @@
               "string",
               "null"
             ],
-            "description": "Absolute, in the sandbox. Default `/root`."
+            "description": "Absolute, in the sandbox. Default the home directory of the user it\nruns as, `/home/user` in enclo's image."
           },
           "env": {
             "type": "object",
-            "description": "Added to the default environment, `HOME=/root`, and replacing it\nwhere a key is the same.",
+            "description": "Added to the image's environment, and replacing it where a key is\nthe same. `PATH`, `HOME`, `USER` and `LOGNAME` are set when this\nleaves them out.",
             "additionalProperties": {
               "type": "string"
             },
@@ -2409,6 +2415,13 @@
           "tty": {
             "type": "boolean",
             "description": "Not supported until milestone 2. Must be absent or false."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who runs it: a user name or a uid in the sandbox, such as `root`.\nDefault the image's own user, `user` in enclo's image, and root in an\nimage that names none."
           }
         },
         "additionalProperties": false
@@ -2504,7 +2517,8 @@
             "minimum": 0
           },
           "path": {
-            "type": "string"
+            "type": "string",
+            "description": "Absolute: a path under `~` is given in full, as the sandbox\nexpanded it."
           },
           "skipped": {
             "type": "integer",

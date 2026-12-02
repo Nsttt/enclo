@@ -52,6 +52,7 @@ const COMMAND_TIMEOUT_SECS: u64 = 30;
 /// Exit statuses of the read script that say why there is nothing to read.
 const EXIT_MISSING: i32 = 66;
 const EXIT_NOT_A_FILE: i32 = 67;
+const EXIT_UNREADABLE: i32 = 68;
 
 /// Makes the parent directories and empties the file. `$1` is the path.
 ///
@@ -73,7 +74,10 @@ const SIZE_SCRIPT: &str = r#"wc -c < "$1""#;
 /// one or `/proc/kcore`, that takes until the command's timeout, and the
 /// call that waits for it gives up long before. `-L` measures the file a
 /// link points at, which is the one `head` reads.
-const READ_SCRIPT: &str = r#"[ -e "$1" ] || exit 66; [ -f "$1" ] || exit 67; stat -L -c %s "$1" || exit 1; head -c "$2" "$1" | base64 -w 0"#;
+///
+/// Commands run as the image's user, which may not read every file, so a
+/// file it cannot read says so instead of seeming empty.
+const READ_SCRIPT: &str = r#"[ -e "$1" ] || exit 66; [ -f "$1" ] || exit 67; [ -r "$1" ] || exit 68; stat -L -c %s "$1" || exit 1; head -c "$2" "$1" | base64 -w 0"#;
 
 /// Checks a path for a file in a sandbox. It must be absolute, because a
 /// model that names a relative path has a working directory in mind that
@@ -202,6 +206,10 @@ pub fn read_failure(exit_code: i32, path: &str, sandbox: &str) -> Option<String>
         EXIT_MISSING => Some(format!("{path} does not exist in sandbox {sandbox}")),
         EXIT_NOT_A_FILE => Some(format!(
             "{path} in sandbox {sandbox} is not a regular file. List a directory with run and ls"
+        )),
+        EXIT_UNREADABLE => Some(format!(
+            "{path} in sandbox {sandbox}: Permission denied. Commands run as `user`; read it \
+             with run and `sudo cat`"
         )),
         _ => None,
     }
@@ -493,6 +501,7 @@ mod tests {
                 .unwrap()
                 .starts_with("/x in sandbox sb_abcdefgh is not a regular file")
         );
+        assert!(why(68).unwrap().contains("Permission denied"));
         assert_eq!(why(1), None);
         assert_eq!(why(0), None);
     }

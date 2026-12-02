@@ -56,9 +56,11 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
 /// A day. Longer than that is a service, which a command here is not. The
 /// supervisor holds requests to the same bound.
 pub const MAX_TIMEOUT_SECS: u64 = enclo_ctl::MAX_TIMEOUT_SECS;
-pub const DEFAULT_CWD: &str = "/root";
-/// The agent adds a `PATH` when the environment has none.
-pub const DEFAULT_ENV: &str = "HOME=/root";
+/// Empty: the home directory of the user the command runs as, which the
+/// agent fills in.
+pub const DEFAULT_CWD: &str = "";
+/// Empty: the user the image names, root for an image that names none.
+pub const DEFAULT_USER: &str = "";
 /// How much of each output stream of each command is kept.
 pub const DEFAULT_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
 /// How many finished exec directories a sandbox keeps. The supervisor
@@ -102,11 +104,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
     pub argv: Vec<String>,
-    /// The working directory, absolute, inside the sandbox.
+    /// The working directory, absolute, inside the sandbox. Empty for the
+    /// home directory of the user the command runs as.
     pub cwd: String,
     /// `KEY=VALUE` entries. A later entry replaces an earlier one with the
-    /// same key.
+    /// same key. The agent puts the image's environment before them, and
+    /// adds `PATH`, `HOME`, `USER` and `LOGNAME` when they are missing.
     pub env: Vec<String>,
+    /// Who runs it, a user name or a uid in the sandbox. Empty for the
+    /// image's own user: `user` in enclo's image, root in one that names
+    /// none.
+    pub user: String,
     pub timeout_secs: u64,
 }
 
@@ -122,7 +130,8 @@ impl CommandSpec {
         CommandSpec {
             argv,
             cwd: DEFAULT_CWD.to_owned(),
-            env: vec![DEFAULT_ENV.to_owned()],
+            env: Vec::new(),
+            user: DEFAULT_USER.to_owned(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
         }
     }
@@ -131,7 +140,7 @@ impl CommandSpec {
         if self.argv.is_empty() || self.argv[0].is_empty() {
             bail!("a command needs a program to run");
         }
-        if !self.cwd.starts_with('/') {
+        if !self.cwd.is_empty() && !self.cwd.starts_with('/') {
             bail!(
                 "the working directory {:?} must be an absolute path in the sandbox",
                 self.cwd
@@ -149,7 +158,15 @@ impl CommandSpec {
                 _ => bail!("the environment entry {entry:?} is not KEY=VALUE"),
             }
         }
-        let strings = || self.argv.iter().chain(&self.env).chain([&self.cwd]);
+        if self.user.contains(':') || self.user.chars().any(char::is_whitespace) {
+            bail!("{:?} is not a user name or a uid", self.user);
+        }
+        let strings = || {
+            self.argv
+                .iter()
+                .chain(&self.env)
+                .chain([&self.cwd, &self.user])
+        };
         let mut total = 0;
         for text in strings() {
             if text.contains('\0') {
@@ -222,6 +239,7 @@ impl Request {
                     argv: command.argv.clone(),
                     env: command.env.clone(),
                     cwd: command.cwd.clone(),
+                    user: command.user.clone(),
                     timeout_secs: command.timeout_secs,
                 })
                 .collect(),
@@ -1050,11 +1068,17 @@ mod tests {
         let mut command = CommandSpec::shell("echo hi");
         command.env.push("A=b".to_owned());
         command.timeout_secs = 5;
+        command.user = "root".to_owned();
         let value = serde_json::to_value(Request::one(command).to_ctl()).unwrap();
         assert_eq!(value["op"], "exec");
         assert_eq!(value["commands"][0]["argv"], json!(["sh", "-c", "echo hi"]));
-        assert_eq!(value["commands"][0]["env"], json!(["HOME=/root", "A=b"]));
-        assert_eq!(value["commands"][0]["cwd"], "/root");
+        assert_eq!(value["commands"][0]["env"], json!(["A=b"]));
+        assert_eq!(value["commands"][0]["cwd"], "");
+        assert_eq!(value["commands"][0]["user"], "root");
+        // The image's own user is the default, and is left out, so a
+        // supervisor that predates the field reads the request as before.
+        let default = serde_json::to_value(Request::one(CommandSpec::shell("x")).to_ctl()).unwrap();
+        assert!(default["commands"][0].get("user").is_none());
         assert_eq!(value["commands"][0]["timeout_secs"], 5);
         assert_eq!(value["output_limit_bytes"], DEFAULT_OUTPUT_LIMIT);
         assert_eq!(value["stop_on_failure"], true);
@@ -1075,6 +1099,7 @@ mod tests {
         };
         assert!(broken(&|c| c.argv.clear()).contains("program"));
         assert!(broken(&|c| c.cwd = "relative".to_owned()).contains("absolute"));
+        assert!(broken(&|c| c.user = "a:b".to_owned()).contains("user name"));
         assert!(broken(&|c| c.timeout_secs = 0).contains("timeout"));
         assert!(broken(&|c| c.timeout_secs = MAX_TIMEOUT_SECS + 1).contains("timeout"));
         assert!(broken(&|c| c.env.push("NOEQUALS".to_owned())).contains("KEY=VALUE"));

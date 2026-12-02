@@ -1171,7 +1171,7 @@ impl<B: Backend> Tools<B> {
         }
         let dest = args.text("dest")?;
         if let Some(dest) = dest {
-            crate::push::check_guest_path(dest, "`dest`")?;
+            crate::push::check_transfer_path(dest, "`dest`")?;
         }
         let excludes = match args.get("exclude") {
             None => Vec::new(),
@@ -1542,13 +1542,14 @@ pub fn definitions(limits: Limits) -> Value {
                     "command": {
                         "type": "string",
                         "description": "A shell command line, run as `sh -c <command>` by \
-                                        root. Required unless exec_id is given.",
+                                        `user`, who has passwordless sudo. Required unless \
+                                        exec_id is given.",
                     },
                     "sandbox": sandbox_property(),
                     "cwd": {
                         "type": "string",
                         "description": "The directory to run in, absolute. It must exist. \
-                                        Default /root.",
+                                        Default /home/user.",
                     },
                     "timeout_seconds": {
                         "type": "integer",
@@ -1610,11 +1611,12 @@ pub fn definitions(limits: Limits) -> Value {
                     },
                     "image": {
                         "type": "string",
-                        "description": "An OCI image to boot instead of the default Wolfi, \
-                                        such as python:3.12 or node:22-bookworm-slim, from \
+                        "description": "An OCI image to boot instead of enclo's own, such \
+                                        as python:3.12 or node:22-bookworm-slim, from \
                                         Docker Hub or another public registry. The first \
                                         use of an image downloads it, which can take a \
-                                        minute. Commands run with the image's environment.",
+                                        minute. Commands run as root, with the image's \
+                                        environment.",
                     },
                 },
                 "additionalProperties": false,
@@ -1632,7 +1634,7 @@ pub fn definitions(limits: Limits) -> Value {
                     "path": {
                         "type": "string",
                         "description": "The file's absolute path in the sandbox, such as \
-                                        /root/app/main.py.",
+                                        /home/user/app/main.py.",
                     },
                     "content": {
                         "type": "string",
@@ -1698,8 +1700,9 @@ pub fn definitions(limits: Limits) -> Value {
                     },
                     "dest": {
                         "type": "string",
-                        "description": "Where its contents go in the sandbox, absolute. \
-                                        Default /root/<name of the directory>.",
+                        "description": "Where its contents go in the sandbox: absolute, or \
+                                        under ~. Default ~/<name of the directory>, which is \
+                                        /home/user/<name of the directory>.",
                     },
                     "sandbox": sandbox_property(),
                     "exclude": {
@@ -1850,8 +1853,8 @@ mod tests {
         assert_eq!(inner.sandboxes[0].label.as_deref(), Some("mcp"));
         let command = &inner.execs[0].request.commands[0];
         assert_eq!(command.argv, ["sh", "-c", "echo hi"]);
-        assert_eq!((command.cwd.as_str(), command.timeout_secs), ("/root", 600));
-        assert_eq!(command.env, ["HOME=/root"]);
+        assert_eq!((command.cwd.as_str(), command.timeout_secs), ("", 600));
+        assert!(command.env.is_empty());
     }
 
     #[test]
@@ -3056,18 +3059,18 @@ mod tests {
         let name = root.file_name().unwrap().to_str().unwrap();
         assert!(
             text.contains("Pushed 3 files (")
-                && text.contains(&format!("to /root/{name} in sandbox {FIRST}")),
+                && text.contains(&format!("to /home/user/{name} in sandbox {FIRST}")),
             "{text}"
         );
         assert!(text.contains("1 path was left out by .gitignore"), "{text}");
         let files = tools.backend.lock().files[FIRST].clone();
-        assert!(files.contains_key(&format!("/root/{name}/src/main.c")));
-        assert!(!files.contains_key(&format!("/root/{name}/debug.log")));
+        assert!(files.contains_key(&format!("/home/user/{name}/src/main.c")));
+        assert!(!files.contains_key(&format!("/home/user/{name}/debug.log")));
 
         let reply = call(
             &tools,
             "read_file",
-            json!({ "path": format!("/root/{name}/bytes"), "encoding": "base64" }),
+            json!({ "path": format!("/home/user/{name}/bytes"), "encoding": "base64" }),
         );
         assert!(!reply.is_error, "{:?}", reply.blocks);
         assert!(
@@ -3083,7 +3086,7 @@ mod tests {
         let text = ok(
             &tools,
             "read_file",
-            json!({ "path": format!("/root/{name}/bytes") }),
+            json!({ "path": format!("/home/user/{name}/bytes") }),
         );
         assert!(text.contains("encoding: \"base64\""), "{text}");
         let text = refused(

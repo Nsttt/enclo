@@ -13,8 +13,10 @@ pub const AGENT_GUIDE: &str = "\
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is a Wolfi Linux microVM and you are root. Install tools with
-  `apk add`. It uses glibc, so most prebuilt Linux binaries run as they are.
+- A sandbox is a Wolfi Linux microVM. Commands run as `user` in /home/user,
+  with passwordless sudo. Node.js, Python, Go, Rust, Java, Ruby, PHP, .NET,
+  Docker, git and gh are installed, and `sudo apk add` installs more. It
+  uses glibc, so most prebuilt Linux binaries run as they are.
 - It has internet access and no access to this computer: no directory of it
   is shared. Copy a project in with `push`, which leaves out what .gitignore
   does, and read files back with `read_file`, with `encoding: \"base64\"` for
@@ -31,8 +33,9 @@ and for builds and tests that should not touch this computer.
   `run` again with it to wait for more.
 - `stop` ends a command and leaves the sandbox up. `shutdown` powers the
   sandbox off, and the next `run` boots it again with its files.
-- Docker and other container runtimes do not work inside a sandbox. Start
-  services directly.
+- Docker and Compose run inside the sandbox, a few seconds after it boots.
+- The first sandbox downloads enclo's image, which takes a few minutes once.
+  A call that says so works when you try it again a little later.
 ";
 
 /// The setting that lets Codex call enclo's tools without asking, for the

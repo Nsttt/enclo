@@ -346,7 +346,7 @@ impl Backend for Api {
         let dir = std::fs::canonicalize(dir)
             .map_err(|e| coded(Code::NotFound, format!("{}: {e}", dir.display())))?;
         let dest = dest.map_or_else(|| crate::push::default_dest(&dir), str::to_owned);
-        crate::push::check_guest_path(&dest, "the destination")?;
+        crate::push::check_transfer_path(&dest, "the destination")?;
         // What runs before the push, so the push's own exec can be told
         // from them once it starts.
         let before: HashSet<u64> = client
@@ -439,7 +439,8 @@ pub fn push(
     })?;
     let packed = packed.unwrap_or_default();
     Ok(PushSummary {
-        dest: dest.to_owned(),
+        // Where it landed, with `~` expanded by the sandbox.
+        dest: told.path,
         exec: told.exec,
         files: told.files,
         dirs: told.dirs,

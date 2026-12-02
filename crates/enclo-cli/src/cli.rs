@@ -72,19 +72,19 @@ Every command but mcp and help takes --json: one JSON document on stdout, and
 on failure a last line {\"error\": MESSAGE, \"error_code\": CODE}; exec --json
 --stream prints JSON lines. ID is a sandbox id, a name, or `current`.
 COMMAND is one argument, run as `sh -c COMMAND`, or an argv after `--`:
-  enclo exec current \"apk add python3 && python3 --version\"
-  enclo exec current -- ls -la /root
+  enclo exec current \"sudo apk add htop && htop --version\"
+  enclo exec current -- ls -la /home/user
 exec and run exit with the command's status, 124 if it timed out, and 125 if
 enclo failed or the sandbox went down. kill ends a command; stop shuts the
 sandbox down and keeps its disk. run makes a sandbox, runs COMMAND and removes
-it; --push copies DIR in first. push copies DIR's contents to DEST,
-/root/<name of DIR> by default, less what .gitignore leaves out; pull copies
-PATH to DEST, the current directory by default. DUR is seconds or a number with
-s, m, h or d; 0 means never. POLICY is public, none (or --no-network), or open
-where network.open allows it. REF is an OCI image, wolfi by default. A sandbox
-gets 2 vCPUs and 2048 MiB unless `enclo config`, ENCLO_CPUS or ENCLO_MEMORY_MIB
-say otherwise; ENCLO_IDLE_TIMEOUT_SECS sets the idle timeout. Sandboxes live in
-$ENCLO_HOME, ~/.enclo. --context NAME or ENCLO_CONTEXT targets a deployed host.
+it; --push copies DIR in first. push copies DIR's contents, less what
+.gitignore leaves out, to DEST, ~/<name of DIR> by default; pull copies PATH
+to DEST, `.` by default. DUR is seconds or a number with s, m, h or d; 0 means
+never. POLICY is public, none (or --no-network), or open where network.open
+allows it. REF is an OCI image, enclo's own by default. A sandbox gets
+2 vCPUs and 2048 MiB unless `enclo config` or ENCLO_CPUS, ENCLO_MEMORY_MIB,
+ENCLO_IDLE_TIMEOUT_SECS say otherwise. Sandboxes live in $ENCLO_HOME, ~/.enclo.
+--context NAME or ENCLO_CONTEXT targets a deployed host.
 ";
 
 /// The longest grace `stop` takes: what its processes get before SIGKILL.
@@ -1034,9 +1034,33 @@ fn command_spec(
     if let Some(cwd) = cwd {
         command.cwd = cwd;
     }
-    // After the defaults, so `--env HOME=/tmp` replaces the default HOME.
+    // The agent puts the image's environment first and fills in HOME and
+    // the like after, so `--env HOME=/tmp` wins over both.
     command.env.extend(env);
     command
+}
+
+/// Calls `call` again for as long as the daemon is downloading enclo's
+/// sandbox image, which it does once, and says how far it is on stderr.
+/// Every other outcome is returned as it is.
+fn through_download<T>(mut call: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        match call() {
+            Err(err)
+                if crate::error::is_retry(&err)
+                    && format!("{err}").starts_with(crate::rootfs::DOWNLOADING) =>
+            {
+                if !json_mode() {
+                    // The first sentence: what is happening, and how far.
+                    let text = format!("{err}");
+                    let first = text.split(". ").next().unwrap_or(&text);
+                    eprintln!("{first}");
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            other => return other,
+        }
+    }
 }
 
 fn exec_in(
@@ -1053,7 +1077,7 @@ fn exec_in(
     let (home, client) = connect()?;
     let id = resolve(&home, &client, target)?;
     catch_signals();
-    let number = client.start_exec(id.as_str(), &start_of(&command))?.id;
+    let number = through_download(|| client.start_exec(id.as_str(), &start_of(&command)))?.id;
     // Ctrl-C while the sandbox was booting: the command started all the
     // same, so it is ended at once.
     if INTERRUPTED.load(Ordering::Relaxed) {
@@ -1218,12 +1242,8 @@ fn run(
         }
         None => None,
     };
-    let command = command_spec(
-        line,
-        timeout_secs,
-        pushed.as_ref().map(|(_, dest)| dest.clone()),
-        Vec::new(),
-    );
+    // The pushed directory's full path is known once the push is done.
+    let mut command = command_spec(line, timeout_secs, None, Vec::new());
     // Checked before the sandbox is made, so a bad timeout costs nothing.
     Request::one(command.clone()).check()?;
     let (home, client) = connect()?;
@@ -1244,14 +1264,16 @@ fn run(
     let id = SandboxId::parse(&client.create(&request, true, false)?.id)?;
 
     let copied = match &pushed {
-        Some((dir, dest)) if !INTERRUPTED.load(Ordering::Relaxed) => enclo_mcp::api::push(
-            &client,
-            &id,
-            dir,
-            dest,
-            &crate::push::PushOptions::default(),
-        )
-        .map(|_| ()),
+        Some((dir, dest)) if !INTERRUPTED.load(Ordering::Relaxed) => through_download(|| {
+            enclo_mcp::api::push(
+                &client,
+                &id,
+                dir,
+                dest,
+                &crate::push::PushOptions::default(),
+            )
+        })
+        .map(|done| command.cwd = done.dest),
         _ => Ok(()),
     };
     let mut document = None;
@@ -1260,7 +1282,7 @@ fn run(
     } else if let Err(err) = copied {
         Err(err)
     } else {
-        match client.start_exec(id.as_str(), &start_of(&command)) {
+        match through_download(|| client.start_exec(id.as_str(), &start_of(&command))) {
             Ok(_) if INTERRUPTED.load(Ordering::Relaxed) => Ok(interrupted_status(&id, None)),
             started if json_mode() => started.and_then(|exec| {
                 let (doc, status) = collect(&client, &id, exec.id)?;
@@ -1306,8 +1328,8 @@ fn push_dir(
         ));
     }
     let dest = dest.map_or_else(|| crate::push::default_dest(&dir), str::to_owned);
-    crate::push::check_guest_path(&dest, "the destination")?;
-    let done = enclo_mcp::api::push(&client, &id, &dir, &dest, &options)?;
+    crate::push::check_transfer_path(&dest, "the destination")?;
+    let done = through_download(|| enclo_mcp::api::push(&client, &id, &dir, &dest, &options))?;
     for (path, why) in done.host_skipped.iter().take(20) {
         eprintln!("enclo: skipped {}: {why}", path.display());
     }
@@ -1339,7 +1361,7 @@ fn pull_path(target: &str, path: &str, dest: Option<&str>) -> Result<u8> {
     let (home, client) = connect()?;
     let id = resolve(&home, &client, target)?;
     catch_signals();
-    crate::push::check_guest_path(path, "the path to pull")?;
+    crate::push::check_transfer_path(path, "the path to pull")?;
     let dest = Path::new(dest.unwrap_or("."));
     // Checked before anything is asked of the sandbox.
     crate::pull::check_landing(path, dest)?;
@@ -1575,7 +1597,7 @@ fn image_command(action: ImageAction) -> Result<u8> {
             if !json_mode() {
                 eprintln!("pulling {reference}, which can take a minute the first time");
             }
-            let image = client.pull_image(&reference)?;
+            let image = through_download(|| client.pull_image(&reference))?;
             if json_mode() {
                 print_doc(&serde_json::to_value(&image)?);
                 return Ok(0);
@@ -2914,8 +2936,11 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(command.argv, ["sh", "-c", "echo hi"]);
-        assert_eq!(command.cwd, "/root");
-        assert_eq!(command.env, ["HOME=/root"]);
+        // The agent fills in the user's home, and the variables that go
+        // with it.
+        assert_eq!(command.cwd, "");
+        assert!(command.env.is_empty());
+        assert_eq!(command.user, "");
         assert_eq!(command.timeout_secs, 600);
 
         let command = command_spec(
@@ -2926,9 +2951,9 @@ mod tests {
         );
         assert_eq!(command.argv, ["ls", "-la"]);
         assert_eq!((command.cwd.as_str(), command.timeout_secs), ("/tmp", 5));
-        // The caller's HOME comes after the default one, and the later entry
-        // is the one the agent keeps.
-        assert_eq!(command.env, ["HOME=/root", "HOME=/tmp", "A=b"]);
+        // The caller's HOME is kept: the agent sets one only when it is
+        // missing.
+        assert_eq!(command.env, ["HOME=/tmp", "A=b"]);
     }
 
     #[test]

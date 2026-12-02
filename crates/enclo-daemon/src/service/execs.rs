@@ -66,7 +66,11 @@ pub fn request_of(start: &StartExec) -> Result<Request> {
     if let Some(timeout) = start.timeout_secs {
         command.timeout_secs = timeout;
     }
-    // After the defaults, so `HOME` given here replaces the default one.
+    if let Some(user) = &start.user {
+        command.user = user.clone();
+    }
+    // The agent puts the image's environment before these and fills in
+    // `HOME` and the like after, so `HOME` given here wins.
     command.env.extend(
         start
             .env
@@ -385,7 +389,8 @@ mod tests {
         .unwrap();
         let command = &request.commands[0];
         assert_eq!(command.cwd, exec::DEFAULT_CWD);
-        assert_eq!(command.env, ["HOME=/root", "HOME=/tmp"]);
+        assert_eq!(command.env, ["HOME=/tmp"]);
+        assert_eq!(command.user, exec::DEFAULT_USER);
         assert_eq!(command.timeout_secs, exec::DEFAULT_TIMEOUT_SECS);
     }
 

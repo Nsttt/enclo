@@ -11,7 +11,8 @@
 //!   lib/libkrun.1.dylib                the project's own builds, found by the
 //!   lib/libkrunfw.5.dylib              shim at @loader_path/../lib
 //!   share/enclo/system.erofs
-//!   share/enclo/rootfs.erofs           the Wolfi root image sandboxes boot
+//!   share/enclo/rootfs.json            the pin of the root image sandboxes
+//!                                      boot, which is downloaded on first use
 //!   share/enclo/sandbox-template.ext4.sparse
 //!   share/enclo/files.sha256           every file above, and the ones below
 //!   share/enclo/files.sha256.sig
