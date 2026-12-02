@@ -159,7 +159,6 @@ mod ffi {
         pub fn krun_vmm_builder_build(handle: *mut Handle, err_out: *mut Handle) -> Handle;
         pub fn krun_vmm_run(handle: Handle);
     }
-
 }
 
 /// How much libkrun itself logs to stderr.
@@ -340,7 +339,11 @@ fn result_text(result: ffi::KrunResult) -> String {
 /// # Safety
 ///
 /// `err` is what the call left in its `err_out`.
-unsafe fn check(call: &'static str, result: ffi::KrunResult, err: ffi::Handle) -> Result<(), Error> {
+unsafe fn check(
+    call: &'static str,
+    result: ffi::KrunResult,
+    err: ffi::Handle,
+) -> Result<(), Error> {
     if result == ffi::KRUN_RESULT_SUCCESS {
         return Ok(());
     }
@@ -358,7 +361,11 @@ unsafe fn check(call: &'static str, result: ffi::KrunResult, err: ffi::Handle) -
 /// # Safety
 ///
 /// `err` is what the call left in its `err_out`.
-unsafe fn made(call: &'static str, handle: ffi::Handle, err: ffi::Handle) -> Result<ffi::Handle, Error> {
+unsafe fn made(
+    call: &'static str,
+    handle: ffi::Handle,
+    err: ffi::Handle,
+) -> Result<ffi::Handle, Error> {
     if !handle.is_null() {
         return Ok(handle);
     }
@@ -743,7 +750,13 @@ mod tests {
 
     #[test]
     fn values_the_kernel_would_split_or_libkrun_would_refuse_are_refused() {
-        for bad in ["A=two words", "A=quo\"te", "A=tab\there", "A=caf\u{e9}", "A=bell\u{7}"] {
+        for bad in [
+            "A=two words",
+            "A=quo\"te",
+            "A=tab\there",
+            "A=caf\u{e9}",
+            "A=bell\u{7}",
+        ] {
             let err = validate(&config(1024, vec![bad.to_owned()])).unwrap_err();
             assert!(
                 err.to_string().contains("kernel command line"),
