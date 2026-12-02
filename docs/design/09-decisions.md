@@ -1647,7 +1647,9 @@ run their commands as `user` now, and what they kept in `/root` needs
 `sudo`. The image carries Claude Code and the Cursor agent, whose licences
 are their vendors' own; their terms were checked before a release
 published the image. macOS arm64 has built and booted the image, and CI
-has built the x86-64 one, which has not booted yet.
+has built the x86-64 one, which booted under WSL2 on Windows 11 once
+erofs-utils 1.9 built it: the 1.7.1 Ubuntu packages writes an image of
+this size that the kernel cannot read all of, as `docs/building.md` says.
 
 **Revisit if.** The download is a problem for the people who install enclo,
 which would mean layered images that share a base; a vendor's terms rule
