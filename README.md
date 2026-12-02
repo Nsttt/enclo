@@ -26,9 +26,9 @@ On Linux x86-64 with glibc 2.34 or newer and a `/dev/kvm` your user can
 open, install the release tarball:
 
 ```
-curl -fLO https://github.com/Nsttt/homebrew-enclo/releases/download/v0.3.0/enclo-0.3.0-linux-x86_64.tar.gz
-tar -xzf enclo-0.3.0-linux-x86_64.tar.gz
-./enclo-0.3.0-linux-x86_64/install.sh
+curl -fLO https://github.com/Nsttt/homebrew-enclo/releases/download/v0.4.0/enclo-0.4.0-linux-x86_64.tar.gz
+tar -xzf enclo-0.4.0-linux-x86_64.tar.gz
+./enclo-0.4.0-linux-x86_64/install.sh
 ```
 
 It installs into `~/.local`, needs no sudo, and prints the `PATH` line to
@@ -245,9 +245,11 @@ change what a new sandbox comes with.
   Debian 13 virtual machine with nested KVM, where `enclo doctor` passed and
   a sandbox booted in under a second. Bare metal and other distributions
   have not run it yet.
-- The full sandbox image, on libkrun 2, has been built and booted on macOS
-  arm64, and its x86-64 build from CI booted under WSL2 on Windows 11 with
-  nested KVM, where its tools and Docker ran.
+- Release 0.4.0, the full image on libkrun 2, ran from its tarballs on
+  an M4 Max with macOS 27 and, for Linux x86-64, under WSL2 on Windows 11
+  with nested KVM. On both `enclo doctor` passed, commands ran as `user`
+  with sudo, and Docker ran. Its image downloaded on first use from the
+  release. It has not run through `brew upgrade` or on bare-metal Linux.
 - `enclo setup` was run against temporary Claude Code and Codex
   configuration directories, never a real one. A Claude Code session then
   used the server as setup registered it. For Codex, setup wrote the

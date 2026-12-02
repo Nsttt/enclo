@@ -11,9 +11,10 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
   updates. Linux x86-64 has a release tarball with an `install.sh`. Linux
   arm64 builds from source.
 - Release 0.2.0 was tested via the Homebrew tap on two machines: an M1 Max
-  running macOS 27.0.1 and an M4 Max running macOS 27.2.1. Release 0.3.0 has
-  run from its tarball on the M4 Max, and not yet through `brew upgrade`.
-  Neither has been run on any other Mac or earlier macOS version.
+  running macOS 27.0.1 and an M4 Max running macOS 27.2.1. Releases 0.3.0
+  and 0.4.0 have run from their tarballs on the M4 Max, and not yet through
+  `brew upgrade`. None has been run on any other Mac or earlier macOS
+  version.
 - Release 0.1.0 was tested on macOS arm64 and in a Linux arm64 VM. Version
   0.2.0, which added persistent running sandboxes, ran only on macOS arm64.
 - On a Linux host running inside a virtual machine, boot is slower and scales
@@ -22,9 +23,11 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
   `enclo config set sandbox.defaults.memory 1024MiB` lowers the default.
 - Release 0.3.0 for Linux x86-64 was installed with its `install.sh` on one
   machine, a Debian 13 virtual machine with nested KVM, where `enclo doctor`
-  passed and a sandbox booted in under a second. Bare metal and other
-  distributions have not run it yet, and neither has `enclo deploy` to a
-  fresh host.
+  passed and a sandbox booted in under a second. Release 0.4.0 for Linux
+  x86-64 ran from its tarball under WSL2 on Windows 11 with nested KVM,
+  where `enclo doctor` passed and commands and Docker ran. Bare metal and
+  other distributions have not run either yet, and neither has `enclo
+  deploy` to a fresh host.
 
 ## Trust and security
 
@@ -50,9 +53,9 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
 - The first sandbox downloads the image, 2.8 GB compressed and about 4 GB
   on disk, once. Until it is there, a command waits up to 30 seconds and
   then says how far the download is.
-- The image has been built and booted on macOS arm64. The x86-64 build from
-  CI has booted under WSL2 on Windows 11, with nested KVM, where its tools
-  and Docker ran. Bare-metal Linux has not booted it yet.
+- The image of release 0.4.0 has booted on macOS arm64, and its x86-64
+  build under WSL2 on Windows 11 with nested KVM, where its tools and
+  Docker ran. Bare-metal Linux has not booted it yet.
 - The default guest is Wolfi Linux. Another image takes `--image` or the
   MCP `image` argument, runs its commands as root, and its first use waits
   on a registry pull.

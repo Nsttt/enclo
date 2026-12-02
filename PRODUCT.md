@@ -53,9 +53,9 @@ with no directory shared and no daemon, is the supporting fact.
   Cursor command lines already installed. Commands run as `user` with
   passwordless sudo. The image is about 4 GB, so it downloads once, 2.8 GB
   compressed, on first use. Any public OCI image on request.
-- Release 0.3.0 has run on macOS arm64 and on one Linux x86-64 virtual
-  machine with nested KVM. The full image, on libkrun 2, has booted on macOS
-  arm64 and on Linux x86-64 under WSL2 on Windows 11.
+- Release 0.4.0 has run from its tarballs on macOS arm64 and on Linux
+  x86-64 under WSL2 on Windows 11. Release 0.3.0 ran on one Linux x86-64
+  virtual machine with nested KVM.
 - The daemon, OCI images and remote deploy are built.
 
 ## Brand Commitments
