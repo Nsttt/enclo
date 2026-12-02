@@ -305,21 +305,25 @@ project's prebuilt libkrunfw.
 ## The sandbox image
 
 Every sandbox boots `rootfs.erofs`, a read-only image of
-[Wolfi](https://wolfi.dev) that `guest/build.sh` builds and a release
-carries. Two files in `guest/` decide what is in it:
+[Wolfi](https://wolfi.dev) with languages, Docker and coding agents in it,
+which `guest/build.sh` builds. Four things in `guest/` decide what is in it:
 
 | File | What it holds |
 | --- | --- |
-| `guest/wolfi.yaml` | The packages, by name, and Wolfi's repository and signing key. This is the file people edit |
+| `guest/wolfi.yaml` | The packages, by name, Wolfi's repository and signing key, and the `user` account. This is the file people edit |
 | `guest/wolfi.lock` | Every package those names pull in, at an exact version, for aarch64 and x86-64. `guest/mkimage.sh lock` writes it |
+| `guest/extras.lock` | What Wolfi does not package: Claude Code, OpenCode, the Cursor agent and Kotlin, each by URL and SHA-256. `guest/extras.sh lock` writes it |
+| `guest/rootfs/` | Files enclo adds on top: the image's user and environment in `etc/enclo`, the sudo rule, Docker's settings, and `etc/enclo/boot`, which the agent runs at every boot to start Docker |
 
 `guest/mkimage.sh wolfi` builds the root filesystem with
 [apko](https://github.com/chainguard-dev/apko), asking for each locked
 package at its exact version, so a build gives the same packages until the
 lock changes. apko checks every package's signature against Wolfi's key.
-`mkimage.sh rootfs` then packs the tree into EROFS with `mkfs.erofs`, the
-same way as before. The tarball is kept in `guest/out/cache` and built
-again only when the lock changes.
+Then it appends `guest/rootfs` and the tools `guest/extras.sh stage`
+downloads, each checked against its pinned SHA-256, to the same tar.
+`mkimage.sh rootfs` packs the tree into EROFS with `mkfs.erofs`. The
+tarball is kept in `guest/out/cache` and built again only when one of the
+locks or a file of `guest/rootfs` changes.
 
 To change what a new sandbox comes with:
 
@@ -334,23 +338,37 @@ Then commit both files. A build refuses a lock made from another version of
 `wolfi.yaml`, so the two cannot drift apart. `apk search NAME` in a sandbox
 finds a package's name, and so does https://github.com/wolfi-dev/os, where
 each package is a YAML recipe. To take Wolfi's newer versions of the same
-packages, run `guest/mkimage.sh lock` with no edit.
+packages, run `guest/mkimage.sh lock` with no edit, and `guest/extras.sh
+lock` for the newest coding agents.
 
-The image is shared read-only by every sandbox, so a larger one costs the
-release download and the copy under `~/.enclo/dist`, not each sandbox's
-disk, and it did not change the boot time we measured. `wolfi-base` alone
-was 8 MiB. With the networking and development packages `wolfi.yaml` lists
-now it is 57 MiB, and a sandbox still booted in about 0.2 s on an M4 Max.
-Wolfi's busybox has fewer commands than Alpine's: no `wget`, `ip`, `nc`,
-`nslookup`, `mount` or `fdisk`, among others. `wolfi.yaml` brings the
-networking ones back as their own packages, which is also what the end to
-end tests use.
+The image is about 4 GB, from an 8 GB tree. It is shared read-only by every
+sandbox and read as it is used, so its size costs a download and the disk
+it sits on, not boot time: a command that boots its sandbox still took
+0.17 s on an M4 Max. A release does not carry it.
+`scripts/pack-rootfs.sh` compresses it with zstd, to 2.8 GB, cuts it into
+parts that fit a GitHub release, and writes `rootfs.json`, the pin the
+release carries instead. The first sandbox downloads the parts.
+[Releasing](releasing.md) has the rest. `make install` and a source tree
+use `guest/out/rootfs.erofs` as it is, and download nothing.
+
+Three things in the guest make Docker work, and they are worth knowing
+before changing the agent:
+
+- The agent makes every mount private and gives commands a mount namespace
+  of their own, whose root is the sandbox's root. runc's pivot_root needs
+  both, and a process that joins a container with `docker exec` lands at
+  its namespace's root, which in a chroot would be the agent's system
+  image.
+- `/var/lib/docker` is a directory of the sandbox's disk itself, bound in
+  past the overlay, since Docker's own overlays cannot sit on another one.
+- The guest kernel has nftables and no iptables compatibility layer, so
+  Docker uses its nftables firewall, which `guest/rootfs/etc/docker` sets.
 
 A sandbox made by an enclo that booted Alpine cannot run commands on this
 image, because its disk holds Alpine's `/bin` and `/lib`, which hide
 Wolfi's. `enclo pull` still copies its files out. D40 in the
 [decision log](design/09-decisions.md) has why the image is Wolfi and how it
-is built.
+is built, and D41 why it holds this much and runs commands as `user`.
 
 ## Commands
 
@@ -365,7 +383,9 @@ measurements:
 | `make install` | Builds the guest images, the shim and the `enclo` command, and installs them under `ENCLO_HOME`. Safe to run again |
 | `make uninstall` | Removes what `make install` wrote and nothing else. Sandboxes stay |
 | `guest/mkimage.sh lock` | Resolves `guest/wolfi.yaml` with apko and writes `guest/wolfi.lock`. [The sandbox image](#the-sandbox-image) has when to run it |
-| `guest/mkimage.sh wolfi TARBALL` | Builds the Wolfi root filesystem the lock pins, for this machine's architecture, unless `TARBALL` was built from the same lock |
+| `guest/mkimage.sh wolfi TARBALL` | Builds the Wolfi root filesystem the locks pin, with `guest/rootfs` on top, for this machine's architecture, unless `TARBALL` was built from the same recipe |
+| `guest/extras.sh lock` | Asks each vendor for its latest release of the tools Wolfi does not package and writes `guest/extras.lock` |
+| `scripts/pack-rootfs.sh IMAGE OUT URL NAME` | Compresses the root image into release parts and writes their pin, `rootfs.json`. `scripts/release.sh` runs it |
 | `scripts/install-apko.sh [PREFIX]` | Linux only. Installs the pinned apko release in `PREFIX/bin`, `~/.local/bin` by default |
 | `scripts/release.sh` | macOS arm64 only. Builds the self-contained `target/dist/enclo-<version>-darwin-arm64.tar.gz` from a clean tree and prints its SHA-256. [Making a release](#making-a-release) has the rest |
 | `scripts/build-vmm.sh [OUTDIR]` | Builds the release's libkrun and libkrunfw into `guest/out/vmm/<os>-<arch>/lib`, with install names relative to an rpath |

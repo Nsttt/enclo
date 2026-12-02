@@ -1582,3 +1582,74 @@ and booted it.
 move the lock, the image grows enough to matter for the release download,
 or a sandbox needs a package set per project, which would make the list a
 setting rather than a file in the repository.
+
+## D41. The root image holds the tools agents use, runs commands as `user`, and is downloaded on first use
+
+**Decision.** The default image is no longer small on purpose. On top of
+D40's Wolfi base it holds what an agent's work usually needs: Node.js,
+Python, Go, Rust, Java with Kotlin, Ruby, PHP, Elixir, .NET, R, C and C++
+toolchains, Docker with Compose and BuildKit, Chromium, ffmpeg, git and gh,
+and the Claude Code, Codex, OpenCode and Cursor command lines. What Wolfi
+does not package is pinned in `guest/extras.lock` by URL and SHA-256, and
+files of enclo's own go on top from `guest/rootfs`. Commands run as `user`,
+uid 1000, with passwordless sudo and the `docker` group, in `/home/user`,
+with the environment `/etc/enclo/env` sets. The image names that user in
+`/etc/enclo/user`, so an OCI image, which names none, still runs as root.
+Docker starts at every boot from `/etc/enclo/boot`, which the agent runs
+in the background.
+
+The image is about 4 GB, so a release carries `rootfs.json` in its place:
+the image's SHA-256 and size, and the parts it is published in, which are
+the image compressed with zstd, 2.8 GB, cut under GitHub's 2 GiB limit for
+an asset. The signed manifest covers the pin. The daemon downloads the
+parts the first time a sandbox needs the image, resuming a cut download,
+checks every part and the image, and keeps it in `~/.enclo/data/rootfs/` by
+its checksum. A boot waits up to 30 seconds for it, then fails with how far
+the download is and a retry flag, which the CLI waits through and an agent
+can try again on. `enclo image pull default` and `enclo doctor` wait for
+all of it. This reverses D29's "nothing is downloaded at install time" for
+the root image, and D40's "a release carries the built image".
+
+To run Docker, the agent changed in three ways. It makes every mount
+private, because runc's pivot_root refuses a root on a shared mount. It
+gives commands a mount namespace whose root is the sandbox's root, instead
+of a chroot, because `docker exec` joins a container's namespace and lands
+at that namespace's root. And it binds `/var/lib/docker` from the
+sandbox's disk past the overlay, because the kernel refuses an overlay
+whose upper directory is on another overlay. Docker uses its nftables
+firewall, since the guest kernel has no iptables compatibility layer.
+
+**Considered.** A small image with a menu of profiles to install on first
+boot: every sandbox would pay the install, and one with no network could
+not. Shipping the image in the release: every install and every upgrade
+would move 2.8 GB even when the image did not change. Publishing it to a
+registry as an OCI artifact: no size limit per blob, but a pull of the
+default would need a registry and a token service, and the parts on the
+release need neither. Running commands as root, as before: simpler, and
+the VM is the boundary either way, but tools such as npm, pip and Claude
+Code warn or refuse as root, and an agent's scripts expect a home that is
+not `/root`. `DOCKER_RAMDISK`, which skips runc's pivot_root: `docker
+exec` then landed in the agent's system image.
+
+**Why.** An agent that has to install a toolchain before its first build
+spends minutes and tokens on it in every new sandbox, and one with no
+network cannot. Docker is how many projects run their services and tests.
+A download on first use costs the same bytes once, where a release that
+carries the image costs them at every upgrade. The pin makes the
+download as trusted as the release.
+
+**Cost.** The first sandbox waits for a 2.8 GB download, and takes about
+4 GB on disk. The image's packages and tools are a larger surface to keep
+current: `guest/mkimage.sh lock` and `guest/extras.sh lock` move them, and
+each release moves them to whatever was locked. Docker's daemon holds
+about 117 MiB of a sandbox's memory while idle. Sandboxes made before this
+run their commands as `user` now, and what they kept in `/root` needs
+`sudo`. The image carries Claude Code and the Cursor agent, whose licences
+are their vendors' own: publishing the image redistributes them, which
+needs their terms to allow it, or those two installed at first boot
+instead. Only macOS arm64 has built and booted the image.
+
+**Revisit if.** The download is a problem for the people who install enclo,
+which would mean layered images that share a base; a vendor's terms rule
+out carrying its tool; or Docker's memory matters, which would mean
+starting it on first use of its socket.

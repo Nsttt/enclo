@@ -1,9 +1,10 @@
 # Enclo
 
 Enclo gives an AI agent harness sandboxes on your own machine. Each sandbox
-is a microVM running [Wolfi](https://wolfi.dev) Linux, so Claude Code or
-Codex can clone a repository, install packages and run code with no access
-to your files.
+is a microVM running [Wolfi](https://wolfi.dev) Linux with the usual
+languages, Docker and coding agents installed, so Claude Code or Codex can
+clone a repository, build it and run its tests with no access to your
+files.
 
 ## Quickstart
 
@@ -15,9 +16,10 @@ On an Apple Silicon Mac with [Homebrew](https://brew.sh):
 brew install nsttt/enclo/enclo
 ```
 
-This needs internet access and no sudo. The release carries everything a
-sandbox boots, the VMM and the Wolfi root image included, so the first
-sandbox downloads nothing.
+This needs internet access and no sudo. The release carries the VMM and
+pins the image sandboxes boot, which is about 4 GB: the first sandbox
+downloads it, 2.8 GB compressed, and every later one starts from that copy.
+`enclo image pull default` downloads it ahead of time.
 
 On Linux there is no package yet, so you build from a clone on a machine
 with `/dev/kvm`. [Building from source](docs/building.md) has the steps for
@@ -69,7 +71,7 @@ unit tests through the enclo tools.
 
 | Property | Value |
 | --- | --- |
-| Type | A microVM running Wolfi Linux, with glibc and your machine's architecture. [The sandbox image](#the-sandbox-image) has what is in it |
+| Type | A microVM running Wolfi Linux, with glibc and your machine's architecture. Commands run as `user`, with passwordless sudo. [The sandbox image](#the-sandbox-image) has what is in it |
 | Size | By default 2 vCPUs, 2048 MiB of memory and a 64 GiB sparse disk. A fresh one takes about 5.5 MB on your disk |
 | Network | The internet. Loopback, private ranges and the cloud metadata address are refused |
 | Lifetime | The first command boots it, in about 0.2 s on Apple silicon, and it stays up. It shuts down after 15 minutes with no command running, and the next command boots it again |
@@ -81,7 +83,7 @@ afterwards. The agent gets nine tools:
 
 | Tool | What it does |
 | --- | --- |
-| `run` | Runs a shell command as root and returns the exit code, stdout and stderr. Several can run at once. Past 45 seconds it returns an `exec_id`, and calling `run` again with it waits for more |
+| `run` | Runs a shell command as `user` and returns the exit code, stdout and stderr. Several can run at once. Past 45 seconds it returns an `exec_id`, and calling `run` again with it waits for more |
 | `write_file` | Writes text to a file, up to 5 MiB, and creates its parent directories |
 | `read_file` | Reads a text file, or with `encoding: "base64"` any file |
 | `push` | Copies a directory of your machine into the sandbox, leaving out what `.gitignore` does |
@@ -119,8 +121,10 @@ into `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code. `enclo setup
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is a Wolfi Linux microVM and you are root. Install tools with
-  `apk add`. It uses glibc, so most prebuilt Linux binaries run as they are.
+- A sandbox is a Wolfi Linux microVM. Commands run as `user` in /home/user,
+  with passwordless sudo. Node.js, Python, Go, Rust, Java, Ruby, PHP, .NET,
+  Docker, git and gh are installed, and `sudo apk add` installs more. It
+  uses glibc, so most prebuilt Linux binaries run as they are.
 - It has internet access and no access to this computer: no directory of it
   is shared. Copy a project in with `push`, which leaves out what .gitignore
   does, and read files back with `read_file`, with `encoding: "base64"` for
@@ -137,8 +141,9 @@ and for builds and tests that should not touch this computer.
   `run` again with it to wait for more.
 - `stop` ends a command and leaves the sandbox up. `shutdown` powers the
   sandbox off, and the next `run` boots it again with its files.
-- Docker and other container runtimes do not work inside a sandbox. Start
-  services directly.
+- Docker and Compose run inside the sandbox, a few seconds after it boots.
+- The first sandbox downloads enclo's image, which takes a few minutes once.
+  A call that says so works when you try it again a little later.
 ```
 
 ## From a terminal
@@ -148,10 +153,10 @@ The same thing by hand, which helps when something goes wrong:
 ```
 enclo doctor                    # checks the install and boots a sandbox
 enclo new --name dev            # prints an id such as sb_k3m9x2pq
-enclo exec dev "apk add python3 && python3 --version"
-enclo exec dev -- ls -la /root
-enclo push dev ~/code/app       # to /root/app, without what .gitignore leaves out
-enclo pull dev /root/app/dist . # back out, as cp would
+enclo exec dev "python3 --version && docker info"
+enclo exec dev -- ls -la /home/user
+enclo push dev ~/code/app       # to ~/app, without what .gitignore leaves out
+enclo pull dev ~/app/dist .     # back out, as cp would
 enclo ls
 enclo kill dev                  # ends the running command, the sandbox stays up
 enclo stop dev                  # shuts it down, keeping its disk
@@ -171,35 +176,41 @@ Every sandbox boots [Wolfi](https://wolfi.dev) unless you ask for another
 image. Wolfi is the Linux distribution Chainguard builds its container
 images from. It uses glibc and `apk`, and its packages are rebuilt soon after
 upstream releases and security fixes. Since it is glibc, the prebuilt Linux
-binaries that release pages and installers hand out run as they are, which
-they did not on the Alpine that enclo booted before.
+binaries that release pages and installers hand out run as they are.
 
-The image that comes with enclo is small on purpose. It holds what Wolfi's
-`wolfi-base` package pulls in: busybox for the shell and the usual commands,
-`apk-tools`, glibc and the CA certificates, 19 packages and 9 MB in all.
-Anything else comes from Wolfi's repository, the same one Chainguard uses:
+The image holds what an agent reaches for: Node.js 24 with npm, pnpm, bun
+and deno, Python 3.12 with pip and uv, Go, Rust, Java 21 with Maven, Gradle
+and Kotlin, Ruby, PHP, Elixir, .NET 10, R, GCC and Clang, Docker with
+Compose and BuildKit, git and gh, Chromium and ffmpeg, and the Claude Code,
+Codex, OpenCode and Cursor command lines. Commands run as `user`, who has
+passwordless sudo, and Docker starts with the sandbox.
+[Base image and pre-installed tools](https://enclo.nstlopez.com/guide/base-image)
+lists every version. Anything else is one command away:
 
 ```
-enclo exec dev "apk add python3 nodejs build-base"
+enclo exec dev "sudo apk add postgresql-17"
 ```
 
-`apk search NAME` finds a package. Wolfi names most packages the way Alpine
-and Debian do, and names versioned runtimes like `python-3.13` or
-`nodejs-22` when you need one version in particular.
+The image is about 4 GB, so a release does not carry it. It pins it, by
+checksum, and the first sandbox downloads it, 2.8 GB compressed, into
+`~/.enclo/data/rootfs`. A release that pins the same image downloads
+nothing.
 
 A sandbox can boot any public OCI image instead: `enclo new --image
 python:3.12`, `enclo run --image node:22-bookworm-slim COMMAND`, or the
 `image` argument of the MCP `create` tool. The first use pulls the image
 and builds a root image from it, which can take a minute. Commands then run
-with the image's environment. `enclo image ls` lists what is built,
+as root with the image's environment. `enclo image ls` lists what is built,
 `enclo image pull REF` builds one ahead of time and `enclo image rm REF`
 removes it. `wolfi` and `default` name the image that comes with enclo, and
 `alpine` is Docker Hub's Alpine, pulled like any other.
 
-The packages of the default image and their versions are pinned in the
-repository, in `guest/wolfi.yaml` and `guest/wolfi.lock`, and a release
-holds the image built from them. [Building from source](docs/building.md#the-sandbox-image)
-says how to change what a new sandbox comes with.
+What the default image holds is pinned in the repository: Wolfi's packages
+in `guest/wolfi.yaml` and `guest/wolfi.lock`, the coding agents Wolfi does
+not package in `guest/extras.lock`, and enclo's own files, such as the sudo
+rule and the script that starts Docker, in `guest/rootfs`.
+[Building from source](docs/building.md#the-sandbox-image) says how to
+change what a new sandbox comes with.
 
 ## What to know
 
@@ -238,8 +249,9 @@ says how to change what a new sandbox comes with.
   its files and its other processes.
 - Run `enclo stop --all` before `brew upgrade`. A sandbox that is up keeps
   the version it booted with until it is stopped.
-- Docker and other container runtimes do not work inside a sandbox. Start
-  services directly.
+- Docker runs inside a sandbox, and so do containers' published ports, on
+  the sandbox's own `127.0.0.1`. Its images and build cache are on the
+  sandbox's disk.
 - A sandbox made before the default image became Wolfi cannot run commands
   any more: its disk holds Alpine's `/bin` and `/lib`, which hide Wolfi's,
   so a command fails with `cannot run sh`. `enclo pull` still copies its

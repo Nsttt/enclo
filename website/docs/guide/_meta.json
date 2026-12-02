@@ -4,6 +4,7 @@
   "harnesses",
   { "type": "section-header", "label": "Use it" },
   "sandboxes",
+  "base-image",
   "terminal",
   { "type": "section-header", "label": "Background" },
   "limitations",

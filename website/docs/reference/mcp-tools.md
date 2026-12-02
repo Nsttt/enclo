@@ -11,7 +11,7 @@ agent:
 
 | Tool | What it does |
 | --- | --- |
-| [`run`](#run) | Runs a shell command as root and returns its exit code, stdout, and stderr |
+| [`run`](#run) | Runs a shell command as `user`, who has passwordless sudo, and returns its exit code, stdout, and stderr |
 | [`write_file`](#write_file) | Writes up to 5 MiB of text to a file, creating parent directories as needed |
 | [`read_file`](#read_file) | Reads a text file, or any file with `encoding: "base64"` |
 | [`push`](#push) | Copies a host directory into the sandbox, skipping files matched by `.gitignore` |
@@ -35,7 +35,7 @@ seconds, `run` returns a still-running status with an `exec_id`.
 | --- | --- | --- | --- |
 | `command` | string | | Shell command line executed as `sh -c <command>` by root. Required unless `exec_id` is provided |
 | `sandbox` | string | the session's | Target sandbox ID |
-| `cwd` | string | `/root` | Absolute working directory inside the sandbox. Must already exist |
+| `cwd` | string | `/home/user` | Absolute working directory inside the sandbox. Must already exist |
 | `timeout_seconds` | integer | 600 | Maximum runtime in seconds (up to 3600) before the command is stopped with exit code 124 |
 | `exec_id` | integer | | ID of a still-running command returned by an earlier `run` call. Pass with `sandbox` only to wait up to another 45 seconds and collect new output |
 
@@ -46,7 +46,7 @@ creating parent directories as needed. Maximum size is 5 MiB.
 
 | Argument | Type | Meaning |
 | --- | --- | --- |
-| `path` | string | Absolute file path in the sandbox, such as `/root/app/main.py`. Required |
+| `path` | string | Absolute file path in the sandbox, such as `/home/user/app/main.py`. Required |
 | `content` | string | Exact text to write to the file. Required |
 | `sandbox` | string | Target sandbox ID |
 
@@ -73,7 +73,7 @@ that you can pass to `run` to keep waiting or to `stop` to cancel.
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `path` | string | | Absolute path to the host directory. Cannot be `/` or your home directory itself. Required |
-| `dest` | string | `/root/<name of the directory>` | Absolute destination path in the sandbox |
+| `dest` | string | `~/<name of the directory>` | Destination in the sandbox, absolute or under `~`, which is `/home/user` |
 | `sandbox` | string | the session's | Target sandbox ID |
 | `exclude` | string array | | Additional exclude patterns in `.gitignore` syntax, such as `"node_modules/"` |
 

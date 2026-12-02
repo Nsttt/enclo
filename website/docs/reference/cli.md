@@ -56,7 +56,7 @@ enclo version | help
 
 | Command | What it does |
 | --- | --- |
-| `enclo push` | Copies `DIR` into `DEST` (default `/root/<name of DIR>`), skipping files matched by `.gitignore`. `--exclude` adds patterns, and `--no-ignore` copies everything |
+| `enclo push` | Copies `DIR` into `DEST` (default `~/<name of DIR>`, which is `/home/user/<name of DIR>`), skipping files matched by `.gitignore`. The files belong to `user`. `--exclude` adds patterns, and `--no-ignore` copies everything |
 | `enclo pull` | Copies `PATH` from the sandbox to `DEST` (default: current directory), with `cp`-like behavior |
 
 ## Setup and checks
