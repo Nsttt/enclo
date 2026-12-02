@@ -60,17 +60,29 @@ sha256() {
     fi
 }
 
-# The block size option and tar mode both arrived in erofs-utils 1.7.
+# The block size option and tar mode arrived in erofs-utils 1.7, and 1.7.1
+# writes a root image the guest kernel cannot read all of: see
+# scripts/install-erofs-utils.sh. 1.9.4 is the release checked to work.
 check_erofs() {
-    local mkfs_erofs=$1 help
+    local mkfs_erofs=$1 version major minor
     [ -x "$mkfs_erofs" ] || die "$mkfs_erofs is not an executable file"
-    # Older releases print their help to stderr, and some exit non-zero
-    # after it.
-    help=$("$mkfs_erofs" --help 2>&1 || true)
-    case $help in
-        *--tar*) ;;
-        *) die "$mkfs_erofs is too old, erofs-utils 1.7 or newer is needed. docs/building.md in the enclo repository says how to build one" ;;
-    esac
+    # "mkfs.erofs (erofs-utils) 1.9.4", and older releases print it to
+    # stderr.
+    version=$("$mkfs_erofs" -V 2>&1 | sed -n 's/.*erofs-utils) \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' | head -n 1)
+    read -r major minor <<<"$version" || true
+    if [ -z "${major:-}" ] || [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 9 ]; }; then
+        die "$mkfs_erofs is erofs-utils ${major:-?}.${minor:-?}, and 1.9 or newer is needed. scripts/install-erofs-utils.sh builds one"
+    fi
+}
+
+# Reads back an image with the fsck.erofs beside `mkfs.erofs`, so an image
+# the guest kernel would refuse fails the build instead.
+fsck_erofs() {
+    local mkfs_erofs=$1 image=$2 fsck
+    fsck=$(dirname "$mkfs_erofs")/fsck.erofs
+    [ -x "$fsck" ] || fsck=$(PATH="$PATH:/usr/sbin:/sbin" command -v fsck.erofs) ||
+        die "fsck.erofs not found beside $mkfs_erofs"
+    "$fsck" "$image" >/dev/null || die "fsck.erofs finds $image broken. Was it built with erofs-utils 1.9 or newer?"
 }
 
 need_apko() {
@@ -197,6 +209,7 @@ case $action in
         rm -f "$out.tmp"
         "$mkfs_erofs" --quiet -b "$EROFS_BLOCK_SIZE" -zlz4hc --tar=f -T 0 \
             -U 00000000-0000-0000-0000-000000000002 "$out.tmp" "$tarball"
+        fsck_erofs "$mkfs_erofs" "$out.tmp"
         mv "$out.tmp" "$out"
         ;;
     disk)

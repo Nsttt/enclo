@@ -28,41 +28,45 @@ For Debian 13 and Ubuntu 24.04. Your user must be able to open `/dev/kvm`; if
 not, run `sudo usermod -aG kvm "$USER"` and log in again.
 
 ```sh
-sudo apt install gcc libc6-dev libclang-dev make pkg-config curl erofs-utils e2fsprogs
+sudo apt install gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs \
+    autoconf automake libtool liblz4-dev
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
-scripts/install-libkrun.sh ~/.local/enclo
-export LIBKRUN_LIB_DIR=~/.local/enclo/lib64
+scripts/install-erofs-utils.sh ~/.local
 scripts/install-apko.sh
 export PATH="$HOME/.local/bin:$PATH"
 make install
 ```
 
 Skip the second and third lines if you already have Rust installed via rustup.
-`install-apko.sh` installs apko, which builds the Wolfi root image. The
-`export` lines apply only to the current shell, and subsequent builds
-require them, so add them to your shell profile.
+`install-erofs-utils.sh` builds erofs-utils 1.9.4, because the version Ubuntu
+packages writes a root image the guest kernel cannot fully read.
+`install-apko.sh` installs apko, which builds the Wolfi root image. The build
+makes its own libkrun 2 and libkrunfw 6. The `export` line applies only to
+the current shell, so add it to your shell profile.
 
   </Tab>
   <Tab label="Fedora and openSUSE">
 
-Both distributions package the VMM, so a single package-manager command
-replaces both the `apt` install and the VMM build script:
+Both distributions package libkrun 1, which enclo no longer uses, so the
+steps are the same as on Debian, with these packages:
 
 ```sh
-sudo dnf install libkrun-devel erofs-utils e2fsprogs gcc make curl      # Fedora
-sudo zypper install libkrun-devel erofs-utils e2fsprogs gcc make curl   # openSUSE
+sudo dnf install gcc glibc-static clang-devel make pkgconf curl patchelf e2fsprogs \
+    autoconf automake libtool lz4-devel                                           # Fedora
+sudo zypper install gcc glibc-devel-static clang-devel make pkg-config curl patchelf \
+    e2fsprogs autoconf automake libtool liblz4-devel                              # openSUSE
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
+scripts/install-erofs-utils.sh ~/.local
 scripts/install-apko.sh
 export PATH="$HOME/.local/bin:$PATH"
 make install
 ```
 
-Both commands have only been run on arm64 inside containers as root, and
-before the image needed apko.
+These steps have not been run on either distribution.
 
   </Tab>
   <Tab label="macOS">
@@ -70,7 +74,7 @@ before the image needed apko.
 With [Homebrew](https://brew.sh) and Rust from [rustup](https://rustup.rs):
 
 ```sh
-brew install libkrun libkrunfw erofs-utils e2fsprogs apko
+brew install erofs-utils e2fsprogs apko
 rustup target add aarch64-unknown-linux-musl
 make install
 ```
@@ -91,9 +95,8 @@ boots a single sandbox to verify the boot path, ending with
 
 - Your user must be able to open `/dev/kvm`, which on most distributions
   means being in the `kvm` group.
-- `erofs-utils` must be version 1.7 or newer.
-  Debian 12 and Ubuntu 22.04 ship older versions that must be built from
-  source.
+- `erofs-utils` must be version 1.9 or newer. Ubuntu 24.04 ships 1.7.1, so
+  build it with `scripts/install-erofs-utils.sh`.
 - Rust must be installed via rustup so you can add the musl target required by
   the guest agent.
 
