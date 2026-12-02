@@ -48,11 +48,13 @@ with no directory shared and no daemon, is the supporting fact.
 - Default size 2 vCPUs, 2048 MiB, a 64 GiB sparse disk.
 - Internet access; loopback, private ranges and the cloud metadata address
   refused. No directory of the user's machine is shared.
-- No Docker inside a sandbox. Wolfi by default, with glibc, `apk` and a
-  pinned set of networking and development tools; any public OCI image on
-  request.
-- Version 0.2.0 has run only on macOS arm64; its Linux host code is compiled
-  and not yet run. Linux x86-64 has not run the `enclo` command.
+- Wolfi by default, with glibc and `apk`, and the common languages and
+  build tools, Docker with Compose, and the Claude Code, Codex, OpenCode and
+  Cursor command lines already installed. Commands run as `user` with
+  passwordless sudo. The image is about 4 GB, so it downloads once, 2.8 GB
+  compressed, on first use. Any public OCI image on request.
+- Release 0.3.0 has run on macOS arm64 and on one Linux x86-64 virtual
+  machine with nested KVM. The full image has booted only on macOS arm64.
 - The daemon, OCI images and remote deploy are built.
 
 ## Brand Commitments

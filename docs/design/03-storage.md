@@ -94,11 +94,13 @@ release installs through Homebrew. There the daemon copies the files a
 sandbox pins, which are the shim, both libraries and the system image, to
 `~/.enclo/dist/<version>/` on first use, so a later `brew upgrade` cannot
 remove a file that a running sandbox pinned. The disk template is read from
-Homebrew's copy. The root image is copied with the rest, since every
-sandbox that names no image boots it. A sandbox boots the root image of the
-release that runs it, not of the one that made it, which is why sandboxes
-made on the Alpine image stop working when the root image becomes Wolfi
-(D40). The template is unpacked into the data directory, and doctor's test
+Homebrew's copy. The root image is not part of the release since D41: the
+release pins it, and the daemon downloads it to `~/.enclo/data/rootfs/`,
+named by its checksum, the first time a sandbox needs it, where every later
+version that pins the same image finds it. A sandbox boots the root image
+of the release that runs it, not of the one that made it, which is why
+sandboxes made on the Alpine image stop working when the root image becomes
+Wolfi (D40). The template is unpacked into the data directory, and doctor's test
 sandbox ends with the check. [Operations](06-operations.md#install) has the
 install paths.
 
@@ -188,23 +190,28 @@ on the host it installs to.
 
 ### The bundled Wolfi image
 
-A release carries one root image that nobody pulls, and it is the default:
-a sandbox that names no image boots it. It is [Wolfi](https://wolfi.dev),
-built with apko from the packages `guest/wolfi.yaml` lists at the versions
-`guest/wolfi.lock` pins, then packed into EROFS with the settings below.
-With `wolfi-base` and the networking and development packages it holds
-now, it is 57 MiB. Until D40 this image was the Alpine minirootfs, 5.5 MB,
-and it was there only for the checks below.
+Each release has one root image that is not an OCI pull, and it is the
+default: a sandbox that names no image boots it. It is
+[Wolfi](https://wolfi.dev), built with apko from the packages
+`guest/wolfi.yaml` lists at the versions `guest/wolfi.lock` pins, with the
+tools `guest/extras.lock` pins and enclo's own files from `guest/rootfs` on
+top, then packed into EROFS with the settings below. With the languages,
+Docker and coding agents it holds since D41 it is about 4 GB, so the
+release pins it by SHA-256 instead of carrying it, and the daemon downloads
+it, 2.8 GB compressed with zstd, the first time a sandbox or doctor needs
+it. Until D40 this image was the Alpine minirootfs, 5.5 MB, and until D41
+the Wolfi one was 57 MiB and part of the release.
 
 `enclo doctor` boots it for its test sandbox, and so do the smoke tests at the
 end of `enclo setup` and `enclo deploy`. The system image holds the agent and
 nothing a command could run in, so without a root image those checks could
-boot nothing until a registry pull had worked. With the bundled image they run
-on a host that has no route to a registry, and they do not wait on the
-flattening question above.
+boot nothing until a registry pull had worked. With this image they need no
+registry, only the one download of the image from where the release
+published it, and they do not wait on the flattening question above.
 
-Being the default also means a harness's first sandbox needs no pull, so
-the first tool call does not wait on a registry, and the pull that
+Being the default also means a harness's first sandbox needs no registry
+pull, and since `enclo setup` runs doctor's checks, which download the
+image, the first tool call does not wait on it either. The pull that
 [The first pull](#the-first-pull) plans for the default image is not
 needed. Any other image still comes from an OCI pull.
 [Building from source](../building.md#the-sandbox-image) says how to change
