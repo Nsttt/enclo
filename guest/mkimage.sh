@@ -9,11 +9,13 @@
 #   guest/mkimage.sh disk   MKE2FS OUT [SIZE]
 #
 # The root image is Wolfi, built with apko from the packages wolfi.yaml
-# lists, at the versions wolfi.lock pins. `lock` resolves wolfi.yaml again
+# lists, at the versions wolfi.lock pins, with the tools extras.lock pins
+# and the files in guest/rootfs on top. `lock` resolves wolfi.yaml again
 # and rewrites wolfi.lock: run it after editing wolfi.yaml, or to take
 # Wolfi's newer packages. `wolfi` makes TARBALL, an uncompressed root
 # filesystem tar for this machine's architecture, unless the one there was
-# built from the same lock. `rootfs` turns that tarball into the root image.
+# built from the same recipe. `rootfs` turns that tarball into the root
+# image.
 #
 # `guest/build.sh` calls this. A release carries the images it built, so
 # installing one downloads nothing and needs neither apko nor Wolfi's
@@ -25,6 +27,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 CONFIG=$here/wolfi.yaml
 LOCK=$here/wolfi.lock
+EXTRAS=$here/extras.lock
+OVERLAY=$here/rootfs
 
 # mkfs.erofs defaults to the build host's page size, which is 16K on Apple
 # Silicon. The guest kernel uses 4K pages and cannot mount a larger block, so
@@ -74,6 +78,45 @@ need_apko() {
         die "apko not found. On macOS: brew install apko. docs/building.md has Linux"
 }
 
+# What a tarball is built from: both locks and every file of the overlay,
+# with its mode. A tarball whose recipe matches is not built again.
+recipe() {
+    cat "$LOCK" "$EXTRAS"
+    (cd "$OVERLAY" && find . -type f | LC_ALL=C sort | while read -r file; do
+        printf '%s %s %s\n' "$file" "$(sha256 "$file")" "$( [ -x "$file" ] && echo x || echo -)"
+    done)
+}
+
+# Appends the overlay and the extras to the tar the apko build made. Each
+# entry belongs to root, has a fixed time, and comes after what apko wrote,
+# so mkfs.erofs keeps it over a file of the same name.
+append_overlay() {
+    local tarball=$1 arch=$2 cache=$3 staging owner
+    staging=$(mktemp -d)
+    # A subshell's EXIT trap, so the caller's own stays.
+    (
+        trap 'rm -rf "$staging"' EXIT
+        (cd "$OVERLAY" && tar -cf - .) | (cd "$staging" && tar -xf -)
+        # git keeps only whether a file is executable, and sudo refuses a
+        # rule anyone but root can write.
+        chmod 0440 "$staging"/etc/sudoers.d/*
+        "$here/extras.sh" stage "$arch" "$cache" "$staging"
+        # Directories here replace the image's own entries for them, such as
+        # /etc and /usr/local/bin, so they get the image's mode.
+        find "$staging" -type d -exec chmod 0755 {} +
+        TZ=UTC find "$staging" -exec touch -h -t 197001010000 {} +
+        if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+            owner=(--owner=0 --group=0 --numeric-owner)
+        else
+            owner=(--uid 0 --gid 0 --uname root --gname root)
+        fi
+        # COPYFILE_DISABLE keeps macOS's tar from adding ._ files.
+        # shellcheck disable=SC2046
+        COPYFILE_DISABLE=1 tar -rf "$tarball" "${owner[@]}" -C "$staging" \
+            $(cd "$staging" && ls -A)
+    )
+}
+
 # The guest architecture is the host's: Wolfi's name for it.
 host_arch() {
     case "$(uname -m)" in
@@ -116,7 +159,8 @@ case $action in
         # to it, or keep what was taken out.
         [ "$(sed -n 's/^# wolfi\.yaml //p' "$LOCK")" = "$(sha256 "$CONFIG")" ] ||
             die "wolfi.yaml changed after wolfi.lock was made. Run guest/mkimage.sh lock"
-        if [ -f "$tarball" ] && cmp -s "$LOCK" "$tarball.lock"; then
+        [ -f "$EXTRAS" ] || die "$EXTRAS is missing. Run guest/extras.sh lock"
+        if [ -f "$tarball" ] && [ "$(recipe)" = "$(cat "$tarball.recipe" 2>/dev/null)" ]; then
             exit 0
         fi
         need_apko
@@ -127,7 +171,7 @@ case $action in
         done < <(grep -v '^#' "$LOCK")
         [ ${#pins[@]} -gt 0 ] || die "$LOCK pins nothing for $arch"
         echo "==> Wolfi $arch, $((${#pins[@]} / 2)) packages from packages.wolfi.dev"
-        rm -f "$tarball.tmp" "$tarball.lock"
+        rm -f "$tarball.tmp" "$tarball.lock" "$tarball.recipe"
         # Each locked package is asked for at its exact version, so the
         # solver can only pick what the lock says. apko checks every
         # package's signature against Wolfi's key. Its output is a plain
@@ -135,8 +179,10 @@ case $action in
         apko build-minirootfs --log-level error --build-arch "$arch" \
             --build-date 1970-01-01T00:00:00Z "${pins[@]}" "$CONFIG" "$tarball.tmp" ||
             die "apko could not build the Wolfi root filesystem"
+        echo "==> the overlay and the tools Wolfi does not package"
+        append_overlay "$tarball.tmp" "$arch" "$(dirname "$tarball")/extras"
         mv "$tarball.tmp" "$tarball"
-        cp "$LOCK" "$tarball.lock"
+        recipe >"$tarball.recipe"
         ;;
     rootfs)
         [ $# -eq 3 ] || usage

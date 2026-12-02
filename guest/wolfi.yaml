@@ -1,9 +1,13 @@
-# The packages of the root image every sandbox boots, from Wolfi.
+# The packages and accounts of the root image every sandbox boots, from
+# Wolfi.
 #
 # This is the file to edit to change what a new sandbox comes with. After
 # editing it, run `guest/mkimage.sh lock` to resolve the packages again and
 # commit both this file and guest/wolfi.lock. The build refuses a lock made
 # from another version of this file.
+#
+# What Wolfi does not package is in guest/extras.lock, and the files enclo
+# adds on top, such as the sudo rule and the boot hook, are in guest/rootfs.
 #
 # apko reads it: https://github.com/chainguard-dev/apko. The repository is
 # Wolfi's own, so a sandbox's `apk add` installs from the same place.
@@ -15,20 +19,141 @@ contents:
   packages:
     # busybox, apk-tools, glibc, CA certificates and Wolfi's base layout.
     - wolfi-base
-    # Networking. Wolfi's busybox has no wget, ip, nc or nslookup, so these
-    # bring them back, and curl with them.
+    # The shell and the GNU tools scripts expect, over busybox's.
+    - bash
+    - coreutils
+    - findutils
+    - grep
+    - sed
+    - gawk
+    - diffutils
+    - patch
+    - gnutar
+    - gzip
+    - bzip2
+    - xz
+    - zstd
+    - zip
+    - unzip
+    - file
+    - tree
+    - less
+    - procps
+    - psmisc
+    - htop
+    - strace
+    - mount
+    - vim
+    - nano
+    - tzdata
+    - glibc-locale-en
+    - posix-libc-utils
+    - sudo
+    # Networking. Wolfi's busybox has no wget, ip, nc or nslookup.
     - wget
     - curl
     - iproute2
     - bind-tools
     - netcat-openbsd
-    # What an agent reaches for first in a repository.
-    - git
-    - bash
-    - coreutils
     - openssh-client
-    - make
+    - rsync
+    # Version control and search.
+    - git
+    - git-lfs
+    - gh
     - jq
+    - ripgrep
+    - fd
+    - sqlite
+    # Languages and runtimes.
+    - nodejs-24
+    - npm
+    - pnpm
+    - bun
+    - deno
+    - python-3.12
+    - python-3.12-dev
+    - py3.12-pip
+    - uv
+    - go
+    - rust
+    - openjdk-21
+    - openjdk-21-default-jdk
+    - maven
+    - gradle-8
+    - sbt
+    - ruby-4.0
+    - ruby-4.0-dev
+    - ruby4.0-bundler
+    - php-8.5
+    - php-8.5-ctype
+    - php-8.5-curl
+    - php-8.5-dom
+    - php-8.5-fileinfo
+    - php-8.5-iconv
+    - php-8.5-mbstring
+    - php-8.5-openssl
+    - php-8.5-phar
+    - php-8.5-pdo
+    - php-8.5-sodium
+    - php-8.5-xml
+    - php-8.5-xmlwriter
+    - php-8.5-zip
+    - composer
+    - erlang-26
+    - erl26-elixir-1.17
+    - dotnet-10-sdk
+    - R
+    # C and C++.
+    - build-base
+    - gcc
+    - clang-19
+    - cmake
+    - samurai
+    - autoconf
+    - automake
+    - libtool
+    - pkgconf
+    # Docker. The boot hook in guest/rootfs starts it. It uses nftables,
+    # because the guest kernel has no iptables compatibility layer.
+    - docker-29
+    - docker-compose
+    - docker-cli-buildx
+    - nftables
+    # Coding agents Wolfi packages. The others are in guest/extras.lock.
+    - codex
+    # A browser and media.
+    - chromium
+    - ffmpeg
+accounts:
+  groups:
+    - groupname: user
+      gid: 1000
+    - groupname: docker
+      gid: 999
+      members:
+        - user
+  users:
+    # Commands run as this user, which has passwordless sudo. See
+    # guest/rootfs/etc/enclo/user.
+    - username: user
+      uid: 1000
+      gid: 1000
+      homedir: /home/user
+      shell: /bin/bash
+paths:
+  - path: /home/user
+    type: directory
+    uid: 1000
+    gid: 1000
+    permissions: 0o755
+  # The agent keeps this directory on the sandbox's disk itself, outside
+  # the overlay, because Docker's own overlays cannot sit on another.
+  - path: /var/lib/docker
+    type: directory
+    uid: 0
+    gid: 0
+    permissions: 0o710
 archs:
   - aarch64
   - x86_64

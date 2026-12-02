@@ -1,0 +1,11 @@
+#!/bin/sh
+# enclo's agent runs this at every boot of a sandbox, as root and in the
+# background, once the root filesystem and the network are up. Its output
+# is in /var/log/enclo-boot.log.
+
+# /run holds sockets and process ids, which mean nothing after a reboot.
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+
+# Docker. Its bridge network forwards the containers' traffic.
+sysctl -qw net.ipv4.ip_forward=1
+exec dockerd >/var/log/docker.log 2>&1

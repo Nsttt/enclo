@@ -1,0 +1,9 @@
+# guest/extras.sh lock wrote this. Do not edit it.
+# NAME VERSION ARCH URL SHA256
+claude 2.1.334 aarch64 https://downloads.claude.ai/claude-code-releases/2.1.334/linux-arm64/claude a15c00ae43f61525d9820ba3b7c723093228dcb5ed26c1285ca9760f7c95adf9
+claude 2.1.334 x86_64 https://downloads.claude.ai/claude-code-releases/2.1.334/linux-x64/claude 38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05
+opencode 1.19.6 aarch64 https://github.com/sst/opencode/releases/download/v1.19.6/opencode-linux-arm64.tar.gz 5b68c1f4c5e75b4134e664cc8f36d634d64208d4fcfe5bcf3b48bab699c2dbac
+opencode 1.19.6 x86_64 https://github.com/sst/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz 47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057
+cursor-agent 2026.12.02-5c6ebdc aarch64 https://downloads.cursor.com/lab/2026.12.02-5c6ebdc/linux/arm64/agent-cli-package.tar.gz 5b1ec6f3b3653ff71e69e4ad835bbee44dac839ec229e6160c97687bbb38e2ff
+cursor-agent 2026.12.02-5c6ebdc x86_64 https://downloads.cursor.com/lab/2026.12.02-5c6ebdc/linux/x64/agent-cli-package.tar.gz 1c862771d9ca8e9a41c6837f72f442d829a3883b97432100b4615ea4495ee0a0
+kotlin 2.4.21 any https://github.com/JetBrains/kotlin/releases/download/v2.4.21/kotlin-compiler-2.4.21.zip 7cc140e76daf416a0424a5557f99afd7ca89ebd463ea1101261e3e01c33e75cd
