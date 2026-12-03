@@ -56,6 +56,8 @@ with no directory shared and no daemon, is the supporting fact.
 - Release 0.4.0 has run from its tarballs on macOS arm64 and on Linux
   x86-64 under WSL2 on Windows 11. Release 0.3.0 ran on one Linux x86-64
   virtual machine with nested KVM.
+- Native Windows x86-64 builds from source and ran on one Windows 11
+  machine, with no WSL, on the Windows Hypervisor Platform. No release yet.
 - The daemon, OCI images and remote deploy are built.
 
 ## Brand Commitments

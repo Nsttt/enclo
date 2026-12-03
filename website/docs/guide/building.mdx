@@ -10,11 +10,15 @@ import { Tab, Tabs } from '@rspress/core/theme';
 You can install enclo without building: with
 [Homebrew](./quickstart#1-install) on an Apple silicon Mac, or from the
 [release tarball](./quickstart#1-install) on Linux x86-64. Build from source
-to work on enclo itself, or on Linux arm64, which has no release yet.
+to work on enclo itself, on Linux arm64, or natively on Windows x86-64,
+which have no release yet.
 
-Building requires an Apple silicon Mac or a Linux machine with `/dev/kvm`.
-Intel Macs are not supported, and Windows is not supported yet. Run all
-commands below from the repository root:
+Building requires an Apple silicon Mac, a Linux machine with `/dev/kvm`, or
+Windows x86-64 with the Windows Hypervisor Platform turned on. Intel Macs
+are not supported. On Windows, follow [Building enclo on
+Windows](https://github.com/Nsttt/enclo/blob/main/docs/building.md#on-windows):
+the VMM is built with `scripts\build-vmm.ps1`, and the guest images come
+from a Linux release. Run all commands below from the repository root:
 
 ```sh
 git clone https://github.com/Nsttt/enclo

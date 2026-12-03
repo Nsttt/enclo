@@ -250,6 +250,11 @@ change what a new sandbox comes with.
   with nested KVM. On both `enclo doctor` passed, commands ran as `user`
   with sudo, and Docker ran. Its image downloaded on first use from the
   release. It has not run through `brew upgrade` or on bare-metal Linux.
+- Native Windows x86-64, with no WSL, on the Windows Hypervisor Platform,
+  is built from source and ran on one Windows 11 machine: `enclo doctor`
+  passed, sandboxes booted in under a second, and the CLI and the MCP
+  server worked. There is no Windows release yet. [Building
+  enclo](docs/building.md#on-windows) has the steps.
 - `enclo setup` was run against temporary Claude Code and Codex
   configuration directories, never a real one. A Claude Code session then
   used the server as setup registered it. For Codex, setup wrote the

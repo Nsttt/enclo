@@ -1694,3 +1694,71 @@ made before this boot as they did, since nothing on their disks changes.
 
 **Revisit if.** libkrun 2.0 is released, which means pinning the release;
 or its API changes under the pin.
+
+## D43. Windows hosts run natively on the Windows Hypervisor Platform
+
+**Decision.** enclo runs on Windows x86-64 itself, not inside WSL, with the
+same programs and the same guest as everywhere else. libkrun 2's Windows
+backend runs the VM on the Windows Hypervisor Platform, and the guest
+kernel is the very x86-64 kernel Linux hosts boot: libkrunfw publishes no
+Windows build, and its Windows kernel config is an older kernel without
+the EROFS compression enclo's images use, so `scripts/build-vmm.ps1` takes
+the kernel out of libkrunfw's Linux library, checks it by SHA-256, and
+wraps it in a `libkrunfw.dll` of its own. The guest images are the Linux
+x86-64 release's, and a Windows release is that tree's `share/enclo` with
+Windows binaries and its own signed manifest.
+
+What differs is the host's plumbing, and `enclo-sys` holds it, one API
+for both:
+
+- Every socket is still AF_UNIX, which Windows has had since 10 1803:
+  the daemon's, each sandbox's control socket, the agent's and the
+  network link. The daemon hands each connection to tokio as a TCP
+  stream over the same socket, after checking that its peer's token is
+  this user's. A connection a client only shut for sending is a hang up
+  there, since Windows cannot tell the two apart.
+- `WSAPoll` stands in for `poll`, `LockFileEx` for `flock`, named Job
+  objects for process groups, Ctrl events for the stop signals, and the
+  supervisor's process handle for the lifeline pipe.
+- A lock cannot be handed down, so the supervisor and its VM process each
+  lock a byte of the sandbox's lock file of their own, and the daemon's
+  whole-file lock conflicts with either.
+- libkrun takes no socket for the network or the console: the VMM dials
+  the stack's socket by its path, and the VM process reads the console
+  from a pipe of its own and keeps `console.log` itself.
+- A detached process is started with `CreateProcessW` and a list of the
+  three handles it may inherit, since Windows otherwise hands a child
+  every inheritable handle of its parent, an SSH session's or an agent
+  harness's pipes among them.
+- The VM process confines itself in a Job object that allows one process
+  and no access to the desktop. That is all: no Windows mechanism a
+  process can apply to itself holds it to its own files without changing
+  their ACLs.
+
+libkrun is built with `scripts/libkrun-windows-hangup.patch`, which makes
+its Windows poller report a socket's close the way epoll does. Without it
+the guest never heard that the supervisor had died.
+
+**Considered.** WSL2: it works today, enclo's Linux release runs there
+with nested KVM, but it is a Linux machine the user has to set up and
+whose files are a network share away from Windows. Named pipes for the
+daemon and the control sockets: what Windows programs usually use, but
+every socket here is a stream that std, poll and the agent link already
+treat as one, and AF_UNIX keeps one code path. AppContainer for the VM
+process: it would hold it to its files, but each of them, and the run
+directory, would need an ACL entry for the container first.
+
+**Why.** An agent harness on Windows should get sandboxes the way one on
+a Mac does, from one install and with no Linux machine of the user's own
+in between.
+
+**Cost.** Windows has no fork, so a socket path must fit in 108 bytes,
+which a home under the user's profile does and a deep `ENCLO_HOME` may
+not. The home's privacy rests on the profile's ACL, which enclo does not
+check. The VM process can still open this user's files and the network.
+A patch to libkrun until it is upstream. Booting is tested by hand on
+Windows 11, since GitHub's Windows runners have no hypervisor.
+
+**Revisit if.** libkrun takes the hangup fix, or publishes a Windows
+libkrunfw with this kernel; or Windows gives a process a way to confine
+itself to its files.

@@ -203,9 +203,14 @@ Not tested:
   Fedora.
 - `scripts/install-libkrun.sh` on Fedora and openSUSE, where the
   distribution's packages were used.
-- Windows and Intel Macs. Neither is supported. The VMM on macOS runs on
-  Apple Silicon only, and the owner has said Windows is to be decided
-  later.
+- Intel Macs, which are not supported: the VMM on macOS runs on Apple
+  Silicon only.
+- Windows on arm64, and Windows x86-64 on bare metal or under anything but
+  the one machine below. Native Windows x86-64, D43, ran on one Windows 11
+  Pro machine with the Windows Hypervisor Platform: `enclo doctor` passed,
+  a sandbox booted in under a second and ran commands, pushed, pulled and
+  stopped, and the MCP server answered a harness on stdio. It has not had
+  a release yet.
 
 ### Still owed
 
@@ -705,7 +710,8 @@ Ordered by how often people are likely to ask.
 2. Live snapshots and fork, when the VMM supports them upstream.
 3. GPU passthrough.
 4. A network namespace per shim through a small privileged helper.
-5. Windows hosts through WHP, if the VMM's support matures.
+5. Windows hosts through WHP, which D43 brought forward: they run, and a
+   release is owed.
 
 ## Risks
 

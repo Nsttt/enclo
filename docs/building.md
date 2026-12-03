@@ -8,9 +8,9 @@ on macOS and on each Linux distribution tested, what to check on Linux,
 running `enclo-shim` by hand with a spec file, the other commands, testing
 on another architecture, and the repository layout.
 
-You need an Apple Silicon Mac, or a Linux machine with `/dev/kvm`. Intel Macs
-are not supported, and Windows is not supported yet. Run every command from
-the root of your clone.
+You need an Apple Silicon Mac, a Linux machine with `/dev/kvm`, or Windows
+x86-64 with the Windows Hypervisor Platform. Intel Macs are not supported.
+Run every command from the root of your clone.
 
 ## On macOS
 
@@ -46,6 +46,51 @@ project publishes and checked against a pinned checksum. The two `export`
 lines last for this shell, and every later build needs them, so add them to
 your shell profile. Fedora and openSUSE need fewer steps, and Debian 12
 and Ubuntu 22.04 need one more. [Linux in detail](#linux-in-detail) has those.
+
+
+## On Windows
+
+On Windows 11 x86-64, natively, with no WSL. D43 in the [decision
+log](design/09-decisions.md) says how it differs from the other hosts.
+
+The Windows Hypervisor Platform must be on. In an administrator's
+PowerShell, then restart:
+
+```
+Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+```
+
+Rust from [rustup](https://rustup.rs), the Visual Studio Build Tools with
+the C++ workload, LLVM's clang 19 or newer, and git:
+
+```
+winget install Microsoft.VisualStudio.2022.BuildTools LLVM.LLVM Git.Git
+```
+
+Then the VMM, `krun.dll` and `libkrunfw.dll`, from the same pins as on the
+other hosts, and enclo:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-vmm.ps1
+cargo build --release -p enclo-cli -p enclo-shim
+```
+
+The build copies the two DLLs beside the binaries in `target\release`. The
+guest images are not built on Windows: they come from a Linux x86-64
+release. `scripts\release-windows.ps1 -Linux <tree>` makes a Windows
+release from an unpacked one, and that release runs on its own, the way the
+others do. For a build of your own, point `ENCLO_DIST` at a directory that
+holds `enclo-shim.exe`, its two DLLs, `system.erofs`, `rootfs.erofs` and
+`sandbox-template.ext4`, which `enclo-release unpack-sparse` makes from the
+release's `sandbox-template.ext4.sparse`:
+
+```
+$env:ENCLO_DIST = 'C:\enclo-dist'
+target\release\enclo.exe doctor
+```
+
+In place of `rootfs.erofs`, the release's `rootfs.json` beside
+`system.erofs` pins the root image, and the first sandbox downloads it.
 
 ## What the build gives you
 
