@@ -493,17 +493,18 @@ mod tests {
 
     #[test]
     fn output_files_resolve_against_the_spec_file() {
-        let extra = r#", "output_limit_bytes": 4096, "stop_on_failure": true, "exec": [
-            { "argv": ["true"], "stdout_file": "out/stdout", "stderr_file": "/abs/stderr" },
+        let extra = &r#", "output_limit_bytes": 4096, "stop_on_failure": true, "exec": [
+            { "argv": ["true"], "stdout_file": "out/stdout", "stderr_file": "ABS_STDERR" },
             { "argv": ["true"] }
-        ]"#;
+        ]"#
+        .replace(r#""ABS_STDERR""#, &json_abs("stderr"));
         let fixture = Fixture::new("output", extra);
         let spec = fixture.load().unwrap();
         let base = fixture.dir.canonicalize().unwrap();
         assert_eq!(spec.output_limit_bytes, Some(4096));
         assert!(spec.stop_on_failure);
         assert_eq!(spec.exec[0].stdout_file, Some(base.join("out/stdout")));
-        assert_eq!(spec.exec[0].stderr_file, Some(PathBuf::from("/abs/stderr")));
+        assert_eq!(spec.exec[0].stderr_file, Some(PathBuf::from(abs("stderr"))));
         assert_eq!(spec.exec[1].stdout_file, None);
     }
 
@@ -517,18 +518,37 @@ mod tests {
         assert!(spec.exec[0].stdout_file.is_none() && spec.exec[0].stderr_file.is_none());
     }
 
-    const SERVE: &str = r#", "serve": { "sandbox": "sb_k3m9x2pq", "execs_dir": "execs",
-        "lock_file": "/abs/lock", "used_file": "used" }"#;
+    /// A path that is absolute on this host, and the same in JSON.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\abs\{name}")
+        } else {
+            format!("/abs/{name}")
+        }
+    }
+
+    fn json_abs(name: &str) -> String {
+        serde_json::to_string(&abs(name)).unwrap()
+    }
+
+    #[allow(non_snake_case)]
+    fn SERVE() -> String {
+        format!(
+            r#", "serve": {{ "sandbox": "sb_k3m9x2pq", "execs_dir": "execs",
+        "lock_file": {}, "used_file": "used" }}"#,
+            json_abs("lock")
+        )
+    }
 
     #[test]
     fn a_serve_table_fills_in_its_defaults_and_resolves_its_paths() {
-        let fixture = Fixture::new("serve", SERVE);
+        let fixture = Fixture::new("serve", &SERVE());
         let spec = fixture.load().unwrap();
         let base = fixture.dir.canonicalize().unwrap();
         let serve = spec.serve.unwrap();
         assert_eq!(serve.sandbox, "sb_k3m9x2pq");
         assert_eq!(serve.execs_dir, base.join("execs"));
-        assert_eq!(serve.lock_file, PathBuf::from("/abs/lock"));
+        assert_eq!(serve.lock_file, PathBuf::from(abs("lock")));
         assert_eq!(serve.used_file, base.join("used"));
         assert_eq!(
             (serve.idle_timeout_secs, serve.max_execs, serve.keep_execs),
@@ -543,10 +563,10 @@ mod tests {
 
     #[test]
     fn a_serve_spec_runs_no_exec_of_its_own() {
-        let extra = format!(r#"{SERVE}, "exec": [{{ "argv": ["true"] }}]"#);
+        let extra = format!(r#"{}, "exec": [{{ "argv": ["true"] }}]"#, SERVE());
         let err = Fixture::new("serve-exec", &extra).load().unwrap_err();
         assert!(format!("{err:#}").contains("no exec"), "{err:#}");
-        let extra = SERVE.replace(r#""used" }"#, r#""used", "idle": 3 }"#);
+        let extra = SERVE().replace(r#""used" }"#, r#""used", "idle": 3 }"#);
         let err = Fixture::new("serve-unknown", &extra).load().unwrap_err();
         assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
     }

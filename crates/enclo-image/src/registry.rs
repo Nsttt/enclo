@@ -118,10 +118,10 @@ impl Client {
         };
         let (media_type, body) = self.manifest(reference, &wanted)?;
         let mut digest = format!("sha256:{}", sha256_hex(&body));
-        if let Target::Digest(asked) = &reference.target {
-            if *asked != digest {
-                bail!("the registry sent a manifest for {asked} whose digest is {digest}");
-            }
+        if let Target::Digest(asked) = &reference.target
+            && *asked != digest
+        {
+            bail!("the registry sent a manifest for {asked} whose digest is {digest}");
         }
         let body =
             if is_index(&media_type, &body) {

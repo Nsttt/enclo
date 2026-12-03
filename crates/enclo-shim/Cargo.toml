@@ -12,7 +12,22 @@ anyhow.workspace = true
 enclo-ctl.workspace = true
 enclo-net.workspace = true
 enclo-proto.workspace = true
+enclo-sys.workspace = true
 enclo-vmm.workspace = true
-libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

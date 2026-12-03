@@ -14,9 +14,8 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +26,9 @@ use enclo_proto::{
     Body, Configure, Frame, Hello, MAX_FRAME_LEN, Network, PROTOCOL_VERSION, Ready, RootMount,
     capability, read_frame, write_frame,
 };
+use enclo_sys::fs::OpenOptionsExt;
+use enclo_sys::poll::{IN, OUT, PollFd};
+use enclo_sys::{AsRawSock, RawSock, UnixListener, UnixStream};
 
 use crate::spec::{ExecSpec, Spec};
 
@@ -301,6 +303,7 @@ pub struct Session {
 
 /// A pipe whose two ends are closed by an exec. A descriptor is passed to
 /// a child on purpose or not at all.
+#[cfg(unix)]
 pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as RawFd; 2];
     // SAFETY: `fds` is the two-entry array `pipe` fills in.
@@ -322,19 +325,20 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// Something that happened once and that a thread blocked in `poll` has to
 /// hear of: the VM process ended, or the run was asked to stop.
 ///
-/// It is a pipe that gets one byte when the flag is raised and is never
-/// read, so its read end is readable from then on. A condition variable
-/// would not do, because the waiting thread waits for a socket at the same
-/// time.
+/// It is a socket pair whose one end gets one byte when the flag is raised,
+/// and is never read, so the other end is readable from then on. A
+/// condition variable would not do, because the waiting thread waits for a
+/// socket at the same time. A socket and not a pipe, so `WSAPoll` can wait
+/// for it on Windows.
 pub struct Flag {
     raised: AtomicBool,
-    read: OwnedFd,
-    write: OwnedFd,
+    read: UnixStream,
+    write: UnixStream,
 }
 
 impl Flag {
     pub fn new() -> io::Result<Flag> {
-        let (read, write) = pipe()?;
+        let (read, write) = UnixStream::pair()?;
         Ok(Flag {
             raised: AtomicBool::new(false),
             read,
@@ -348,11 +352,10 @@ impl Flag {
             return;
         }
         loop {
-            // One byte into an empty pipe: it cannot block or be cut short.
-            // SAFETY: the buffer is one valid byte and the count says so.
-            let rc = unsafe { libc::write(self.write.as_raw_fd(), b"!".as_ptr().cast(), 1) };
-            if rc != -1 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return;
+            // One byte into an empty socket: it cannot block or be cut short.
+            match (&self.write).write(b"!") {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                _ => return,
             }
         }
     }
@@ -436,36 +439,29 @@ enum Waited {
     Raised,
 }
 
-/// Blocks until `fd` is ready for `events`, which is `POLLIN` or `POLLOUT`,
+/// Blocks until `sock` is ready for `events`, which is `IN` or `OUT`,
 /// `flag` is raised, or the deadline passes.
 ///
 /// The descriptor is looked at first. Whatever the agent sent before the VM
 /// ended is still in the socket, and a caller that was told of the flag
 /// first would never read it.
 fn wait_ready(
-    fd: RawFd,
-    events: libc::c_short,
+    sock: RawSock,
+    events: i16,
     deadline: Instant,
     flag: Option<&Flag>,
 ) -> io::Result<Waited> {
-    let entry = |fd, events| libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let mut fds = [entry(fd, events); 2];
+        let mut fds = [PollFd::new(sock, events); 2];
         let mut count = 1;
         if let Some(flag) = flag {
-            fds[1] = entry(flag.read.as_raw_fd(), libc::POLLIN);
+            fds[1] = PollFd::new(flag.read.as_raw_sock(), IN);
             count = 2;
         }
-        // Round up so a sub-millisecond remainder does not spin.
-        let millis = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-        // SAFETY: the first `count` entries are valid and the count says so.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, millis) };
-        if rc > 0 {
+        // poll rounds up, so a sub-millisecond remainder does not spin, and
+        // an interrupted wait reports nothing ready.
+        if enclo_sys::poll(&mut fds[..count], Some(left))? > 0 {
             if fds[0].revents != 0 {
                 return Ok(Waited::Ready);
             }
@@ -474,15 +470,8 @@ fn wait_ready(
             }
             continue;
         }
-        if rc == 0 {
-            if left.is_zero() {
-                return Ok(Waited::Late);
-            }
-            continue;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+        if left.is_zero() {
+            return Ok(Waited::Late);
         }
     }
 }
@@ -617,7 +606,7 @@ impl Link {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let gone = self.gone.as_deref();
-                    match wait_ready(self.stream.as_raw_fd(), libc::POLLIN, deadline, gone)? {
+                    match wait_ready(self.stream.as_raw_sock(), IN, deadline, gone)? {
                         Waited::Ready => {}
                         Waited::Late => return Err(io::ErrorKind::TimedOut.into()),
                         Waited::Raised => return Err(VmGone.into()),
@@ -651,13 +640,17 @@ impl Link {
             if Instant::now() >= deadline {
                 break io::ErrorKind::TimedOut.into();
             }
-            match self.stream.write(&wire[sent..]) {
+            // A chunk at a time: Windows takes a non-blocking write whole
+            // when its socket buffer has any room at all, so a frame of a
+            // megabyte would go out in one write that never blocks.
+            let end = wire.len().min(sent + READ_CHUNK);
+            match self.stream.write(&wire[sent..end]) {
                 Ok(0) => break io::ErrorKind::WriteZero.into(),
                 Ok(n) => sent += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let gone = self.gone.as_deref();
-                    match wait_ready(self.stream.as_raw_fd(), libc::POLLOUT, deadline, gone) {
+                    match wait_ready(self.stream.as_raw_sock(), OUT, deadline, gone) {
                         Ok(Waited::Ready) => {}
                         Ok(Waited::Late) => break io::ErrorKind::TimedOut.into(),
                         Ok(Waited::Raised) => break VmGone.into(),
@@ -741,8 +734,8 @@ impl Session {
     /// and may have the disk mounted, so it is worth waiting for.
     pub fn accept(listener: &UnixListener, boot: &Boot) -> Result<Link> {
         match wait_ready(
-            listener.as_raw_fd(),
-            libc::POLLIN,
+            listener.as_raw_sock(),
+            IN,
             boot.deadline,
             boot.gone.as_deref(),
         )? {
@@ -1108,8 +1101,6 @@ mod tests {
 
     #[test]
     fn an_output_file_is_private_and_shared_by_appending() {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = temp_path("append");
         let mut first = Sink::open(Some(&path), Target::Stdout, None);
         first.write(b"one\n");
@@ -1118,8 +1109,9 @@ mod tests {
         second.write(b"two\n");
         assert!(!second.truncated());
         assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        if let Some(mode) = enclo_sys::fs::mode_of(&path) {
+            assert_eq!(mode & 0o777, 0o600);
+        }
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1176,7 +1168,11 @@ mod tests {
         assert!(check_output_files(&write_spec("out")).is_ok());
         assert!(dir.join("out").is_file());
         let err = check_output_files(&write_spec("no-such-dir/out")).unwrap_err();
-        assert!(format!("{err:#}").contains("no-such-dir/out"), "{err:#}");
+        let shown = format!("{err:#}");
+        assert!(
+            shown.contains("no-such-dir") && shown.contains("out"),
+            "{shown}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

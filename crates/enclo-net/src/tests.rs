@@ -5,9 +5,9 @@
 //! everything from SYN detection to the relay runs for real. Destinations are
 //! servers on the host's loopback.
 
+use enclo_sys::UnixStream;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, UdpSocket};
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -122,7 +122,7 @@ fn start(egress: Egress, dns_upstream: Vec<SocketAddrV4>) -> (Guest, Handle) {
 fn start_with(config: StackConfig) -> (Guest, Handle) {
     let (vmm_end, stack_end) = vm_socket_pair().unwrap();
     let handle = spawn(config, stack_end).unwrap();
-    (Guest::new(UnixStream::from(vmm_end)), handle)
+    (Guest::new(vmm_end), handle)
 }
 
 fn loopback(port: u16) -> SocketAddrV4 {
@@ -212,13 +212,8 @@ fn bytes_that_arrive_during_the_dial_go_out_when_it_completes() {
     let (server_addr, _server) = echo_server();
     let (vmm_end, stack_end) = vm_socket_pair().unwrap();
     let stats = Arc::new(Stats::default());
-    let mut stack = Stack::new(
-        config(Egress::Open, Vec::new()),
-        UnixStream::from(stack_end),
-        stats.clone(),
-    )
-    .unwrap();
-    let mut guest = Guest::new(UnixStream::from(vmm_end));
+    let mut stack = Stack::new(config(Egress::Open, Vec::new()), stack_end, stats.clone()).unwrap();
+    let mut guest = Guest::new(vmm_end);
     let handle = guest.tcp_connect(server_addr, 40_004);
 
     let deadline = Instant::now() + PATIENCE;

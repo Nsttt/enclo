@@ -237,7 +237,7 @@ pub fn from_hex(text: &str) -> Result<Vec<u8>> {
         _ => None,
     };
     let bytes = text.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         bail!("{text:?} is not hex: it has an odd number of digits");
     }
     bytes

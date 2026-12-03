@@ -25,7 +25,7 @@ mod pack;
 mod unpack;
 
 pub use pack::{PackSummary, pack};
-pub use unpack::{MAX_LISTED, Outcome, Policy, Summary, Unpacker};
+pub use unpack::{Dir, MAX_LISTED, Outcome, Policy, Summary, Unpacker, open_dir};
 
 /// The unit of a tar archive.
 pub const BLOCK: usize = 512;

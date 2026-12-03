@@ -7,9 +7,9 @@
 //! see half a file. They are private to their owner: a command's arguments
 //! and output can hold secrets.
 
+use enclo_sys::fs::OpenOptionsExt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -73,8 +73,6 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use enclo_ctl::{Reason, VmPhase};
 
     use super::*;
@@ -109,10 +107,9 @@ mod tests {
         write_vm_state(&dir, &state).unwrap();
         let path = dir.join(files::VM_STATE);
         assert_eq!(read_json::<VmState>(&path).unwrap(), state);
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        if let Some(mode) = enclo_sys::fs::mode_of(&path) {
+            assert_eq!(mode & 0o777, 0o600);
+        }
         // Nothing is left under a temporary name.
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();

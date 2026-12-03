@@ -21,6 +21,9 @@
 # file offset below, checked against their SHA-256, and wrapped into a DLL
 # by scripts\libkrunfw-windows.c. So Windows boots the kernel Linux x86-64
 # sandboxes boot.
+#
+# libkrun is built with scripts\libkrun-windows-hangup.patch applied, which
+# says why. It needs git on PATH to apply it.
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -61,7 +64,7 @@ $cache = Join-Path $repo 'guest\out\cache'
 $out = Join-Path $repo 'guest\out\vmm\windows-x86_64'
 New-Item -ItemType Directory -Force $cache, (Join-Path $out 'lib') | Out-Null
 
-foreach ($tool in 'cargo', 'tar') {
+foreach ($tool in 'cargo', 'tar', 'git') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { Die "$tool not found" }
 }
 $clang = Get-Command clang -ErrorAction SilentlyContinue
@@ -78,6 +81,27 @@ $build = Join-Path $cache "libkrun-$LibkrunCommit"
 if (-not (Test-Path (Join-Path $build 'Cargo.toml'))) {
     tar -xzf $source -C $cache
     if ($LASTEXITCODE -ne 0) { Die "could not unpack $source" }
+}
+# Applied once: a source it is already in reverses cleanly. Windows
+# PowerShell makes a native command's stderr an error under 'Stop', and the
+# check that finds the patch missing says so on stderr.
+# The source has no repository of its own and sits inside enclo's, which
+# git would find and then skip every hunk outside it, so the search for a
+# repository stops at the source's parent. The patched line is looked for
+# afterwards all the same.
+$patch = Join-Path $repo 'scripts\libkrun-windows-hangup.patch'
+$env:GIT_CEILING_DIRECTORIES = $cache
+$ErrorActionPreference = 'Continue'
+git -C $build apply --check --reverse $patch 2>&1 | Out-Null
+$applied = $LASTEXITCODE -eq 0
+if (-not $applied) { git -C $build apply $patch }
+$failed = $LASTEXITCODE -ne 0
+$ErrorActionPreference = 'Stop'
+Remove-Item Env:\GIT_CEILING_DIRECTORIES
+if ($failed) { Die "could not apply $(Split-Path -Leaf $patch)" }
+$epoll = Join-Path $build 'src\utils\src\windows\epoll.rs'
+if (-not (Select-String -Quiet -SimpleMatch 'FD_CLOSE_BIT' $epoll)) {
+    Die "$(Split-Path -Leaf $patch) is not in $epoll"
 }
 # Keeps this machine's paths out of the library's panic messages. Encoded,
 # one flag per field, because Cargo splits RUSTFLAGS on spaces and a path
@@ -144,7 +168,7 @@ foreach ($licence in 'LICENSE-LGPL-2.1-only', 'LICENSE-GPL-2.0-only') {
 }
 
 Set-Content -Path (Join-Path $out 'VERSIONS') -Value @(
-    "libkrun 2.0.0 ($LibkrunCommit)",
+    "libkrun 2.0.0 ($LibkrunCommit, with libkrun-windows-hangup.patch)",
     "libkrunfw $LibkrunfwVersion (x86-64 kernel $KernelSha256)"
 )
 Write-Host "==> $out\lib"

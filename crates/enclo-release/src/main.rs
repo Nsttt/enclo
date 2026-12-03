@@ -18,7 +18,10 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,7 +39,8 @@ const USAGE: &str = "usage:
   enclo-release verify <file> [root]
   enclo-release pack-sparse <src> <dst>
   enclo-release unpack-sparse <src> <dst>
-  enclo-release public-key";
+  enclo-release public-key
+  enclo-release key-of-env";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -52,6 +56,9 @@ fn main() -> ExitCode {
             .with_context(|| format!("reading {src}"))
             .and_then(|packed| sparse::unpack(&packed, Path::new(dst))),
         ["public-key"] => public_keys(),
+        ["key-of-env"] => {
+            signing_key().map(|seed| println!("{}", to_hex(public_key(&seed).as_ref())))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -67,14 +74,12 @@ fn main() -> ExitCode {
 }
 
 fn keygen(file: &Path) -> Result<()> {
-    let mut seed = [0u8; 32];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut seed))
-        .context("reading /dev/urandom")?;
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let seed = random_seed()?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut out = options
         .open(file)
         .with_context(|| format!("creating {}", file.display()))?;
     out.write_all(to_hex(&seed).as_bytes())?;
@@ -83,6 +88,23 @@ fn keygen(file: &Path) -> Result<()> {
     println!("public key {}", to_hex(public.as_ref()));
     println!("key id     {}", keys::id(&public));
     Ok(())
+}
+
+/// 32 bytes from the system's random source.
+#[cfg(unix)]
+fn random_seed() -> Result<[u8; 32]> {
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut seed))
+        .context("reading /dev/urandom")?;
+    Ok(seed)
+}
+
+/// Not on Windows, where the key file would get the ACL of the directory
+/// it is in. Release keys are made and used on Unix, where it is 0600.
+#[cfg(windows)]
+fn random_seed() -> Result<[u8; 32]> {
+    anyhow::bail!("keys are made on Unix, where the key file is private whatever its directory")
 }
 
 fn signing_key() -> Result<[u8; 32]> {
@@ -155,7 +177,9 @@ fn write_manifest(root: &Path, out: &Path) -> Result<()> {
                     .context("a file outside the root")?
                     .to_str()
                     .context("a file name that is not UTF-8")?
-                    .to_owned();
+                    // The manifest's names are `/`-separated wherever it is
+                    // made.
+                    .replace(std::path::MAIN_SEPARATOR, "/");
                 entries.push((name, sha256_file(&path)?));
             } else {
                 bail!(

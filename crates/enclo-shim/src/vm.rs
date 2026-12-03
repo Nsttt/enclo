@@ -14,31 +14,62 @@
 //! do then: keep the guest's console flowing so the guest can get through
 //! its shutdown, and end a guest that does not. See [`watch_lifeline`] and
 //! [`drain`].
+//!
+//! On Windows the pieces differ and the plan is the same. The lifeline is
+//! the supervisor's process, which this one opens by the id it is given and
+//! waits on. The console is read here, not by the supervisor, so it flows
+//! whoever is alive: see `console.rs`. The network device dials the
+//! supervisor's socket by its path, as libkrun on Windows takes no socket.
+//! And this process locks a byte of the sandbox's lock file of its own
+//! before it boots, and holds it until it exits, so no second VM boots on
+//! the disk while this one runs, whatever became of the supervisor.
 
 use std::convert::Infallible;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use enclo_ctl::files;
 use enclo_proto::AGENT_PORT;
-use enclo_vmm::{Disk, Init, LogLevel, NetDevice, NetLink, RootDisk, VmConfig, VsockPort};
+use enclo_vmm::{Console, Disk, Init, LogLevel, NetDevice, NetLink, RootDisk, VmConfig, VsockPort};
 
+#[cfg(unix)]
+use crate::CONSOLE_PIPE;
 use crate::seatbelt;
 use crate::spec::Spec;
-use crate::{AGENT_SOCKET, CONSOLE_PIPE, ENTER_MARK};
+use crate::{AGENT_SOCKET, ENTER_MARK};
 
 /// Names the descriptor of the lifeline's read end. Always set.
+#[cfg(unix)]
 pub const LIFELINE_ENV: &str = "ENCLO_VM_LIFELINE_FD";
 /// Names the descriptor of the VM's end of the network link. Set when the
 /// spec has a network.
+#[cfg(unix)]
 pub const NET_ENV: &str = "ENCLO_VM_NET_FD";
+/// Names the supervisor's process id, on Windows. Always set.
+#[cfg(windows)]
+pub const SUPERVISOR_ENV: &str = "ENCLO_VM_SUPERVISOR";
+/// The socket in the run directory the guest's network device dials, on
+/// Windows.
+#[cfg(windows)]
+pub const NET_SOCKET: &str = "net.sock";
+/// The byte of the sandbox's lock file this process locks, on Windows. The
+/// supervisor locks another: see `supervisor/windows.rs`.
+#[cfg(windows)]
+pub const VM_BYTE: u32 = 1;
 
 /// A locally administered address. Nothing outside the two processes of
 /// this sandbox sees it.
@@ -63,12 +94,41 @@ fn log_level() -> LogLevel {
 }
 
 /// The descriptors the supervisor left open for this process.
+#[cfg(unix)]
 #[derive(Debug)]
 pub struct Inherited {
     lifeline: OwnedFd,
     net: Option<OwnedFd>,
 }
 
+/// The supervisor, as this process found it, on Windows.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct Inherited {
+    supervisor: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl Inherited {
+    /// Opens the supervisor's process, which must be this one's parent. The
+    /// error is a usage error, as on Unix.
+    pub fn from_env() -> Result<Inherited, String> {
+        let Ok(value) = env::var(SUPERVISOR_ENV) else {
+            return Err(NOT_BY_HAND.to_owned());
+        };
+        let refuse = |why: &str| format!("{NOT_BY_HAND}: {SUPERVISOR_ENV} is {value:?}, {why}");
+        let Ok(pid) = value.parse::<u32>() else {
+            return Err(refuse("which is not a process id"));
+        };
+        if windows::parent_pid() != Some(pid) {
+            return Err(refuse("which is not the process that started this one"));
+        }
+        let supervisor = windows::open_process(pid).map_err(|e| refuse(&e.to_string()))?;
+        Ok(Inherited { supervisor })
+    }
+}
+
+#[cfg(unix)]
 impl Inherited {
     /// Takes the descriptors the environment names. The error is a usage
     /// error: this process was started by something other than the
@@ -92,6 +152,7 @@ impl Inherited {
 
 /// Takes over the descriptor that `value` numbers, once it is known to be
 /// open and of the kind the supervisor passes under that name.
+#[cfg(unix)]
 fn descriptor(
     name: &str,
     value: &str,
@@ -124,6 +185,7 @@ fn descriptor(
 /// The supervisor holds the write end of the pipe and never writes to it, so
 /// a read returns only when every copy of that end is closed, which is when
 /// the supervisor has died.
+#[cfg(unix)]
 fn watch_lifeline(pipe: OwnedFd, orphaned: impl FnOnce() + Send + 'static) -> io::Result<()> {
     thread::Builder::new()
         .name("lifeline".to_owned())
@@ -154,6 +216,7 @@ fn watch_lifeline(pipe: OwnedFd, orphaned: impl FnOnce() + Send + 'static) -> io
 /// one line on its way down never gets there. Measured on macOS with
 /// libkrun 1.19.8: without this the guest hung with its disk mounted, and
 /// with it the guest was gone a tenth of a second after the supervisor.
+#[cfg(unix)]
 fn console_of_last_resort() -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -168,6 +231,7 @@ fn console_of_last_resort() -> io::Result<File> {
 /// the guest is down, usually within a second. A guest that is still up
 /// when this returns is stuck, and nothing is left that could stop it in an
 /// orderly way.
+#[cfg(unix)]
 fn drain(console: &mut File, grace: Duration) {
     let deadline = Instant::now() + grace;
     let mut scratch = vec![0u8; 64 * 1024];
@@ -200,11 +264,32 @@ fn drain(console: &mut File, grace: Duration) {
 /// They are the supervisor's to act on. A terminal sends them to both
 /// processes at once, and a VM that died of one would take the guest down
 /// with the disk mounted, just as the supervisor starts a clean power-off.
+#[cfg(unix)]
 fn ignore_stop_signals() {
     for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         // SAFETY: SIG_IGN is a valid disposition and no handler is involved.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
+}
+
+/// Ends this process once the supervisor is gone and the guest had `grace`
+/// to stop by itself.
+fn orphaned(grace: Duration) -> ! {
+    // The exit below must be reached even when stderr is a pipe whose
+    // reader died with the supervisor. See `say!`.
+    say!(
+        "enclo-shim: the supervisor is gone and the guest did not stop within {}s, so the \
+         VM is ended as it is",
+        grace.as_secs()
+    );
+    #[cfg(unix)]
+    // SAFETY: `_exit` takes no pointers. It is what libkrun itself ends
+    // this process with, and nothing here needs to run first.
+    unsafe {
+        libc::_exit(EXIT_ORPHANED)
+    }
+    #[cfg(windows)]
+    windows::exit_now(EXIT_ORPHANED)
 }
 
 /// Boots the VM described by the spec. Returns only on failure.
@@ -218,31 +303,59 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
     env::set_current_dir(&spec.run_dir)
         .with_context(|| format!("entering {}", spec.run_dir.display()))?;
 
-    ignore_stop_signals();
-    let mut console = console_of_last_resort().context("opening the guest console")?;
-    watch_lifeline(inherited.lifeline, move || {
-        drain(&mut console, orphan);
-        // The exit below must be reached even when stderr is a pipe whose
-        // reader died with the supervisor. See `say!`.
-        say!(
-            "enclo-shim: the supervisor is gone and the guest did not stop within {}s, so the \
-             VM is ended as it is",
-            orphan.as_secs()
-        );
-        // SAFETY: `_exit` takes no pointers. It is what libkrun itself ends
-        // this process with, and nothing here needs to run first.
-        unsafe { libc::_exit(EXIT_ORPHANED) }
-    })
-    .context("starting the lifeline thread")?;
+    #[cfg(unix)]
+    let (console, net) = {
+        ignore_stop_signals();
+        let mut console = console_of_last_resort().context("opening the guest console")?;
+        watch_lifeline(inherited.lifeline, move || {
+            drain(&mut console, orphan);
+            orphaned(orphan)
+        })
+        .context("starting the lifeline thread")?;
 
-    let net = match (&spec.network, inherited.net) {
-        (Some(_), Some(socket)) => Some(NetDevice {
-            link: NetLink::Socket(socket),
+        let net = match (&spec.network, inherited.net) {
+            (Some(_), Some(socket)) => Some(NetDevice {
+                link: NetLink::Socket(socket),
+                mac: GUEST_MAC,
+            }),
+            (None, None) => None,
+            (Some(_), None) => bail!("the spec has a network and {NET_ENV} names no link for it"),
+            (None, Some(_)) => bail!("{NET_ENV} names a link and the spec has no network"),
+        };
+        (Console::Path(CONSOLE_PIPE.into()), net)
+    };
+    #[cfg(windows)]
+    let (console, net) = {
+        windows::ignore_ctrl_events().context("ignoring the console's Ctrl events")?;
+        // Held for as long as this process lives, which libkrun ends.
+        let lock = spec
+            .serve
+            .as_ref()
+            .map(|serve| windows::take_lock(&serve.lock_file))
+            .transpose()
+            .context("locking the sandbox")?;
+        // A supervisor that died before the byte was taken left the lock
+        // free for a moment, and someone may have found the sandbox unused
+        // in it. Nothing boots then.
+        if windows::has_ended(&inherited.supervisor) {
+            bail!("the supervisor ended before the VM started");
+        }
+        std::mem::forget(lock);
+        let console = crate::console::capture_in_vm(Path::new(crate::CONSOLE_LOG))
+            .context("capturing the guest console")?;
+        windows::watch_supervisor(inherited.supervisor, move || {
+            // The console keeps flowing on its own thread meanwhile.
+            thread::sleep(orphan);
+            orphaned(orphan)
+        })
+        .context("starting the lifeline thread")?;
+        let net = spec.network.as_ref().map(|_| NetDevice {
+            // By its name alone, as the agent socket is: this process is in
+            // the run directory.
+            link: NetLink::Path(NET_SOCKET.into()),
             mac: GUEST_MAC,
-        }),
-        (None, None) => None,
-        (Some(_), None) => bail!("the spec has a network and {NET_ENV} names no link for it"),
-        (None, Some(_)) => bail!("{NET_ENV} names a link and the spec has no network"),
+        });
+        (Console::Handle(console), net)
     };
 
     // From here on the process is held to its profile on macOS, and does
@@ -290,8 +403,9 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
             port: AGENT_PORT,
             socket_path: AGENT_SOCKET.into(),
         }],
-        // The supervisor made this pipe and drains it.
-        console_log: CONSOLE_PIPE.into(),
+        // The supervisor made this pipe and drains it on Unix, and this
+        // process does on Windows.
+        console,
         log_level: log_level(),
     };
 
@@ -318,7 +432,148 @@ pub fn run(spec_path: &Path, inherited: Inherited, orphan: Duration) -> Result<I
     Err(anyhow::Error::new(err).context(format!("the VM did not start{hint}")))
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
+    };
+
+    /// `PROCESS_BASIC_INFORMATION` as ntdll fills it in, with the pointers
+    /// this process has no use for left untyped.
+    #[repr(C)]
+    struct BasicInformation {
+        exit_status: i32,
+        peb: *mut std::ffi::c_void,
+        affinity: usize,
+        base_priority: i32,
+        pid: usize,
+        parent_pid: usize,
+    }
+
+    /// This process's parent, as the kernel recorded it at its start.
+    pub(super) fn parent_pid() -> Option<u32> {
+        // SAFETY: an all-zero BasicInformation is a valid buffer.
+        let mut info: BasicInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: this process's pseudo-handle and a buffer of the size
+        // given.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                GetCurrentProcess(),
+                ProcessBasicInformation,
+                (&mut info as *mut BasicInformation).cast(),
+                size_of::<BasicInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (status >= 0).then_some(info.parent_pid as u32)
+    }
+
+    pub(super) fn open_process(pid: u32) -> io::Result<OwnedHandle> {
+        // SAFETY: no pointers.
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a handle OpenProcess just returned, which nothing else owns.
+        Ok(unsafe { OwnedHandle::from_raw_handle(process) })
+    }
+
+    /// Whether a process has ended already.
+    pub(super) fn has_ended(process: &OwnedHandle) -> bool {
+        // SAFETY: a process handle the caller holds, and no wait.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// Runs `orphaned` on a thread of its own once the supervisor's process
+    /// has ended.
+    pub(super) fn watch_supervisor(
+        supervisor: OwnedHandle,
+        orphaned: impl FnOnce() + Send + 'static,
+    ) -> io::Result<()> {
+        thread::Builder::new()
+            .name("lifeline".to_owned())
+            .spawn(move || {
+                // SAFETY: a process handle this thread owns.
+                while unsafe { WaitForSingleObject(supervisor.as_raw_handle(), INFINITE) }
+                    != WAIT_OBJECT_0
+                {}
+                orphaned();
+            })
+            .map(drop)
+    }
+
+    /// Locks this process's byte of the sandbox's lock file. The
+    /// supervisor checked it was free, and a probe of the whole file may
+    /// hold it for an instant.
+    pub(super) fn take_lock(path: &Path) -> io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if !enclo_sys::fs::lock_byte_within(&file, super::VM_BYTE, Duration::from_secs(5))? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another process holds the sandbox's lock",
+            ));
+        }
+        Ok(file)
+    }
+
+    unsafe extern "system" fn swallow(event: u32) -> i32 {
+        use windows_sys::Win32::System::Console::{
+            CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        };
+        // Handled, so the default handler, which ends the process, does not
+        // run. After the console closing, a logoff or a shutdown Windows
+        // ends the process once this returns, so it does not return: the
+        // guest gets the time until Windows's own deadline to power off,
+        // which the supervisor is asking it to.
+        if matches!(
+            event,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            thread::sleep(Duration::from_secs(30));
+        }
+        1
+    }
+
+    /// Makes this process deaf to Ctrl+C and Ctrl+Break, which are the
+    /// supervisor's to act on, as the stop signals are on Unix. A handler
+    /// and not `SetConsoleCtrlHandler(NULL, TRUE)`, which ignores Ctrl+C
+    /// only.
+    pub(super) fn ignore_ctrl_events() -> io::Result<()> {
+        // SAFETY: a handler that lives as long as the process.
+        if unsafe { SetConsoleCtrlHandler(Some(swallow), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Ends this process at once, as `_exit` does on Unix.
+    pub(super) fn exit_now(code: i32) -> ! {
+        // SAFETY: this process's pseudo-handle.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        unreachable!("TerminateProcess of this process returned")
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::Write;
     use std::os::fd::IntoRawFd;

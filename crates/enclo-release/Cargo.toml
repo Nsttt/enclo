@@ -19,4 +19,14 @@ anyhow.workspace = true
 ed25519-compact = { version = "2.6", default-features = false }
 # SHA-256 of each file, the hash `sha256sum` and `shasum -a 256` check too.
 sha2 = { version = "0.11", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }

@@ -10,7 +10,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use enclo_vmm::{Disk, Init, LogLevel, RootDisk, VmConfig, VsockPort};
+use enclo_vmm::{Console, Disk, Init, LogLevel, RootDisk, VmConfig, VsockPort};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
             })
             .into_iter()
             .collect(),
-        console_log: args[3].clone().into(),
+        console: Console::Path(args[3].clone().into()),
         log_level: match env::var("ENCLO_KRUN_LOG").as_deref() {
             Ok("debug") => LogLevel::Debug,
             Ok("info") => LogLevel::Info,

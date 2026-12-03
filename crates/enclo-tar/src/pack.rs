@@ -7,12 +7,26 @@
 //! its own copy of the data. FIFOs, sockets and devices are counted as
 //! skipped. Directories are read in sorted order, so the same tree gives the
 //! same archive.
+//!
+//! On Windows a reparse point, a symlink or a junction, is a link: the walk
+//! never enters one, and a file is opened with `FILE_FLAG_OPEN_REPARSE_POINT`
+//! so it is not read through. A volume mounted on a directory is a junction,
+//! so the walk stays on one filesystem whatever `one_filesystem` says. Names
+//! are stored with `/` between components, and a name that is not UTF-8 is
+//! skipped. Windows keeps no Unix mode, so every directory and file is
+//! stored with 0755, as Docker stores a build context sent from Windows: a
+//! script stays runnable, and nothing is writable by anyone but its owner.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::{Error, Writer};
@@ -55,9 +69,9 @@ pub fn pack<W: Write>(
             format!("{} is not a directory", root.display()),
         )));
     }
-    let device = top.dev();
+    let device = device_of(&top);
     let mut summary = PackSummary::default();
-    out.dir(b".", top.mode(), mtime_of(&top))?;
+    out.dir(b".", mode_of(&top), mtime_of(&top))?;
     summary.dirs += 1;
 
     // Directories still to read, as paths relative to the root. A stack of
@@ -88,11 +102,15 @@ pub fn pack<W: Write>(
             summary.ignored += 1;
             continue;
         }
-        let name = relative.as_os_str().as_bytes();
+        let Some(name) = name_of(&relative) else {
+            summary.skipped.push((relative, "its name is not UTF-8"));
+            continue;
+        };
+        let name = &name[..];
         if kind.is_dir() {
-            out.dir(name, meta.mode(), mtime_of(&meta))?;
+            out.dir(name, mode_of(&meta), mtime_of(&meta))?;
             summary.dirs += 1;
-            if one_filesystem && meta.dev() != device {
+            if one_filesystem && device_of(&meta) != device {
                 continue;
             }
             match children(root, &relative) {
@@ -104,7 +122,11 @@ pub fn pack<W: Write>(
         } else if kind.is_symlink() {
             match fs::read_link(&full) {
                 Ok(target) => {
-                    out.symlink(name, target.as_os_str().as_bytes(), mtime_of(&meta))?;
+                    let Some(target) = name_of(&target) else {
+                        summary.skipped.push((relative, "its target is not UTF-8"));
+                        continue;
+                    };
+                    out.symlink(name, &target, mtime_of(&meta))?;
                     summary.links += 1;
                 }
                 Err(_) => summary
@@ -129,7 +151,7 @@ pub fn pack<W: Write>(
                 continue;
             }
             let size = opened.len();
-            out.file(name, opened.mode(), mtime_of(&opened), size, &mut file)?;
+            out.file(name, mode_of(&opened), mtime_of(&opened), size, &mut file)?;
             summary.files += 1;
             summary.bytes += size;
         } else {
@@ -147,13 +169,31 @@ fn children(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
     let mut names: Vec<std::ffi::OsString> = fs::read_dir(root.join(relative))?
         .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
         .collect();
-    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
     Ok(names
         .into_iter()
         .map(|name| relative.join(OsStr::new(&name)))
         .collect())
 }
 
+/// A path as the archive names it: its bytes on Unix, and on Windows its
+/// UTF-8 with `/` between components, or `None` when it is not UTF-8.
+#[cfg(unix)]
+fn name_of(path: &Path) -> Option<Cow<'_, [u8]>> {
+    Some(Cow::Borrowed(path.as_os_str().as_bytes()))
+}
+
+#[cfg(windows)]
+fn name_of(path: &Path) -> Option<Cow<'_, [u8]>> {
+    let name = path.to_str()?;
+    Some(if name.contains('\\') {
+        Cow::Owned(name.replace('\\', "/").into_bytes())
+    } else {
+        Cow::Borrowed(name.as_bytes())
+    })
+}
+
+#[cfg(unix)]
 fn open_no_follow(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -161,15 +201,52 @@ fn open_no_follow(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Opens a reparse point as itself, which `pack` then sees is not a file.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> io::Result<File> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn mode_of(meta: &fs::Metadata) -> u32 {
+    meta.mode()
+}
+
+#[cfg(windows)]
+fn mode_of(_: &fs::Metadata) -> u32 {
+    0o755
+}
+
+#[cfg(unix)]
+fn device_of(meta: &fs::Metadata) -> u64 {
+    meta.dev()
+}
+
+/// The walk never leaves the volume on Windows, as the module says.
+#[cfg(windows)]
+fn device_of(_: &fs::Metadata) -> u64 {
+    0
+}
+
 fn mtime_of(meta: &fs::Metadata) -> u64 {
-    meta.mtime().max(0) as u64
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_secs())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::{Kind, Reader};
+    #[cfg(unix)]
     use std::io::{Cursor, Read};
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     pub(crate) fn temp(name: &str) -> PathBuf {
@@ -183,6 +260,7 @@ pub(crate) mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn names(bytes: &[u8]) -> Vec<(Kind, String, Vec<u8>)> {
         let mut reader = Reader::new(Cursor::new(bytes));
         let mut all = Vec::new();
@@ -202,6 +280,7 @@ pub(crate) mod tests {
         all
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tree_is_packed_in_order_and_a_link_is_never_followed() {
         let root = temp("pack");
@@ -250,6 +329,7 @@ pub(crate) mod tests {
         fs::remove_dir_all(&outside).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fifo_is_skipped_and_named() {
         let root = temp("pack-fifo");

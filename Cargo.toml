@@ -8,7 +8,7 @@ exclude = ["guest/out"]
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 publish = false
 
@@ -22,6 +22,7 @@ enclo-net = { path = "crates/enclo-net" }
 enclo-proto = { path = "crates/enclo-proto" }
 enclo-release = { path = "crates/enclo-release" }
 enclo-store = { path = "crates/enclo-store" }
+enclo-sys = { path = "crates/enclo-sys" }
 enclo-tar = { path = "crates/enclo-tar" }
 enclo-vmm = { path = "crates/enclo-vmm" }
 
@@ -36,6 +37,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "signal"] }
 utoipa = "5"
 socket2 = { version = "0.6", features = ["all"] }
+# Windows only: AF_UNIX sockets, which std has only on Unix, with the API
+# of std's, and the Win32 and NT calls std leaves out. The same windows-sys
+# as uds_windows takes, so there is one.
+uds_windows = "1.2"
+windows-sys = "0.61"
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "medium-ethernet",

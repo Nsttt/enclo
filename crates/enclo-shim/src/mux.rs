@@ -18,9 +18,9 @@
 //! reading it, every route is marked ended and its waiter wakes. Nothing
 //! more will come on this link.
 
+use enclo_sys::UnixStream;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
