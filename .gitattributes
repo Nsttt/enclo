@@ -1,3 +1,5 @@
-# The libkrun patch is applied with git apply on Windows, where a CRLF
-# checkout would stop its context lines matching the LF source.
-*.patch text eol=lf
+# Every text file is LF in every checkout, Windows included. CI on Windows
+# applies scripts/libkrun-windows-hangup.patch to the LF libkrun source with
+# git apply, and tests such as enclo-api's compare checked-in files byte for
+# byte with what the code makes; a CRLF checkout breaks both.
+* text=auto eol=lf
