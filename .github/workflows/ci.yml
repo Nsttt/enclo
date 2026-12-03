@@ -22,8 +22,9 @@
 #   gh workflow run ci --ref main -f ref=v0.3.0 -f release=linux
 #
 # Actions minutes on this account are paid for, so the workflow runs only
-# when someone starts it (`gh workflow run ci --ref <branch>`) and for a
-# release tag, and not on every push or pull request. Day to day, make test,
+# when someone starts it (`gh workflow run ci --ref <branch>`), when
+# release-please makes a release (release-please.yml starts it), and for a
+# release tag pushed by hand, and not on every push or pull request. Day to day, make test,
 # clippy and make e2e run on the developer's own machines.
 
 name: ci
