@@ -17,14 +17,13 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use enclo_ctl::Frame;
+use enclo_sys::fs::DirBuilderExt;
 use enclo_tar::{Entry, Kind, Policy, Reader, Unpacker};
 
 use crate::ctl::Conn;
@@ -358,15 +357,10 @@ fn write(
     // A tree written aside gets the mode of the directory it was, as the
     // unpacker gives any directory: owner-writable, no special bits.
     if is_tree && staged.is_some() {
-        fs::set_permissions(
-            &into,
-            fs::Permissions::from_mode((first.mode & 0o777) | 0o700),
-        )
-        .with_context(|| format!("setting the mode of {}", into.display()))?;
+        enclo_sys::fs::set_mode(&into, (first.mode & 0o777) | 0o700)
+            .with_context(|| format!("setting the mode of {}", into.display()))?;
     }
-    let fd: OwnedFd = fs::File::open(&into)
-        .with_context(|| format!("opening {}", into.display()))?
-        .into();
+    let fd = enclo_tar::open_dir(&into).with_context(|| format!("opening {}", into.display()))?;
     let mut unpacker = Unpacker::new(fd, Policy::default());
     let mut next: Option<Entry> = Some(first);
     while let Some(entry) = next {
@@ -385,7 +379,10 @@ fn write(
 /// holds. Checked by the unpacker as well.
 fn member_name(entry: &Entry) -> Result<PathBuf> {
     let name = std::str::from_utf8(&entry.path).unwrap_or("");
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+    // On Windows a `\\` would separate components too, and a `:` would name
+    // a stream of a file.
+    let windows_special = cfg!(windows) && name.contains(['\\', ':']);
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." || windows_special {
         return Err(coded(
             Code::UnsafePath,
             "the sandbox sent a file under a name that is not a single component",
@@ -411,8 +408,16 @@ fn tar_error(e: enclo_tar::Error, target: &Path) -> anyhow::Error {
     }
 }
 
+/// ENOSPC, or on Windows ERROR_DISK_FULL and ERROR_HANDLE_DISK_FULL.
+fn is_disk_full(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(libc::ENOSPC);
+    #[cfg(windows)]
+    return matches!(e.raw_os_error(), Some(112) | Some(39));
+}
+
 fn host_error(e: io::Error, target: &Path) -> anyhow::Error {
-    if e.raw_os_error() == Some(libc::ENOSPC) {
+    if is_disk_full(&e) {
         return coded(
             Code::InsufficientStorage,
             format!("the host volume that holds {} is full", target.display()),
@@ -439,13 +444,28 @@ fn stage(parent: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Whether this user made a staging directory. On Windows, where a
+/// directory has no uid, the home's ACL already keeps others out of it.
+fn owned_by_me(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid cannot fail.
+        meta.uid() == unsafe { libc::getuid() }
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        true
+    }
+}
+
 /// Removes staging directories in `parent` whose process is gone. One of a
 /// process that runs is a pull in progress.
 fn sweep(parent: &Path) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
-    let me = unsafe { libc::getuid() };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
@@ -457,13 +477,10 @@ fn sweep(parent: &Path) {
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if !meta.is_dir() || meta.uid() != me {
+        if !meta.is_dir() || !owned_by_me(&meta) {
             continue;
         }
-        // SAFETY: signal 0 only asks whether the process exists.
-        let alive = pid > 0
-            && (unsafe { libc::kill(pid, 0) } == 0
-                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+        let alive = pid > 0 && enclo_sys::process::alive(pid as u32);
         if !alive {
             let _ = fs::remove_dir_all(entry.path());
         }

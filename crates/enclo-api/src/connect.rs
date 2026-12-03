@@ -28,15 +28,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use enclo_sys::fs::{DirBuilderExt, OpenOptionsExt};
 
 use crate::client::Client;
 use crate::error::{Code, coded};
@@ -294,13 +292,12 @@ fn lock_start(run: &Path) -> Result<File> {
         .with_context(|| format!("opening {}", path.display()))?;
     let deadline = Instant::now() + START_WAIT + Duration::from_secs(5);
     loop {
-        // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(err).with_context(|| format!("locking {}", path.display()));
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("locking {}", path.display()));
+            }
         }
         if Instant::now() >= deadline {
             return Err(coded(
@@ -330,25 +327,13 @@ fn start(home: &Path, program: &Path, client: &Client) -> Result<()> {
         .arg("daemon")
         .arg("--home")
         .arg(home)
-        .env("ENCLO_HOME", home)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .env("ENCLO_HOME", home);
     for var in CLIENT_VARS {
         command.env_remove(var);
     }
-    // SAFETY: setsid is async-signal-safe and touches no memory. A daemon in
-    // a session of its own gets no signal meant for the client's terminal.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
+    // A daemon in a session of its own gets no signal meant for the
+    // client's terminal, and its output goes to the log.
+    let mut child = enclo_sys::process::spawn_detached(&mut command, log, None)
         .with_context(|| format!("starting {} daemon", program.display()))?;
     let deadline = Instant::now() + START_WAIT;
     let outcome = loop {
@@ -404,7 +389,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod system_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

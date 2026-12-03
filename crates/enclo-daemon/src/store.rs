@@ -23,9 +23,11 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
+
+use enclo_sys::fs::{NoFollow, OpenOptionsExt};
 use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -256,19 +258,12 @@ pub fn max_cpus() -> u8 {
 pub fn max_memory_mib() -> u32 {
     static MAX: OnceLock<u32> = OnceLock::new();
     *MAX.get_or_init(|| {
-        // SAFETY: sysconf takes no pointers.
-        let (pages, page) = unsafe {
-            (
-                libc::sysconf(libc::_SC_PHYS_PAGES),
-                libc::sysconf(libc::_SC_PAGESIZE),
-            )
-        };
-        if pages <= 0 || page <= 0 {
+        let Some(bytes) = enclo_sys::process::total_memory() else {
             // A machine that will not say. Eight times the default is more
             // than a harness needs and less than a mistake asks for.
             return DEFAULT_MEMORY_MIB * 8;
-        }
-        let mib = (pages as u64).saturating_mul(page as u64) / (1024 * 1024);
+        };
+        let mib = bytes / (1024 * 1024);
         u32::try_from(mib / 2)
             .unwrap_or(u32::MAX)
             .max(MIN_MEMORY_MIB)
@@ -440,12 +435,7 @@ fn staging_is_abandoned(rest: &str, path: &Path) -> bool {
         .and_then(|(_, pid)| pid.parse::<i32>().ok())
         .filter(|&pid| pid > 0);
     match maker {
-        Some(pid) => {
-            // SAFETY: signal 0 sends nothing. It only asks whether the
-            // process exists.
-            let refused = unsafe { libc::kill(pid, 0) } != 0;
-            refused && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        }
+        Some(pid) => !enclo_sys::process::alive(pid as u32),
         // No maker in the name. Old enough means nobody is still copying.
         None => fs::metadata(path)
             .and_then(|meta| meta.modified())
@@ -613,7 +603,12 @@ fn clone_running(home: &Home, id: &SandboxId, from: &Path, to: &Path) -> Result<
         };
         // What the VM process wrote is in the host's cache. The copy is of
         // the file, so the file is made whole first.
-        fs::File::open(from)
+        // Opened for writing: Windows flushes no file through a handle that
+        // may only read it.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(from)
             .and_then(|file| file.sync_all())
             .with_context(|| format!("syncing {}", from.display()))?;
         let copied = clone_disk(from, to);
@@ -649,6 +644,15 @@ fn unused_id(home: &Home) -> Result<SandboxId> {
 /// Copies a disk image, sharing its blocks with the original where the
 /// filesystem can: a clone on APFS, a reflink on Btrfs and XFS. Elsewhere it
 /// is a copy that keeps the holes of the sparse file.
+#[cfg(windows)]
+fn clone_disk(from: &Path, to: &Path) -> Result<()> {
+    enclo_sys::fs::copy_sparse(from, to)
+        .with_context(|| format!("copying {} to {}", from.display(), to.display()))
+}
+
+/// Copies a disk image, sharing its blocks with the original where the
+/// filesystem can. On Windows a copy that keeps the holes.
+#[cfg(unix)]
 fn clone_disk(from: &Path, to: &Path) -> Result<()> {
     // The same commands scripts/m0-exit-test.sh uses. macOS `cp -c` fails
     // on a filesystem without clones, so a plain copy is the second try.
@@ -666,7 +670,7 @@ fn clone_disk(from: &Path, to: &Path) -> Result<()> {
             .output()
             .context("running cp")?;
         if output.status.success() {
-            fs::set_permissions(to, fs::Permissions::from_mode(0o600))
+            enclo_sys::fs::set_mode(to, 0o600)
                 .with_context(|| format!("setting the mode of {}", to.display()))?;
             return Ok(());
         }
@@ -678,6 +682,26 @@ fn clone_disk(from: &Path, to: &Path) -> Result<()> {
         from.display(),
         to.display()
     )
+}
+
+/// Renames a directory. On Windows a directory cannot be renamed while a
+/// file in it is open, and the processes of a VM that just ended, or a
+/// scanner looking at what they wrote, can hold one for a moment longer,
+/// so a refusal is tried again for a few seconds.
+fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match fs::rename(from, to) {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Reads a sandbox's `meta.json` and holds it to what this machine can run.
@@ -790,7 +814,7 @@ pub fn names_lock(home: &Home) -> Result<Lock> {
         .write(true)
         .create(true)
         .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
+        .no_follow()
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
@@ -857,7 +881,9 @@ pub fn list(home: &Home) -> Result<Vec<Info>> {
         // The disk, and what the commands left on the host next to it:
         // their output, their logs and the end of the guest console.
         let disk = fs::metadata(paths.disk()).ok();
-        let disk_bytes = disk.as_ref().map_or(0, |m| m.blocks() * 512)
+        let disk_bytes = disk
+            .as_ref()
+            .map_or(0, |m| enclo_sys::fs::allocated(&paths.disk(), m))
             + files::allocated_bytes(&paths.run_dir())
             + files::allocated_bytes(&paths.execs());
         let view = vm::state(home, &id).unwrap_or(View::Stopped);
@@ -1024,7 +1050,8 @@ pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
     // A directory with no lock file is the wreck of a sandbox, left by a
     // removal that was interrupted or by hand. Nothing can be running on
     // it, since every VM starts by taking that lock.
-    let held = if !lock_path.exists() {
+    #[cfg_attr(unix, allow(unused_mut))]
+    let mut held = if !lock_path.exists() {
         None
     } else {
         Some(match take(lock::PATIENCE)? {
@@ -1093,7 +1120,21 @@ pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
     let trash = home
         .sandboxes()
         .join(format!("{TRASH_PREFIX}{id}-{}", std::process::id()));
-    fs::rename(paths.dir(), &trash).with_context(|| format!("removing sandbox {id}"))?;
+    // Windows renames no directory a file in it is open in, and the lock is
+    // one: there it goes first. Whoever takes it in the instant before the
+    // rename makes the rename fail, which is told as a conflict to retry.
+    #[cfg(windows)]
+    drop(held.take());
+    match rename_dir(paths.dir(), &trash) {
+        Ok(()) => {}
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(coded_retry(
+                Code::Conflict,
+                format!("sandbox {id} is in use, so it was not removed. Try again in a moment"),
+            ));
+        }
+        Err(e) => return Err(e).with_context(|| format!("removing sandbox {id}")),
+    }
     drop(held);
     if let Err(err) = fs::remove_dir_all(&trash) {
         // Another enclo sweeping up at the same moment may have deleted part
@@ -1113,6 +1154,8 @@ pub fn remove(home: &Home, id: &SandboxId, force: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::testing::{Answer, Script, StandIn, TempDir};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     /// A home with a dist whose template is a small file. Nothing here boots
@@ -1134,6 +1177,7 @@ mod tests {
         SandboxId::parse(&create(home, dist, &options).unwrap().id).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_sandbox_has_the_layout_and_the_defaults() {
         let (_tmp, home, dist) = fixture("store-create");
@@ -1813,6 +1857,8 @@ mod tests {
         remove(&home, &id, false).unwrap();
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn what_a_killed_create_or_remove_left_behind_is_swept_up() {
         let (_tmp, home, dist) = fixture("store-sweep");

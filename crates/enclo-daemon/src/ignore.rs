@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// The largest ignore file read. A larger one is left unread.
@@ -109,7 +108,7 @@ impl Pattern {
         };
         let parts: Vec<&[u8]> = below
             .components()
-            .map(|c| c.as_os_str().as_bytes())
+            .map(|c| c.as_os_str().as_encoded_bytes())
             .collect();
         if parts.is_empty() {
             return false;

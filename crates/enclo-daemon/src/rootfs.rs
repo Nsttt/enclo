@@ -118,16 +118,15 @@ pub fn ensure(dist: &Dist, wait: Option<Duration>) -> Result<()> {
             image: failed,
             error,
         } = &*current
+            && *failed == image
         {
-            if *failed == image {
-                let error = error.clone();
-                // The next call tries again.
-                *current = State::Idle;
-                return Err(coded(
-                    Code::Unavailable,
-                    format!("downloading enclo's sandbox image failed: {error}"),
-                ));
-            }
+            let error = error.clone();
+            // The next call tries again.
+            *current = State::Idle;
+            return Err(coded(
+                Code::Unavailable,
+                format!("downloading enclo's sandbox image failed: {error}"),
+            ));
         }
     }
     let (done, total) = match &*current {
@@ -185,10 +184,9 @@ fn start(pin_path: PathBuf, image: PathBuf) -> Result<()> {
                     done: d,
                     total: t,
                 } = &mut *state()
+                    && *running == image
                 {
-                    if *running == image {
-                        (*d, *t) = (done, total);
-                    }
+                    (*d, *t) = (done, total);
                 }
                 CHANGED.notify_all();
             });

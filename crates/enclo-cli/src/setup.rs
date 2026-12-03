@@ -30,6 +30,8 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(test)]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -606,14 +608,44 @@ fn carried_sizes(values: [Option<&OsStr>; 3]) -> Result<Vec<(String, String)>> {
 }
 
 /// Finds an executable file called `program` in the directories of `path`.
+/// On Windows the name may also end in any extension `PATHEXT` lists, as
+/// npm's `claude.cmd` does, and the first match in a directory wins.
 fn find_on_path(program: &str, path: &OsStr) -> Option<PathBuf> {
+    let names = program_names(program);
     env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(program))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| {
-            fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            fs::metadata(candidate).is_ok_and(|meta| meta.is_file() && is_executable(&meta))
         })
+}
+
+/// The file names `program` may have: itself on Unix, and on Windows itself
+/// with each extension of `PATHEXT` after it, `.COM;.EXE;.BAT;.CMD` when
+/// that is not set.
+fn program_names(program: &str) -> Vec<String> {
+    if cfg!(unix) {
+        return vec![program.to_owned()];
+    }
+    let extensions = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    extensions
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| format!("{program}{}", extension.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Whether a file may be run: an execute bit on Unix. On Windows whatever
+/// is a file counts, and the name the caller looks for carries the
+/// extension.
+fn is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+    #[cfg(windows)]
+    return {
+        let _ = meta;
+        true
+    };
 }
 
 /// Runs a harness command to its end and collects what it printed. A command
@@ -1023,6 +1055,8 @@ mod tests {
         }
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn only_what_differs_from_the_default_is_carried() {
         let os = |text: &'static str| Some(OsStr::new(text));
@@ -1289,6 +1323,25 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_program_is_found_by_its_extension() {
+        let tmp = TempDir::new("setup-pathext");
+        fs::write(tmp.path().join("claude.cmd"), b"@echo off\r\n").unwrap();
+        fs::write(tmp.path().join("codex"), b"no extension, not run").unwrap();
+        let path = env::join_paths([tmp.path()]).unwrap();
+        let found = find_on_path("claude", &path).unwrap();
+        assert!(
+            found
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with("claude.cmd"),
+            "{found:?}"
+        );
+        assert_eq!(find_on_path("codex", &path), None);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_program_is_found_on_path_only_if_it_can_be_run() {
         let tmp = TempDir::new("setup-path");
@@ -1309,6 +1362,8 @@ mod tests {
         assert_eq!(find_on_path("claude", OsStr::new("")), None);
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn a_harness_command_is_run_without_a_shell_and_its_output_collected() {
         let sh = Path::new("/bin/sh");
@@ -1353,6 +1408,8 @@ mod tests {
         );
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn a_harness_command_that_hangs_is_stopped() {
         let started = Instant::now();

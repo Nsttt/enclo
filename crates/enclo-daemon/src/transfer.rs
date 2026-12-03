@@ -394,6 +394,8 @@ mod tests {
         );
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn the_scripts_measure_without_reading_and_cut_paths_without_losing_bytes() {
         // Reading a file to learn its size is what made 16 bytes of a

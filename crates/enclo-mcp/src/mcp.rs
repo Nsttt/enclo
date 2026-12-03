@@ -50,7 +50,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, Write};
-use std::os::fd::FromRawFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -774,7 +773,9 @@ fn serve_lines<B: Backend + 'static>(
 
 /// Takes the process's stdout for the protocol and points descriptor 1 at
 /// stderr, so anything else that writes to "stdout" cannot reach the client.
+#[cfg(unix)]
 fn private_stdout() -> io::Result<File> {
+    use std::os::fd::FromRawFd;
     // SAFETY: both calls only touch the descriptor table. The new
     // descriptor is checked before it is wrapped, and nothing else owns it.
     // It is close-on-exec, so the supervisors this server starts, which
@@ -789,6 +790,41 @@ fn private_stdout() -> io::Result<File> {
         libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO);
         Ok(File::from_raw_fd(own))
     }
+}
+
+/// Takes the process's stdout handle for the protocol, as a copy no child
+/// inherits, and makes stderr's handle the process's stdout, so anything
+/// else that writes to "stdout" cannot reach the client.
+#[cfg(windows)]
+fn private_stdout() -> io::Result<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Console::{STD_OUTPUT_HANDLE, SetStdHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let stdout = io::stdout().as_raw_handle();
+    let mut own = std::ptr::null_mut();
+    // SAFETY: valid handles, and a place for the copy, which is not
+    // inheritable.
+    let done = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            stdout,
+            GetCurrentProcess(),
+            &mut own,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if done == 0 || own.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // If stderr is not there, stdout stays as it was. Nothing in enclo
+    // writes to it, so that is a guard lost, not a bug.
+    // SAFETY: a handle the process has, made its stdout.
+    unsafe { SetStdHandle(STD_OUTPUT_HANDLE, io::stderr().as_raw_handle()) };
+    // SAFETY: DuplicateHandle made it, and nothing else owns it.
+    Ok(unsafe { File::from_raw_handle(own) })
 }
 
 /// `enclo mcp`: serves the harness on the other end of stdin and stdout
@@ -812,8 +848,7 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // SAFETY: isatty only looks at the descriptor.
-    if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+    if std::io::IsTerminal::is_terminal(&io::stdin()) {
         eprintln!(
             "enclo mcp: waiting for JSON-RPC on stdin. This server is started by an agent \
              harness: `enclo setup` registers it, and `enclo mcp --help` says more."
@@ -840,8 +875,8 @@ pub fn run(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use enclo_sys::UnixStream;
     use std::io::{BufReader, Cursor};
-    use std::os::unix::net::UnixStream;
     use std::sync::Condvar;
     use std::time::Instant;
 

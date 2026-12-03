@@ -1548,7 +1548,7 @@ fn dial_stdio() -> Result<u8> {
     let home = Home::from_env()?;
     let program = std::env::current_exe().context("finding this program, to start the daemon")?;
     let client = enclo_api::connect::this_machine(home.root(), &program)?;
-    let stream = std::os::unix::net::UnixStream::connect(client.socket())
+    let stream = enclo_sys::UnixStream::connect(client.socket())
         .with_context(|| format!("connecting to {}", client.socket().display()))?;
     enclo_api::transport::pump(stream)?;
     Ok(0)
@@ -1704,10 +1704,27 @@ fn counted(files: u64, dirs: u64, links: u64, bytes: u64) -> String {
 /// Which signal it was, for the exit status.
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
     // Storing to an atomic is all a signal handler may safely do here.
     SIGNAL.store(signal, Ordering::Relaxed);
     INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Ctrl+C, Ctrl+Break and the console closing, on Windows, which count as
+/// SIGINT, SIGTERM and SIGHUP do on Unix.
+#[cfg(windows)]
+unsafe extern "system" fn on_ctrl(event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
+    let signal = match event {
+        CTRL_C_EVENT => 2,
+        CTRL_BREAK_EVENT => 15,
+        CTRL_CLOSE_EVENT => 1,
+        _ => return 0,
+    };
+    SIGNAL.store(signal, Ordering::Relaxed);
+    INTERRUPTED.store(true, Ordering::Relaxed);
+    1
 }
 
 /// Makes Ctrl-C, a hangup and a polite kill end the command in the sandbox
@@ -1717,6 +1734,14 @@ extern "C" fn on_signal(signal: libc::c_int) {
 /// A signal that was already being ignored stays ignored. That is how
 /// `nohup` asks a program to survive a hangup, and how a shell script keeps
 /// Ctrl-C away from its background jobs.
+#[cfg(windows)]
+fn catch_signals() {
+    // SAFETY: a handler that lives as long as the process and only stores
+    // to atomics.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+}
+
+#[cfg(unix)]
 fn catch_signals() {
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {

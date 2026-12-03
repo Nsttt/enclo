@@ -22,6 +22,11 @@ pub mod openapi;
 pub mod query;
 pub mod transport;
 pub mod types;
+#[cfg(unix)]
+pub mod unix;
+/// The same functions on Windows, by the full path. See that file.
+#[cfg(windows)]
+#[path = "unix_windows.rs"]
 pub mod unix;
 
 /// The version of the API's paths.

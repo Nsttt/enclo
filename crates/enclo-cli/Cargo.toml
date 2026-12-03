@@ -23,9 +23,18 @@ enclo-daemon.workspace = true
 enclo-mcp.workspace = true
 enclo-net.workspace = true
 enclo-release.workspace = true
-libc.workspace = true
+enclo-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+] }
 
 [dev-dependencies]
 enclo-daemon = { workspace = true, features = ["testing"] }

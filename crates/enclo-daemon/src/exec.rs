@@ -528,16 +528,16 @@ pub fn wait(
             let reply_by = deadline.map_or(Instant::now() + REPLY_WAIT, |deadline| {
                 deadline.min(Instant::now() + REPLY_WAIT)
             });
-            if let Ok(reply) = conn.request(&request, reply_by) {
-                if let Ok(WaitReply { running: true }) = enclo_ctl::parse_reply(reply) {
-                    blocked = true;
-                    match conn.next_event(deadline) {
-                        Ok(Some(Event::Exit { result })) => return Ok(Some(result)),
-                        Ok(None) => return Ok(None),
-                        // The supervisor went away under the wait. The
-                        // next look says how the exec ended.
-                        Err(_) => {}
-                    }
+            if let Ok(reply) = conn.request(&request, reply_by)
+                && let Ok(WaitReply { running: true }) = enclo_ctl::parse_reply(reply)
+            {
+                blocked = true;
+                match conn.next_event(deadline) {
+                    Ok(Some(Event::Exit { result })) => return Ok(Some(result)),
+                    Ok(None) => return Ok(None),
+                    // The supervisor went away under the wait. The
+                    // next look says how the exec ended.
+                    Err(_) => {}
                 }
             }
         }
@@ -722,7 +722,7 @@ pub fn kill(home: &Home, id: &SandboxId, exec: Option<u64>) -> Result<Vec<u64>> 
 pub fn kill_reply(home: &Home, id: &SandboxId, exec: Option<u64>) -> Result<KillReply> {
     let request = CtlRequest::Kill(KillRequest {
         exec,
-        signal: libc::SIGTERM,
+        signal: enclo_ctl::signal::TERM,
         grace_ms: 5000,
     });
     // SIGTERM, five seconds, SIGKILL, and at most five more.

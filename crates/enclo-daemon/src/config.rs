@@ -20,6 +20,7 @@
 //! mends a file that no longer loads.
 
 use std::env;
+#[cfg(test)]
 use std::fs;
 
 use anyhow::{Context, Result};
@@ -345,7 +346,7 @@ fn save_raw(home: &Home, raw: Map<String, Value>) -> Result<()> {
     files::write_atomic(&path, format!("{text}\n").as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     // write_atomic leaves the mode to the umask: the file is the user's own.
-    let _ = fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    let _ = enclo_sys::fs::set_mode(&path, 0o600);
     Ok(())
 }
 
@@ -451,10 +452,9 @@ mod tests {
         assert!(text.contains("\"memory\": \"1024MiB\""), "{text}");
         assert!(text.contains("\"idle_timeout\": \"1h\""), "{text}");
         assert_eq!(get(&config, PRUNE).unwrap().as_deref(), Some("7d"));
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &fs::metadata(home.config_file()).unwrap().permissions(),
-        );
-        assert_eq!(mode & 0o777, 0o600);
+        if let Some(mode) = enclo_sys::fs::mode_of(&home.config_file()) {
+            assert_eq!(mode & 0o777, 0o600);
+        }
         for key in KEYS {
             unset(&home, key).unwrap();
         }
