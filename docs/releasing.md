@@ -2,7 +2,9 @@
 
 A release is one tarball per platform, built by `scripts/release.sh` and
 signed with the release key: macOS arm64, and Linux x86-64, which `enclo
-deploy` installs on a server and a person can install by hand.
+deploy` installs on a server and a person can install by hand. Windows
+x86-64 gets a zip, built by `scripts/release-windows.ps1` from Windows
+binaries and the Linux release's guest images.
 
 ## What a release holds
 
@@ -84,19 +86,35 @@ glibc. That machine needs `cargo-zigbuild`, `zig`, `patchelf`, and
 
 ## Making a release
 
-1. Set the version in `Cargo.toml`, run `cargo check` so `Cargo.lock`
-   follows, and commit.
-2. Tag the commit `v<version>` and push the tag. The `ci` workflow's
-   `release-macos` and `release-linux` jobs build the two tarballs, sign
-   their manifests with the release key, unpack them, check the shim
-   (on macOS its signature and entitlement, on Linux that it loads the
-   bundled libkrun), and upload them with their root image parts as the
-   `enclo-darwin-arm64` and `enclo-linux-x86_64` artifacts.
+Releases are cut by [release-please](https://github.com/googleapis/release-please),
+from the Conventional Commits on `main`. Its workflow,
+`.github/workflows/release-please.yml`, runs on every push to `main`.
+
+1. It keeps one pull request open, `chore(main): release <version>`, with
+   the next version in `Cargo.toml` and `version.txt`, and the new entries
+   of `CHANGELOG.md`. The workflow's `lockfile` job then runs `cargo update
+   --workspace` on its branch and pushes `Cargo.lock`, since CI builds with
+   `--locked`. A `feat` raises the minor version, a
+   `fix` the patch, and while the version is below 1.0 a breaking change
+   raises the minor too. `release-please-config.json` says which files it
+   edits, and `.release-please-manifest.json` holds the last version.
+2. Merging that pull request tags the commit `v<version>`, makes its
+   GitHub release with the changelog's entries as notes, and starts the
+   `ci` workflow with that tag as the ref to build. A tag made by the
+   workflow's token starts no workflow by its push, so it is started by
+   hand, which a token may do. The `ci` workflow's `release-macos`,
+   `release-linux` and `release-windows` jobs build the two tarballs and
+   the Windows zip, sign their manifests with the release key, unpack
+   them, check the shim (on macOS its signature and entitlement, on Linux
+   that it loads the bundled libkrun), and upload them with their root
+   image parts as the `enclo-darwin-arm64`, `enclo-linux-x86_64` and
+   `enclo-windows-x86_64` artifacts.
 3. Download the artifacts and boot each one: unpack it, set `ENCLO_HOME`
    to an empty directory, and run `bin/enclo doctor` and a command with
    `bin/enclo run`. The macOS one on a Mac, where the confinement line
    says the bundled libkrun ran; the Linux one on a Linux x86-64 machine
-   with KVM, such as `enclo-dev`. Every line is `ok`. CI cannot boot a
+   with KVM, such as `enclo-dev`; the Windows one on Windows x86-64 with
+   the Windows Hypervisor Platform. Every line is `ok`. CI cannot boot a
    sandbox, so this step is the one that does. The pin names URLs that
    step 4 publishes, so put the image where a download would, first:
 
@@ -110,12 +128,16 @@ glibc. That machine needs `cargo-zigbuild`, `zig`, `patchelf`, and
    Then, once step 4 is done, `enclo image pull default` with another
    empty `ENCLO_HOME` checks the download itself.
 4. Publish them: a release `v<version>` on `Nsttt/homebrew-enclo` with both
-   tarballs and every root image part attached, since `enclo deploy`
-   downloads the Linux tarball from there and every install downloads its
-   image from there, and the cask's `version` and `sha256` changed to match the macOS
-   one, which `scripts/release.sh` prints. The cask template is
-   `packaging/homebrew/enclo.rb`. The same files, with a `SHA256SUMS`, go
-   on the `v<version>` release of `Nsttt/enclo`.
+   tarballs, the zip and every root image part attached, since `enclo
+   deploy` downloads the Linux tarball from there and every install
+   downloads its image from there, and the cask's `version` and `sha256`
+   changed to match the macOS one, which `scripts/release.sh` prints. The
+   cask template is `packaging/homebrew/enclo.rb`. The same files, with a
+   `SHA256SUMS`, go on the `v<version>` release of `Nsttt/enclo`, which
+   release-please made with the notes.
+
+Pushing a `v<version>` tag by hand still builds the releases, as before
+release-please.
 
 To build a release for a tag again, or for a tag made before a release
 job existed, start the workflow by hand from `main` and name the tag. The
