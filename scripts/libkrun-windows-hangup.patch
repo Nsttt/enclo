@@ -1,0 +1,95 @@
+libkrun's Windows poller asks Winsock for FD_CLOSE only when the caller asked
+for a hangup, where epoll reports one whatever was asked for. The vsock
+proxies ask only to read, so on Windows the guest never heard that the host
+end of its agent socket had closed: a supervisor that died left its guest
+running until the VM process gave up on it. With this, a reset reaches them as
+a hangup and an orderly close as the end of the stream, as on Linux.
+
+scripts/build-vmm.ps1 applies it to the pinned source. Not yet upstream.
+
+--- a/src/utils/src/windows/epoll.rs
++++ b/src/utils/src/windows/epoll.rs
+@@ -33,6 +33,7 @@
+ use std::time::{Duration, Instant};
+ use windows_sys::Win32::Networking::WinSock::FD_ACCEPT;
+ use windows_sys::Win32::Networking::WinSock::FD_CLOSE;
++use windows_sys::Win32::Networking::WinSock::FD_CLOSE_BIT;
+ use windows_sys::Win32::Networking::WinSock::FD_CONNECT;
+ use windows_sys::Win32::Networking::WinSock::FD_CONNECT_BIT;
+ use windows_sys::Win32::Networking::WinSock::FD_READ;
+@@ -264,7 +265,9 @@
+     if events.contains(EventSet::CONNECT) {
+         net_events |= FD_CONNECT;
+     }
+-    if events.intersects(EventSet::HANG_UP | EventSet::READ_HANG_UP) {
++    // epoll reports a hangup whatever was asked for, and callers that ask
++    // only for IN rely on it. Winsock reports FD_CLOSE only when asked.
++    if !events.is_empty() {
+         net_events |= FD_CLOSE;
+     }
+     net_events as i32
+@@ -285,10 +288,20 @@
+         actual |= EventSet::CONNECT;
+     }
+     if net_ev.lNetworkEvents & FD_CLOSE as i32 != 0 {
+-        actual |= EventSet::HANG_UP | EventSet::READ_HANG_UP;
++        if interests.intersects(EventSet::HANG_UP | EventSet::READ_HANG_UP) {
++            actual |= EventSet::HANG_UP | EventSet::READ_HANG_UP;
++        } else if net_ev.iErrorCode[FD_CLOSE_BIT as usize] != 0 {
++            // A reset: the peer is gone, as EPOLLHUP says.
++            actual |= EventSet::HANG_UP;
++        } else {
++            // An orderly close, which epoll shows as the end of the stream
++            // to a caller that asked only to read.
++            actual |= EventSet::IN;
++        }
+     }
+ 
+-    let ready = actual & interests;
++    // A hangup is reported whatever was asked for, as epoll does.
++    let ready = actual & (interests | EventSet::HANG_UP);
+     if ready.is_empty() {
+         return None;
+     }
+@@ -709,9 +722,39 @@
+     }
+ 
+     #[test]
++    fn a_close_reaches_a_caller_that_asked_only_to_read() {
++        use windows_sys::Win32::Networking::WinSock::WSAECONNRESET;
++        assert_eq!(calculate_net_events(EventSet::empty()), 0);
++        let mut net = WSANETWORKEVENTS {
++            lNetworkEvents: FD_CLOSE as i32,
++            ..Default::default()
++        };
++        // An orderly close reads as the end of the stream.
++        let ready = parse_net_events(&net, EventSet::IN, 7).unwrap();
++        assert_eq!(ready.event_set(), EventSet::IN);
++        // A reset is a hangup, asked for or not.
++        net.iErrorCode[FD_CLOSE_BIT as usize] = WSAECONNRESET;
++        let ready = parse_net_events(&net, EventSet::IN, 7).unwrap();
++        assert_eq!(ready.event_set(), EventSet::HANG_UP);
++        // A caller that asked for hangups sees both, as before.
++        let asked = EventSet::IN | EventSet::HANG_UP | EventSet::READ_HANG_UP;
++        let ready = parse_net_events(&net, asked, 7).unwrap();
++        assert_eq!(
++            ready.event_set(),
++            EventSet::HANG_UP | EventSet::READ_HANG_UP
++        );
++    }
++
++    #[test]
+     fn connect_completion_preserves_its_result_separately_from_write_readiness() {
+-        assert_eq!(calculate_net_events(EventSet::CONNECT), FD_CONNECT as i32);
+-        assert_eq!(calculate_net_events(EventSet::OUT), FD_WRITE as i32);
++        assert_eq!(
++            calculate_net_events(EventSet::CONNECT),
++            (FD_CONNECT | FD_CLOSE) as i32
++        );
++        assert_eq!(
++            calculate_net_events(EventSet::OUT),
++            (FD_WRITE | FD_CLOSE) as i32
++        );
+ 
+         let mut net = WSANETWORKEVENTS {
+             lNetworkEvents: FD_WRITE as i32,

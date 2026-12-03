@@ -15,15 +15,13 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use enclo_ctl::Reason;
+use enclo_sys::fs::RawFile;
 
 use crate::jobs::{Jobs, Phase};
 
@@ -37,11 +35,19 @@ const CLOCK_DRIFT: Duration = Duration::from_secs(2);
 pub const LOG_MAX: u64 = 1 << 20;
 pub const LOG_KEEP: u64 = 64 * 1024;
 
+/// The lock's descriptor or handle, which the `timer` thread only looks at.
+#[derive(Clone, Copy)]
+struct Raw(RawFile);
+
+// SAFETY: a handle is a number any thread may use, and the supervisor keeps
+// the lock open for its whole life.
+unsafe impl Send for Raw {}
+
 pub struct Timer {
     jobs: Arc<Jobs>,
     /// The sandbox's lock, whose link count drops to zero when the sandbox
     /// directory is removed.
-    lock_fd: Option<RawFd>,
+    lock_fd: Option<Raw>,
     /// `shim.log`, when this process's stderr is that file.
     log: Option<PathBuf>,
     last: Option<(Instant, SystemTime)>,
@@ -49,10 +55,10 @@ pub struct Timer {
 }
 
 impl Timer {
-    pub fn new(jobs: Arc<Jobs>, lock_fd: Option<RawFd>, log: Option<PathBuf>) -> Timer {
+    pub fn new(jobs: Arc<Jobs>, lock_fd: Option<RawFile>, log: Option<PathBuf>) -> Timer {
         Timer {
             jobs,
-            lock_fd,
+            lock_fd: lock_fd.map(Raw),
             log,
             last: None,
             ticks: 0,
@@ -93,15 +99,15 @@ impl Timer {
             }
         }
 
-        if self.ticks % 5 == 0
-            && let Some(fd) = self.lock_fd
+        if self.ticks.is_multiple_of(5)
+            && let Some(Raw(fd)) = self.lock_fd
             && removed(fd)
         {
             say!("enclo-shim: the sandbox was removed, so the VM is ended at once");
             self.jobs.request_shutdown(Reason::Removed, 0);
         }
 
-        if self.ticks % 10 == 0
+        if self.ticks.is_multiple_of(10)
             && let Ok(free) = self.jobs.free_bytes()
             && free < self.jobs.config.min_free_bytes / 2
         {
@@ -114,7 +120,7 @@ impl Timer {
         }
 
         if let Some(log) = &self.log {
-            let _ = cap_log(libc::STDERR_FILENO, log, LOG_MAX, LOG_KEEP);
+            let _ = cap_log(enclo_sys::fs::stderr_raw(), log, LOG_MAX, LOG_KEEP);
         }
     }
 }
@@ -134,12 +140,9 @@ pub fn start(mut timer: Timer, tick: Duration) -> io::Result<thread::JoinHandle<
 }
 
 /// Whether the file open as `fd` has no name left.
-pub fn removed(fd: RawFd) -> bool {
-    // SAFETY: `stat` is a plain C struct that fstat fills in, and all-zero
-    // bytes are a valid value of it.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat writes to the struct it is given and keeps no pointer.
-    unsafe { libc::fstat(fd, &mut stat) == 0 && stat.st_nlink == 0 }
+pub fn removed(fd: RawFile) -> bool {
+    // SAFETY: the supervisor holds the lock open for its whole life.
+    enclo_sys::fs::removed(&*unsafe { enclo_sys::fs::borrow(fd) })
 }
 
 /// Cuts the log open as `fd` back to its last `keep` bytes once it is over
@@ -149,13 +152,12 @@ pub fn removed(fd: RawFd) -> bool {
 /// happens to be this process's stderr. The supervisor and the VM process
 /// both append to the log through the one open file, so the cut is seen by
 /// both, and what either writes next lands at the new end.
-pub fn cap_log(fd: RawFd, path: &std::path::Path, max: u64, keep: u64) -> io::Result<bool> {
+pub fn cap_log(fd: RawFile, path: &std::path::Path, max: u64, keep: u64) -> io::Result<bool> {
     // SAFETY: the descriptor is borrowed for the length of this call and
-    // never closed here: ManuallyDrop keeps the File from closing it.
-    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    // never closed here.
+    let file = unsafe { enclo_sys::fs::borrow(fd) };
     let ours = file.metadata()?;
-    let named = std::fs::metadata(path)?;
-    if !ours.is_file() || (ours.dev(), ours.ino()) != (named.dev(), named.ino()) {
+    if !ours.is_file() || !enclo_sys::fs::same_file(&file, &File::open(path)?)? {
         return Ok(false);
     }
     if ours.len() <= max {
@@ -165,9 +167,26 @@ pub fn cap_log(fd: RawFd, path: &std::path::Path, max: u64, keep: u64) -> io::Re
     let mut reader = File::open(path)?;
     reader.seek(SeekFrom::Start(ours.len().saturating_sub(keep)))?;
     reader.take(keep).read_to_end(&mut tail)?;
-    // SAFETY: ftruncate on a descriptor that stays open, with no pointers.
-    if unsafe { libc::ftruncate(file.as_raw_fd(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
+    // Cut through the descriptor that was checked, never through the path,
+    // which something that got out of the VM could have made a link to
+    // another file since.
+    #[cfg(unix)]
+    file.set_len(0)?;
+    // On Windows a handle that may only append cannot change a file's
+    // length, so the cut is through a handle of its own, which is checked
+    // in turn and opens no link. What `fd` writes next goes to the new end
+    // all the same.
+    #[cfg(windows)]
+    {
+        use enclo_sys::fs::NoFollow;
+        let cut = std::fs::OpenOptions::new()
+            .write(true)
+            .no_follow()
+            .open(path)?;
+        if !enclo_sys::fs::same_file(&cut, &file)? {
+            return Ok(false);
+        }
+        cut.set_len(0)?;
     }
     (&*file).write_all(&tail)?;
     Ok(true)
@@ -176,7 +195,6 @@ pub fn cap_log(fd: RawFd, path: &std::path::Path, max: u64, keep: u64) -> io::Re
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::fd::IntoRawFd;
 
     use super::*;
     use crate::jobs::tests::{AgentOptions, bench, bench_with};
@@ -231,8 +249,12 @@ mod tests {
         let bench = bench("timer-removed", AgentOptions::default(), true);
         let path = bench.dir.join("lock");
         fs::write(&path, b"").unwrap();
-        let fd = File::open(&path).unwrap().into_raw_fd();
-        let mut timer = Timer::new(Arc::clone(&bench.jobs), Some(fd), None);
+        let lock = File::open(&path).unwrap();
+        let mut timer = Timer::new(
+            Arc::clone(&bench.jobs),
+            Some(enclo_sys::fs::raw(&lock)),
+            None,
+        );
         let (mono, wall) = (Instant::now(), SystemTime::now());
         for tick in 0..5 {
             timer.tick(mono + TICK * tick, wall + TICK * tick);
@@ -244,8 +266,7 @@ mod tests {
         }
         let end = bench.jobs.end().unwrap();
         assert_eq!((end.reason, end.grace_ms), (Reason::Removed, 0));
-        // SAFETY: the descriptor was opened above and is closed once.
-        unsafe { libc::close(fd) };
+        drop(lock);
     }
 
     #[test]
@@ -278,7 +299,7 @@ mod tests {
         }
         fs::write(&path, &content).unwrap();
         let file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        let fd = file.as_raw_fd();
+        let fd = enclo_sys::fs::raw(&file);
         // Under the limit: nothing happens.
         assert!(!cap_log(fd, &path, 1 << 20, 100).unwrap());
         assert!(cap_log(fd, &path, 1000, 100).unwrap());

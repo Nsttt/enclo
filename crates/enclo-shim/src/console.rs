@@ -9,21 +9,35 @@
 //! The console is read by people, and only its end is: it is where a guest
 //! that failed to boot explains itself. Nothing else depends on it.
 //!
+//! Windows has no named pipe a path opens the way Unix's does, and a pipe
+//! whose reader died would stop the guest's console there too. So on
+//! Windows the VM process captures the console itself: [`capture_in_vm`]
+//! gives libkrun the write end of an anonymous pipe and keeps the end of
+//! what comes out of it in `console.log`, and the supervisor's [`capture`]
+//! only waits a moment in [`Capture::settle`]. The console then flows for
+//! exactly as long as the VM runs, whether the supervisor lives or not.
+//!
 //! What this file leaves out: guest input. The console has none.
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(unix, test))]
+use std::time::Instant;
 
 use anyhow::{Context, Result};
+use enclo_sys::fs::OpenOptionsExt;
 
 /// How much of the console survives a rotation: more than a failure report
 /// ever reads.
@@ -83,6 +97,7 @@ impl Log {
 }
 
 /// The running capture of one VM's console.
+#[cfg(unix)]
 pub struct Capture {
     /// The read end of the pipe, owned by the draining thread.
     reader: RawFd,
@@ -94,6 +109,7 @@ pub struct Capture {
 /// Makes `pipe` a named pipe for libkrun to write the console to and starts
 /// the thread that keeps the end of it in `log`. Both paths are created with
 /// the owner as their only reader, since a console can show secrets.
+#[cfg(unix)]
 pub fn capture(pipe: &Path, log: &Path) -> Result<Capture> {
     match std::fs::remove_file(pipe) {
         Ok(()) => {}
@@ -131,13 +147,7 @@ pub fn capture(pipe: &Path, log: &Path) -> Result<Capture> {
         }
     }
 
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(log)
-        .with_context(|| format!("creating {}", log.display()))?;
+    let file = create_log(log)?;
 
     let writing = Arc::new(Mutex::new(()));
     let capture = Capture {
@@ -167,6 +177,79 @@ pub fn capture(pipe: &Path, log: &Path) -> Result<Capture> {
     Ok(capture)
 }
 
+fn create_log(log: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(log)
+        .with_context(|| format!("creating {}", log.display()))
+}
+
+/// The supervisor's side of the console on Windows, where the VM process
+/// captures it: see the module's comment.
+#[cfg(windows)]
+pub struct Capture;
+
+/// Nothing to set up on Windows, where the VM process captures the console.
+#[cfg(windows)]
+pub fn capture(_pipe: &Path, _log: &Path) -> Result<Capture> {
+    Ok(Capture)
+}
+
+#[cfg(windows)]
+impl Capture {
+    /// Waits a moment for the VM process to put what the guest wrote last
+    /// into the log. That process is the one that reads the pipe, so a
+    /// moment is all the supervisor can give it.
+    pub fn settle(&self) {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Makes the pipe for libkrun to write the guest's console to, in the VM
+/// process, and starts the thread that keeps the end of it in `log`.
+/// Returns the pipe's write end, for libkrun.
+#[cfg(windows)]
+pub fn capture_in_vm(log: &Path) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+
+    let file = create_log(log)?;
+    let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: two places for the handles. No security attributes, so
+    // neither end is inherited by a child.
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 64 * 1024) } == 0 {
+        return Err(io::Error::last_os_error()).context("creating the console pipe");
+    }
+    // SAFETY: CreatePipe made both handles, and nothing else owns them.
+    let (read, write) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(read),
+            OwnedHandle::from_raw_handle(write),
+        )
+    };
+    let mut reader = File::from(read);
+    thread::Builder::new()
+        .name("console".to_owned())
+        .spawn(move || {
+            let mut log = Log::new(file);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => log.append(&buf[..n], KEEP_BYTES, MAX_LOG_BYTES),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+        })
+        .context("starting the console thread")?;
+    Ok(write)
+}
+
+#[cfg(unix)]
 impl Capture {
     /// Waits, for a moment at most, until what the guest has written so far
     /// is in the log file. A failure report calls this before it reads the
@@ -247,6 +330,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn what_is_written_to_the_pipe_reaches_the_log_and_stays_bounded() {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -285,6 +369,33 @@ mod tests {
         again.write_all(b"second boot\n").unwrap();
         capture.settle();
         assert!(std::fs::read(&log).unwrap().ends_with(b"second boot\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_what_is_written_to_the_pipe_reaches_the_log_and_stays_bounded() {
+        let dir = temp_dir("in-vm");
+        let log = dir.join("console.log");
+        let mut writer = File::from(capture_in_vm(&log).unwrap());
+        let mut all = Vec::new();
+        for i in 0..40_000 {
+            let line = format!("console line {i:06}\n");
+            writer.write_all(line.as_bytes()).unwrap();
+            all.extend_from_slice(line.as_bytes());
+        }
+        drop(writer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let kept = std::fs::read(&log).unwrap();
+            if kept.ends_with(b"console line 039999\n") {
+                assert!(kept.len() as u64 <= MAX_LOG_BYTES);
+                assert!(all.ends_with(&kept));
+                break;
+            }
+            assert!(Instant::now() < deadline, "the log never caught up");
+            thread::sleep(Duration::from_millis(10));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

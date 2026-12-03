@@ -24,11 +24,29 @@
 //!   sticky. A directory is always writable by its owner, so its members can
 //!   be written. Nothing is chowned unless [`Policy::owner`] says to whom.
 //! - Sizes come from the headers, and every read is bounded by one.
+//!
+//! On Windows the same rules hold, with `NtCreateFile` relative to a
+//! directory handle in place of `openat`, and `FILE_OPEN_REPARSE_POINT` in
+//! place of `O_NOFOLLOW`: a reparse point on the path, a symlink or a
+//! junction, skips the member. A file is renamed into place through its
+//! handle, relative to its directory's. Beyond that:
+//!
+//! - A name Windows cannot hold, with a `\`, a `:` that would name a
+//!   stream, a character Windows forbids, a trailing dot or space, or a DOS
+//!   device name such as `CON`, skips the member. So does one that is not
+//!   UTF-8.
+//! - Symlinks are skipped, since making one takes a privilege most accounts
+//!   do not hold.
+//! - Modes and owners are not kept.
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{CHUNK, Entry, Error, Kind, MAX_PATH};
@@ -68,9 +86,34 @@ pub struct Summary {
     pub skipped_count: u64,
 }
 
+/// A directory held open: a descriptor on Unix, a handle on Windows.
+#[cfg(unix)]
+pub type Dir = OwnedFd;
+/// A directory held open: a descriptor on Unix, a handle on Windows.
+#[cfg(windows)]
+pub type Dir = OwnedHandle;
+
+/// A directory's descriptor or handle, borrowed for one call.
+#[cfg(unix)]
+type At = RawFd;
+#[cfg(windows)]
+type At = RawHandle;
+
+#[cfg(unix)]
+fn raw(dir: &Dir) -> At {
+    dir.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn raw(dir: &Dir) -> At {
+    dir.as_raw_handle()
+}
+
 /// Extracts members under a directory held open by its descriptor.
 pub struct Unpacker {
-    dest: OwnedFd,
+    dest: Dir,
+    // Owners are not kept on Windows.
+    #[cfg_attr(windows, allow(dead_code))]
     policy: Policy,
     summary: Summary,
     cancel: Option<&'static AtomicBool>,
@@ -85,8 +128,9 @@ enum Blocked {
 
 impl Unpacker {
     /// `dest` must be a directory opened for reading. Nothing is written
-    /// outside it.
-    pub fn new(dest: OwnedFd, policy: Policy) -> Unpacker {
+    /// outside it. On Windows it must be opened with
+    /// `FILE_FLAG_BACKUP_SEMANTICS`, as [`open_dir`] opens it.
+    pub fn new(dest: Dir, policy: Policy) -> Unpacker {
         Unpacker {
             dest,
             policy,
@@ -115,28 +159,29 @@ impl Unpacker {
             };
         };
         let (name, parents) = parts.split_last().expect("components are never empty");
-        let mut held: Option<OwnedFd> = None;
+        #[cfg(windows)]
+        if let Some(why) = parts.iter().find_map(|part| windows::refused(part)) {
+            return Ok(self.skip(entry, why));
+        }
+        let mut held: Option<Dir> = None;
         for component in parents {
-            let at = held
-                .as_ref()
-                .map_or(self.dest.as_raw_fd(), AsRawFd::as_raw_fd);
-            match self.enter(at, component, 0o755) {
-                Ok(fd) => held = Some(fd),
+            match self.enter(held.as_ref().map_or(raw(&self.dest), raw), component, 0o755) {
+                Ok(dir) => held = Some(dir),
                 Err(Blocked::Skip(why)) => return Ok(self.skip(entry, why)),
                 Err(Blocked::Io(e)) => return Err(Error::Io(e)),
             }
         }
-        let at = held
-            .as_ref()
-            .map_or(self.dest.as_raw_fd(), AsRawFd::as_raw_fd);
+        let at = held.as_ref().map_or(raw(&self.dest), raw);
         match entry.kind {
             Kind::Dir => match self.enter(at, name, 0o700) {
                 Ok(dir) => {
                     // Writable by its owner whatever the archive says, so
                     // the members after it can be written.
+                    #[cfg(unix)]
                     check(unsafe {
                         libc::fchmod(dir.as_raw_fd(), ((entry.mode & 0o777) | 0o700) as _)
                     })?;
+                    drop(dir);
                     self.summary.dirs += 1;
                     Ok(Outcome::Written)
                 }
@@ -144,7 +189,10 @@ impl Unpacker {
                 Err(Blocked::Io(e)) => Err(Error::Io(e)),
             },
             Kind::File => self.file(at, name, entry, data),
+            #[cfg(unix)]
             Kind::Symlink => self.symlink(at, name, parents.len(), entry),
+            #[cfg(windows)]
+            Kind::Symlink => Ok(self.skip(entry, "links are not made on Windows")),
             Kind::Hardlink => Ok(self.skip(entry, "it is a hard link")),
             Kind::Other(_) => Ok(self.skip(entry, "it is a device, a FIFO or a socket")),
         }
@@ -165,7 +213,8 @@ impl Unpacker {
 
     /// Opens the directory `name` in `at`, making it first when it is not
     /// there. A symlink or a file in its place is a reason to skip.
-    fn enter(&self, at: RawFd, name: &[u8], mode: u32) -> Result<OwnedFd, Blocked> {
+    #[cfg(unix)]
+    fn enter(&self, at: At, name: &[u8], mode: u32) -> Result<Dir, Blocked> {
         let c_name = c_string(name);
         // SAFETY: a valid descriptor and a NUL-terminated name.
         let made = unsafe { libc::mkdirat(at, c_name.as_ptr(), mode as libc::mode_t) } == 0;
@@ -204,19 +253,20 @@ impl Unpacker {
         Ok(dir)
     }
 
-    fn temporary_name(&mut self) -> CString {
+    fn temporary_name(&mut self) -> String {
         self.made += 1;
-        c_string(format!(".enclo-tmp-{}-{}", std::process::id(), self.made).as_bytes())
+        format!(".enclo-tmp-{}-{}", std::process::id(), self.made)
     }
 
+    #[cfg(unix)]
     fn file(
         &mut self,
-        at: RawFd,
+        at: At,
         name: &[u8],
         entry: &Entry,
         data: &mut dyn Read,
     ) -> Result<Outcome, Error> {
-        let temporary = self.temporary_name();
+        let temporary = c_string(self.temporary_name().as_bytes());
         // SAFETY: a valid descriptor and a NUL-terminated name.
         let fd = unsafe {
             libc::openat(
@@ -277,9 +327,10 @@ impl Unpacker {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn symlink(
         &mut self,
-        at: RawFd,
+        at: At,
         name: &[u8],
         depth: usize,
         entry: &Entry,
@@ -287,7 +338,7 @@ impl Unpacker {
         if !stays_inside(&entry.link, depth) {
             return Ok(self.skip(entry, "it is a link that points outside the destination"));
         }
-        let temporary = self.temporary_name();
+        let temporary = c_string(self.temporary_name().as_bytes());
         let target = c_string(&entry.link);
         // SAFETY: valid NUL-terminated strings and a valid descriptor.
         check(unsafe { libc::symlinkat(target.as_ptr(), at, temporary.as_ptr()) })?;
@@ -308,6 +359,7 @@ impl Unpacker {
 
     /// Renames the finished temporary over `name`. A directory in the way
     /// skips the member.
+    #[cfg(unix)]
     fn replace(
         &mut self,
         at: RawFd,
@@ -390,6 +442,7 @@ fn components(path: &[u8]) -> Result<Option<Vec<&[u8]>>, Error> {
 /// `target`, stays inside it when resolved by its words alone. Absolute
 /// targets never do. A link inside may still point at another link: that
 /// one was checked the same way when it was made, or skipped.
+#[cfg_attr(windows, allow(dead_code))]
 fn stays_inside(target: &[u8], depth: usize) -> bool {
     if target.is_empty() || target.starts_with(b"/") || target.contains(&0) {
         return false;
@@ -410,6 +463,10 @@ fn stays_inside(target: &[u8], depth: usize) -> bool {
     true
 }
 
+#[cfg(unix)]
+type RawFd = std::os::fd::RawFd;
+
+#[cfg(unix)]
 fn is_symlink(at: RawFd, name: &CString) -> bool {
     // SAFETY: a zeroed stat is a valid buffer for fstatat to fill.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -419,6 +476,7 @@ fn is_symlink(at: RawFd, name: &CString) -> bool {
     looked && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
 }
 
+#[cfg(unix)]
 fn unlink(at: RawFd, name: &CString) {
     // SAFETY: a valid descriptor and a NUL-terminated name. A failure leaves
     // a temporary file behind, which is all it can do.
@@ -427,6 +485,7 @@ fn unlink(at: RawFd, name: &CString) {
     }
 }
 
+#[cfg(unix)]
 fn check(result: libc::c_int) -> io::Result<()> {
     if result < 0 {
         Err(io::Error::last_os_error())
@@ -436,9 +495,25 @@ fn check(result: libc::c_int) -> io::Result<()> {
 }
 
 /// `components` has refused every NUL by the time a name gets here.
+#[cfg(unix)]
 fn c_string(bytes: &[u8]) -> CString {
     CString::new(bytes).expect("checked for NUL bytes")
 }
+
+/// Opens a directory to unpack into, as [`Unpacker::new`] takes it.
+#[cfg(unix)]
+pub fn open_dir(path: &std::path::Path) -> io::Result<Dir> {
+    Ok(File::open(path)?.into())
+}
+
+/// Opens a directory to unpack into, as [`Unpacker::new`] takes it.
+#[cfg(windows)]
+pub fn open_dir(path: &std::path::Path) -> io::Result<Dir> {
+    windows::open_dir(path)
+}
+
+#[cfg(windows)]
+mod windows;
 
 #[cfg(test)]
 mod tests {
@@ -446,15 +521,12 @@ mod tests {
     use crate::{Reader, Writer, pack::tests::temp, ustar};
     use std::fs;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::Path;
 
-    fn open_dir(path: &Path) -> OwnedFd {
-        fs::File::open(path).unwrap().into()
-    }
-
     fn unpack(bytes: &[u8], dest: &Path) -> Result<Summary, Error> {
-        let mut unpacker = Unpacker::new(open_dir(dest), Policy::default());
+        let mut unpacker = Unpacker::new(open_dir(dest).unwrap(), Policy::default());
         let mut reader = Reader::new(Cursor::new(bytes));
         while let Some(entry) = reader.next()? {
             unpacker.entry(&entry, &mut reader.data())?;
@@ -492,6 +564,7 @@ mod tests {
         (base.clone(), base.join("dest"))
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_packed_tree_unpacks_to_the_same_tree() {
         let source = temp("roundtrip-source");
@@ -564,6 +637,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_planted_symlink_is_never_written_through() {
         let (base, dest) = setup("planted");
@@ -628,6 +702,7 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn links_devices_and_special_modes_are_left_out_or_masked() {
         let (base, dest) = setup("special");
@@ -724,5 +799,100 @@ mod tests {
         assert!(!stays_inside(b"a/../..", 0));
         assert!(!stays_inside(b"/etc", 3));
         assert!(!stays_inside(b"", 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_planted_junction_is_never_written_through_and_links_are_not_made() {
+        let (base, dest) = setup("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(dest.join("pre"))
+            .arg(base.join("sibling"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let mut bytes = Vec::new();
+        {
+            let mut w = Writer::new(&mut bytes);
+            w.file(b"pre/escaped", 0o644, 0, 1, &mut &b"x"[..]).unwrap();
+            w.symlink(b"link", b"f", 0).unwrap();
+            w.file(b"f", 0o644, 0, 2, &mut &b"ok"[..]).unwrap();
+            w.finish().unwrap();
+        }
+        let summary = unpack(&bytes, &dest).unwrap();
+        assert_eq!(
+            summary.skipped,
+            [
+                (
+                    b"pre/escaped".to_vec(),
+                    "a directory on its path is a symlink"
+                ),
+                (b"link".to_vec(), "links are not made on Windows"),
+            ]
+        );
+        assert_eq!(fs::read(dest.join("f")).unwrap(), b"ok");
+        fs::remove_dir(dest.join("pre")).unwrap();
+        nothing_outside(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_names_windows_cannot_hold_are_skipped() {
+        let (base, dest) = setup("names");
+        let mut bytes = Vec::new();
+        {
+            let mut w = Writer::new(&mut bytes);
+            for name in [
+                &b"a:stream"[..],
+                b"back\\slash",
+                b"dot.",
+                b"con.txt",
+                b"d/nul",
+                b"ok",
+            ] {
+                w.file(name, 0o644, 0, 1, &mut &b"x"[..]).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let summary = unpack(&bytes, &dest).unwrap();
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.skipped_count, 5);
+        let names: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["ok"]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_packed_tree_unpacks_to_the_same_tree() {
+        let source = temp("win-roundtrip-source");
+        fs::create_dir_all(source.join("dir/sub")).unwrap();
+        fs::write(source.join("dir/sub/file"), vec![9u8; 70_000]).unwrap();
+        fs::write(source.join("empty"), b"").unwrap();
+        let mut writer = Writer::new(Vec::new());
+        let packed = crate::pack(&source, &mut |_, _| true, false, &mut writer).unwrap();
+        assert_eq!((packed.files, packed.dirs), (2, 3));
+        let bytes = writer.finish().unwrap();
+        let mut reader = Reader::new(Cursor::new(&bytes[..]));
+        let mut names = Vec::new();
+        while let Some(entry) = reader.next().unwrap() {
+            assert_eq!(entry.mode & 0o777, 0o755);
+            names.push(String::from_utf8(entry.path).unwrap());
+        }
+        assert_eq!(names, [".", "dir", "dir/sub", "dir/sub/file", "empty"]);
+        let (base, dest) = setup("win-roundtrip");
+        let summary = unpack(&bytes, &dest).unwrap();
+        assert_eq!((summary.files, summary.dirs, summary.bytes), (2, 2, 70_000));
+        assert_eq!(
+            fs::read(dest.join("dir/sub/file")).unwrap(),
+            vec![9u8; 70_000]
+        );
+        fs::remove_dir_all(&base).unwrap();
+        fs::remove_dir_all(&source).unwrap();
     }
 }

@@ -27,15 +27,22 @@
 //!   idle for its timeout, or when something outside ends the VM. See
 //!   [`serve`].
 
+// On Windows the lifeline and the stop signals are `()`, standing in for
+// what Unix has: see the type aliases below.
+#![cfg_attr(windows, allow(clippy::let_unit_value, clippy::unit_arg))]
+
 use std::env;
-use std::ffi::{CString, OsString};
-use std::fs::{self, OpenOptions};
+use std::ffi::OsString;
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::net::SocketAddrV4;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus};
@@ -47,9 +54,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use enclo_ctl::signal;
 use enclo_ctl::{LastShutdown, NetCounters, Reason, ShutdownReply, VmPhase, VmState, files};
 use enclo_net::{StackConfig, StatsSnapshot};
 use enclo_proto::{Bye, ExecStart};
+use enclo_sys::UnixListener;
+use enclo_sys::fs::RawFile;
 use serde_json::json;
 
 use crate::console;
@@ -63,11 +73,42 @@ use crate::session::{self, Boot, ExecResult, Flag, Outcome, Session, Sink, Targe
 use crate::spec::{ServeSpec, Spec};
 use crate::state;
 use crate::timers::{self, Timer};
+#[cfg(unix)]
 use crate::vm::{LIFELINE_ENV, NET_ENV};
 use crate::{
     AGENT_SOCKET, CONSOLE_LOG, CONSOLE_PIPE, ENTER_MARK, EXIT_GUEST_STOPPED, REPORT,
     print_console_tail,
 };
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{Vm, adopt_lock, block_stop_signals, launch, on_stop_signals};
+
+/// What the VM process holds that keeps it from being orphaned: on Unix
+/// the lifeline's write end, and on Windows nothing, since the VM process
+/// waits on this process itself.
+#[cfg(unix)]
+type Lifeline = OwnedFd;
+#[cfg(windows)]
+type Lifeline = ();
+/// The VM's end of the network link: on Unix one end of a socket pair, and
+/// on Windows nothing, since the VMM dials the stack's socket by its path.
+#[cfg(unix)]
+type VmNet = OwnedFd;
+#[cfg(windows)]
+type VmNet = ();
+/// The stop signals, blocked: on Unix a signal set, and on Windows nothing,
+/// where the console's Ctrl events stand in for them.
+#[cfg(unix)]
+type StopSignals = libc::sigset_t;
+#[cfg(windows)]
+type StopSignals = ();
+/// The sandbox's lock, held open.
+#[cfg(unix)]
+type Lock = OwnedFd;
+#[cfg(windows)]
+type Lock = fs::File;
 
 /// A locally administered address. Nothing outside the two processes of
 /// this sandbox sees it.
@@ -167,7 +208,7 @@ struct Launched {
     child: Child,
     /// The lifeline's write end. It is never written to. It is open for as
     /// long as this process lives, and that is all it says.
-    lifeline: OwnedFd,
+    lifeline: Lifeline,
 }
 
 /// Starts the VM process with the two descriptors it is meant to have: the
@@ -180,6 +221,7 @@ struct Launched {
 /// `lock` is the sandbox's lock, passed the same way: the VM process holds
 /// it too, so the lock stays held until the last of the two is gone, and a
 /// second VM can never boot on the same disk while this one still runs.
+#[cfg(unix)]
 fn launch(
     launcher: &VmLauncher,
     spec_path: &Path,
@@ -234,6 +276,7 @@ fn launch(
 
 /// The VM process as the supervisor sees it: running, or ended with a
 /// status.
+#[cfg(unix)]
 struct Vm {
     pid: libc::pid_t,
     exit: Arc<Exit>,
@@ -251,6 +294,7 @@ impl Exit {
     }
 }
 
+#[cfg(unix)]
 impl Vm {
     /// Starts the thread that waits for the child. When the child ends it
     /// records the status, raises `gone` and runs `ended`.
@@ -329,6 +373,7 @@ impl Vm {
 /// It looks first and collects second, with the lock held for the second
 /// step. Collecting frees the process id for the kernel to give out again,
 /// and [`Vm::kill`] must never signal a number that may have a new owner.
+#[cfg(unix)]
 fn collect(pid: libc::pid_t, exit: &Exit, gone: &Flag) {
     loop {
         // SAFETY: `info` is a plain C struct that waitid fills in, and
@@ -384,7 +429,8 @@ fn collect(pid: libc::pid_t, exit: &Exit, gone: &Flag) {
 /// in every thread it starts from here on, and returns them as a set to
 /// wait for. It has to be called before the first thread is started: a
 /// thread that does not block them would die of one.
-fn block_stop_signals() -> io::Result<libc::sigset_t> {
+#[cfg(unix)]
+fn block_stop_signals() -> io::Result<StopSignals> {
     // SAFETY: the set is a plain C value that sigemptyset initialises, and
     // the calls keep no pointer to it.
     unsafe {
@@ -404,10 +450,7 @@ fn block_stop_signals() -> io::Result<libc::sigset_t> {
 /// `stop` when it comes. The run then ends as a finished one does: the
 /// command in progress is ended, the rest are not run, the guest is powered
 /// off, and the report is written.
-fn wait_for_stop_signals(
-    set: libc::sigset_t,
-    stop: Arc<Flag>,
-) -> io::Result<thread::JoinHandle<()>> {
+fn wait_for_stop_signals(set: StopSignals, stop: Arc<Flag>) -> io::Result<thread::JoinHandle<()>> {
     on_stop_signals(set, move |name| {
         if stop.is_raised() {
             // Already on the way down, and no faster for asking.
@@ -420,6 +463,7 @@ fn wait_for_stop_signals(
 
 /// Starts the `signals` thread, which waits for one of `set` and calls
 /// `taken` with its name each time one comes.
+#[cfg(unix)]
 fn on_stop_signals(
     set: libc::sigset_t,
     taken: impl Fn(&'static str) + Send + 'static,
@@ -522,11 +566,13 @@ fn remove_stale(path: &Path, what: &str) -> Result<()> {
 }
 
 /// Starts the network stack and returns it with the VM's end of the link.
-fn network(spec: &Spec) -> Result<Option<(enclo_net::Handle, OwnedFd)>> {
+///
+/// On Windows the VMM takes no socket, so the stack listens on a socket in
+/// the run directory and the VMM dials it by its name.
+fn network(spec: &Spec) -> Result<Option<(enclo_net::Handle, VmNet)>> {
     let Some(net) = &spec.network else {
         return Ok(None);
     };
-    let (vmm_end, stack_end) = enclo_net::vm_socket_pair().context("creating the net link")?;
     let config = StackConfig {
         gateway: net.gateway,
         prefix_len: net.prefix_len,
@@ -541,8 +587,22 @@ fn network(spec: &Spec) -> Result<Option<(enclo_net::Handle, OwnedFd)>> {
         egress: net.policy.egress().unwrap_or_default(),
         floor: net.floor()?,
     };
-    let stack = enclo_net::spawn(config, stack_end).context("starting the network stack")?;
-    Ok(Some((stack, vmm_end)))
+    #[cfg(unix)]
+    {
+        let (vmm_end, stack_end) = enclo_net::vm_socket_pair().context("creating the net link")?;
+        let stack = enclo_net::spawn(config, stack_end).context("starting the network stack")?;
+        Ok(Some((stack, vmm_end.into())))
+    }
+    #[cfg(windows)]
+    {
+        remove_stale(Path::new(crate::vm::NET_SOCKET), "a stale network socket")?;
+        let listener =
+            UnixListener::bind(crate::vm::NET_SOCKET).context("binding the network socket")?;
+        // The VMM dials it as the VM is built, well within a boot.
+        let stack = enclo_net::spawn_listening(config, listener, Duration::from_secs(60))
+            .context("starting the network stack")?;
+        Ok(Some((stack, ())))
+    }
 }
 
 /// One run from the agent socket to the exit code. `one_shot` is this plus
@@ -771,7 +831,7 @@ impl Run<'_> {
                     if !asked && stop.is_raised() {
                         asked = true;
                         return Some(Ask {
-                            signal: libc::SIGTERM,
+                            signal: signal::TERM,
                             grace: ladder.kill_grace,
                         });
                     }
@@ -953,7 +1013,7 @@ fn exec_result(argv: &[String], ran: &Ran) -> ExecResult {
         (Some(exit), _) => (Outcome::Exited, Some(exit.code), 0),
         // Asked to stop, and it outlived both signals: what the power-off
         // makes of it next is SIGKILL.
-        (None, _) => (Outcome::Signaled, Some(128 + libc::SIGKILL), libc::SIGKILL),
+        (None, _) => (Outcome::Signaled, Some(128 + signal::KILL), signal::KILL),
     };
     ExecResult {
         argv: session::shown_argv(argv),
@@ -1013,6 +1073,7 @@ const REPLY_PATIENCE: Duration = Duration::from_secs(1);
 
 /// What a test learns of a serving supervisor once it is up.
 #[cfg(test)]
+#[cfg_attr(windows, allow(dead_code))]
 pub struct Observer {
     pub jobs: Arc<Jobs>,
     /// The `signals` thread, as the number `std` gives it: a pthread_t is a
@@ -1028,12 +1089,13 @@ struct ServeSetting<'a> {
     dir: &'a Path,
     origin: Option<&'a Path>,
     /// The sandbox's lock, held for as long as this process lives.
-    lock: RawFd,
+    lock: RawFile,
     /// The stop signals, blocked, for the `signals` thread to wait for.
-    signals: Option<libc::sigset_t>,
+    signals: Option<StopSignals>,
     /// `shim.log`, when this process's stderr is that file.
     log: Option<PathBuf>,
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     observer: Option<Sender<Observer>>,
 }
 
@@ -1042,7 +1104,8 @@ struct ServeSetting<'a> {
 ///
 /// The lock is what says a VM runs on this disk. A supervisor that could
 /// not show it holds it must not boot.
-fn adopt_lock(fd: Option<RawFd>, path: &Path) -> Result<OwnedFd> {
+#[cfg(unix)]
+fn adopt_lock(fd: Option<RawFd>, path: &Path) -> Result<Lock> {
     let lock = match fd {
         Some(fd) => {
             // SAFETY: `stat` is a plain C struct that fstat fills in, and
@@ -1089,15 +1152,7 @@ fn adopt_lock(fd: Option<RawFd>, path: &Path) -> Result<OwnedFd> {
 /// The free space on the volume that holds `path`, for a process that is
 /// not root.
 fn free_space(path: &Path) -> io::Result<u64> {
-    let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // SAFETY: `statvfs` is a plain C struct that the call fills in, and
-    // all-zero bytes are a valid value of it.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: the path is a valid C string and the struct is ours.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+    enclo_sys::fs::free_space(path)
 }
 
 /// The `serve` subcommand: boots the VM and keeps it up, taking commands
@@ -1109,16 +1164,20 @@ fn free_space(path: &Path) -> io::Result<u64> {
 pub fn serve(
     start: Instant,
     spec_path: &Path,
-    lock_fd: Option<RawFd>,
+    lock_fd: Option<RawFile>,
     launcher: &VmLauncher,
     deadlines: &Deadlines,
 ) -> Result<ExitCode> {
     let signals = block_stop_signals().context("blocking the stop signals")?;
     abort_on_panic();
     // Everything this process creates is its owner's alone: the sockets,
-    // the records, the output of commands.
+    // the records, the output of commands. On Windows the ACL the run
+    // directory inherits says so already.
     // SAFETY: umask takes a mode and cannot fail.
-    unsafe { libc::umask(0o077) };
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077)
+    };
 
     let spec = Spec::load(spec_path)?;
     let Some(serve_spec) = &spec.serve else {
@@ -1139,13 +1198,33 @@ pub fn serve(
         spec_path,
         dir: Path::new(""),
         origin: origin.as_deref(),
-        lock: lock.as_raw_fd(),
+        lock: lock_raw(&lock),
         signals: Some(signals),
         log: Some(spec.run_dir.join(files::SHIM_LOG)),
         #[cfg(test)]
         observer: None,
     };
     serve_in(&spec, serve_spec, &setting, launcher, deadlines)
+}
+
+/// This process's group, which the daemon ends when it must. Windows has
+/// none, and there it is this process's id.
+fn process_group() -> u32 {
+    #[cfg(unix)]
+    // SAFETY: getpgrp takes nothing and cannot fail.
+    return unsafe { libc::getpgrp() } as u32;
+    #[cfg(windows)]
+    return std::process::id();
+}
+
+#[cfg(unix)]
+fn lock_raw(lock: &Lock) -> RawFile {
+    lock.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn lock_raw(lock: &Lock) -> RawFile {
+    enclo_sys::fs::raw(lock)
 }
 
 /// The state file as it stands.
@@ -1156,8 +1235,7 @@ fn vm_state(jobs: &Jobs, phase: VmPhase, spec_path: &Path, ready_unix_ms: Option
         state: phase,
         pid: facts.pid,
         vm_pid: facts.vm_pid,
-        // SAFETY: getpgrp takes nothing and cannot fail.
-        pgid: unsafe { libc::getpgrp() } as u32,
+        pgid: process_group(),
         started_unix_ms: facts.started_unix_ms,
         ready_unix_ms,
         boot_ms: facts.boot_ms,
@@ -1300,7 +1378,7 @@ struct Held {
     capture: Option<console::Capture>,
     stack: Option<enclo_net::Handle>,
     /// The lifeline's write end. The VM process lives while it is open.
-    lifeline: Option<OwnedFd>,
+    lifeline: Option<Lifeline>,
     vm: Option<Vm>,
     /// The agent dialled in, so the guest may have the disk mounted.
     connected: bool,
@@ -1335,7 +1413,7 @@ fn boot(
     remove_stale(&file(AGENT_SOCKET), "a stale agent socket")?;
     let agent_listener =
         UnixListener::bind(file(AGENT_SOCKET)).context("binding the agent socket")?;
-    fs::set_permissions(file(AGENT_SOCKET), fs::Permissions::from_mode(0o600))
+    enclo_sys::fs::set_mode(&file(AGENT_SOCKET), 0o600)
         .context("making the agent socket private")?;
     let ctl_listener = ctl::bind(setting.dir)?;
     ctl::start(ctl_listener, Arc::clone(jobs)).context("starting the control socket")?;
@@ -1354,7 +1432,7 @@ fn boot(
         }
         None => None,
     };
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if let Some(observer) = &setting.observer {
         use std::os::unix::thread::JoinHandleExt;
         // A number on this host and a pointer on others.
@@ -1581,7 +1659,9 @@ fn boot_failed(
     Ok(ExitCode::from(1))
 }
 
-#[cfg(test)]
+// These drive the supervisor with shell scripts standing in for the VM
+// process, which Windows does not have.
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeSet;
     use std::os::fd::RawFd;

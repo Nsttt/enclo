@@ -14,6 +14,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
+#[cfg(unix)]
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -126,12 +127,34 @@ pub(crate) fn nxdomain(query: &[u8]) -> Option<Vec<u8>> {
 /// may name a local stub such as systemd-resolved's `127.0.0.53`, which the
 /// supervisor reaches like any other: it is the supervisor's query, not the
 /// guest's connection.
+///
+/// Windows keeps no such file: there they are the IPv4 resolvers of every
+/// adapter that is up, in the order Windows lists the adapters, without
+/// repeats.
+#[cfg(windows)]
+pub fn system_resolvers() -> Vec<Ipv4Addr> {
+    let mut resolvers: Vec<Ipv4Addr> = Vec::new();
+    for adapter in crate::host::windows::adapters().unwrap_or_default() {
+        if adapter.up {
+            for ip in adapter.dns {
+                if !ip.is_unspecified() && !resolvers.contains(&ip) {
+                    resolvers.push(ip);
+                }
+            }
+        }
+    }
+    resolvers
+}
+
+/// The IPv4 nameservers in the system's resolver configuration, in order.
+#[cfg(unix)]
 pub fn system_resolvers() -> Vec<Ipv4Addr> {
     fs::read_to_string("/etc/resolv.conf")
         .map(|text| parse_resolv_conf(&text))
         .unwrap_or_default()
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_resolv_conf(text: &str) -> Vec<Ipv4Addr> {
     text.lines()
         .filter_map(|line| {

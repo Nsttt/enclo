@@ -4,9 +4,9 @@
 //! Ethernet frame is prefixed with its length as a big-endian `u32`. This
 //! module turns that byte stream into frames for smoltcp and back.
 
+use enclo_sys::UnixStream;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
@@ -154,7 +154,11 @@ impl VmLink {
             if !self.wants_write() {
                 break Ok(());
             }
-            match self.socket.write(&self.tx[self.tx_written..]) {
+            // At most a chunk at a time. Windows takes a non-blocking write
+            // whole when its socket buffer has any room at all, so one
+            // write of the whole queue would never block there.
+            let end = self.tx.len().min(self.tx_written + READ_CHUNK);
+            match self.socket.write(&self.tx[self.tx_written..end]) {
                 Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => self.tx_written += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),

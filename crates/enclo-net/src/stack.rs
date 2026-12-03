@@ -19,12 +19,12 @@
 //! the next minute before it tries the upstreams again. An answer from
 //! either that points into a range the rules refuse becomes `NXDOMAIN`.
 
+use enclo_sys::poll::{IN, OUT, PollFd};
+use enclo_sys::{AsRawSock, UnixListener, UnixStream};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
@@ -180,8 +180,17 @@ impl Handle {
 }
 
 /// Creates the socket pair for a guest's network device. The first end goes
+/// to the VMM, the second to [`spawn`]. Windows has no AF_UNIX socket pairs
+/// a VMM can take, so there the VMM dials a path: see [`spawn_listening`].
+#[cfg(windows)]
+pub fn vm_socket_pair() -> io::Result<(UnixStream, UnixStream)> {
+    UnixStream::pair()
+}
+
+/// Creates the socket pair for a guest's network device. The first end goes
 /// to the VMM, the second to [`spawn`].
-pub fn vm_socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+#[cfg(unix)]
+pub fn vm_socket_pair() -> io::Result<(UnixStream, UnixStream)> {
     let (vmm, stack) = Socket::pair(Domain::UNIX, Type::STREAM, None)?;
     // The default Unix socket buffer is a few kilobytes on macOS, which makes
     // every frame a context switch. Take the largest size the host allows.
@@ -194,17 +203,48 @@ pub fn vm_socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
             }
         }
     }
-    Ok((vmm.into(), stack.into()))
+    Ok((
+        UnixStream::from(std::os::fd::OwnedFd::from(vmm)),
+        UnixStream::from(std::os::fd::OwnedFd::from(stack)),
+    ))
 }
 
 /// Starts the stack on its own thread. `vm_socket` is the stack's end of the
 /// pair from [`vm_socket_pair`].
-pub fn spawn(config: StackConfig, vm_socket: OwnedFd) -> io::Result<Handle> {
+pub fn spawn(config: StackConfig, vm_socket: UnixStream) -> io::Result<Handle> {
     let stats = Arc::new(Stats::default());
-    let mut stack = Stack::new(config, UnixStream::from(vm_socket), stats.clone())?;
+    let mut stack = Stack::new(config, vm_socket, stats.clone())?;
     let thread = thread::Builder::new()
         .name("enclo-net".to_owned())
         .spawn(move || stack.run())?;
+    Ok(Handle { stats, thread })
+}
+
+/// Starts the stack on its own thread once the VMM connects to `listener`,
+/// as it does on Windows, where it dials the path of the guest's network
+/// device. A VMM that has not connected within `wait` stops the stack with
+/// an error, so its handle can always be joined.
+pub fn spawn_listening(
+    config: StackConfig,
+    listener: UnixListener,
+    wait: Duration,
+) -> io::Result<Handle> {
+    let stats = Arc::new(Stats::default());
+    let thread_stats = stats.clone();
+    let thread = thread::Builder::new()
+        .name("enclo-net".to_owned())
+        .spawn(move || {
+            let mut fds = [PollFd::new(listener.as_raw_sock(), IN)];
+            if enclo_sys::poll(&mut fds, Some(wait))? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the VMM did not connect to the guest's network device",
+                ));
+            }
+            let (vm_socket, _) = listener.accept()?;
+            drop(listener);
+            Stack::new(config, vm_socket, thread_stats)?.run()
+        })?;
     Ok(Handle { stats, thread })
 }
 
@@ -318,9 +358,9 @@ fn dial(destination: SocketAddrV4) -> io::Result<TcpStream> {
     socket.set_nonblocking(true)?;
     match socket.connect(&SocketAddr::V4(destination).into()) {
         Ok(()) => {}
-        Err(e)
-            if e.raw_os_error() == Some(libc::EINPROGRESS)
-                || e.kind() == io::ErrorKind::WouldBlock => {}
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
         Err(e) => return Err(e),
     }
     let stream = TcpStream::from(socket);
@@ -564,34 +604,30 @@ impl Stack {
         timeout
     }
 
-    /// Sleeps in poll(2) until something is ready or `timeout` passes, and
+    /// Sleeps in poll(2), or WSAPoll on Windows, until something is ready or `timeout` passes, and
     /// records readiness on the connections and queries. Returns whether the
     /// guest link has something to read.
     pub(crate) fn wait(&mut self, timeout: Duration) -> io::Result<bool> {
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + self.conns.len());
+        let mut fds: Vec<PollFd> = Vec::with_capacity(1 + self.conns.len());
         let mut tokens: Vec<Token> = Vec::with_capacity(fds.capacity());
-        let mut watch = |fd: RawFd, events: libc::c_short, token: Token| {
-            fds.push(libc::pollfd {
-                fd,
-                events,
-                revents: 0,
-            });
+        let mut watch = |sock: enclo_sys::RawSock, events: i16, token: Token| {
+            fds.push(PollFd::new(sock, events));
             tokens.push(token);
         };
 
         let mut link_events = 0;
         if self.link.wants_read() {
-            link_events |= libc::POLLIN;
+            link_events |= IN;
         }
         if self.link.wants_write() {
-            link_events |= libc::POLLOUT;
+            link_events |= OUT;
         }
-        watch(self.link.socket().as_raw_fd(), link_events, Token::Vm);
+        watch(self.link.socket().as_raw_sock(), link_events, Token::Vm);
 
         for (index, conn) in self.conns.iter().enumerate() {
             match &conn.host {
                 Host::Connecting { stream, ready, .. } if !ready => {
-                    watch(stream.as_raw_fd(), libc::POLLOUT, Token::Conn(index));
+                    watch(stream.as_raw_sock(), OUT, Token::Conn(index));
                 }
                 Host::Connected {
                     stream,
@@ -602,16 +638,16 @@ impl Stack {
                 } => {
                     let mut events = 0;
                     if !readable && !eof {
-                        events |= libc::POLLIN;
+                        events |= IN;
                     }
                     if !writable {
-                        events |= libc::POLLOUT;
+                        events |= OUT;
                     }
                     // A socket with nothing to ask for is left out entirely.
                     // poll(2) reports hangups whether asked or not, and one
                     // that cannot be acted on yet would spin the loop.
                     if events != 0 {
-                        watch(stream.as_raw_fd(), events, Token::Conn(index));
+                        watch(stream.as_raw_sock(), events, Token::Conn(index));
                     }
                 }
                 _ => {}
@@ -621,30 +657,21 @@ impl Stack {
             if let Some(socket) = &query.socket
                 && !query.readable
             {
-                watch(socket.as_raw_fd(), libc::POLLIN, Token::Dns(index));
+                watch(socket.as_raw_sock(), IN, Token::Dns(index));
             }
         }
 
-        // Round up, so a sub-millisecond timer does not become a busy loop.
-        let millis = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: `fds` is a valid array of the length passed.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(false);
-            }
-            return Err(err);
-        }
+        // poll rounds up, so a sub-millisecond timer does not become a busy
+        // loop, and an interrupted wait reports nothing ready.
+        enclo_sys::poll(&mut fds, Some(timeout))?;
 
-        const FAILED: libc::c_short = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
         let mut link_readable = false;
         for (fd, token) in fds.iter().zip(tokens) {
             if fd.revents == 0 {
                 continue;
             }
-            let input = fd.revents & (libc::POLLIN | FAILED) != 0;
-            let output = fd.revents & (libc::POLLOUT | FAILED) != 0;
+            let input = fd.readable();
+            let output = fd.writable();
             match token {
                 Token::Vm => link_readable = input,
                 Token::Conn(index) => match &mut self.conns[index].host {

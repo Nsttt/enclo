@@ -13,14 +13,15 @@
 
 use std::env;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::thread;
 
+use enclo_ctl::signal;
 use enclo_ctl::{
     CHANNEL_STDIN, CHANNEL_STDOUT, Command, DATA_CHUNK, Envelope, ExecRequest, Frame, KillRequest,
     Reason, Request, ShutdownRequest, StreamRequest, files, read_frame, write_data, write_json,
 };
+use enclo_sys::UnixStream;
 use serde_json::Value;
 
 const USAGE: &str = "usage: enclo-shim ctl <run_dir> status
@@ -113,7 +114,7 @@ fn run(args: &[String]) -> Result<ExitCode, Failed> {
         },
         "kill" => Request::Kill(KillRequest {
             exec: options.first().and_then(|n| n.parse().ok()),
-            signal: option(options, "--signal")?.unwrap_or(libc::SIGTERM),
+            signal: option(options, "--signal")?.unwrap_or(signal::TERM),
             grace_ms: option(options, "--grace")?.unwrap_or(5000),
         }),
         "shutdown" => {
@@ -232,8 +233,10 @@ fn stream(mut conn: UnixStream) -> Result<ExitCode, Failed> {
             }
         }
         // Nothing more will be sent, and saying so the way most clients do
-        // keeps the supervisor honest about telling it from a hang up.
-        if write_data(&mut sender, CHANNEL_STDIN, &[]).is_ok() {
+        // keeps the supervisor honest about telling it from a hang up. Not
+        // on Windows, where a socket shut for sending is a hang up: see
+        // `enclo_sys::sock::hung_up`. The empty frame says it there.
+        if write_data(&mut sender, CHANNEL_STDIN, &[]).is_ok() && cfg!(unix) {
             let _ = sender.shutdown(std::net::Shutdown::Write);
         }
     });

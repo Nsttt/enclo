@@ -40,6 +40,13 @@
 //! `sandbox-exec` reads. An OS update can change either, and the sandbox
 //! then does not boot, with the reason in the shim's log.
 //!
+//! On Windows the VM process puts itself in a Job object of its own, which
+//! lets it start no process. The sandbox's job, which the daemon puts the
+//! supervisor in and the VM process inherits, keeps both from the desktop:
+//! no other window, no clipboard. That is all they hold: the process can
+//! still open whatever files this user can and reach the network. See
+//! [`confine`] there.
+//!
 //! On Linux this module does nothing yet, and says so in the record.
 
 use std::path::PathBuf;
@@ -55,7 +62,8 @@ use crate::spec::Spec;
 /// allowed to be written.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Record {
-    /// `seatbelt` on macOS, `none` where this build applies nothing.
+    /// `seatbelt` on macOS, `job` on Windows, `none` where this build
+    /// applies nothing.
     pub confinement: &'static str,
     /// The real path of the libkrun this process runs, so a check can tell
     /// a bundled library from one installed elsewhere on the system.
@@ -97,7 +105,108 @@ pub fn confine(spec: &Spec) -> Result<Record> {
 }
 
 /// Linux confinement is milestone 2. Nothing is applied yet.
-#[cfg(not(target_os = "macos"))]
+/// Puts the process in a Job object that allows one process, itself, and
+/// finds the two libraries it runs. The job has no UI limits: Windows
+/// refuses them on a nested job, and the sandbox's own job, which this one
+/// nests in, has them. No handle to it is kept: one could change its
+/// limits. The job's handle is kept for the life of the process, so the
+/// limits hold until it ends. An error means the job is not in force, and
+/// the caller must not boot.
+#[cfg(windows)]
+pub fn confine(_spec: &Spec) -> Result<Record> {
+    use anyhow::Context;
+    windows::enter_job().context(
+        "the Job object of the VM process could not be set up, and a sandbox does not boot \
+         without it",
+    )?;
+    Ok(Record {
+        confinement: "job",
+        libkrun: windows::module_path("krun.dll"),
+        libkrunfw: windows::module_path("libkrunfw.dll"),
+    })
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+        JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleW, LoadLibraryW,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    pub(super) fn enter_job() -> io::Result<()> {
+        // SAFETY: no attributes and no name: a job of this process's own.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let applied = (|| {
+            // SAFETY: an all-zero struct is valid, and the fields set below
+            // say what is limited.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            // SAFETY: a job handle and a struct of the size given.
+            if unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the job and this process's pseudo-handle.
+            if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        // Closed whatever happened. Being in the job keeps it, and its
+        // limits, for as long as this process lives, and a handle left open
+        // here could be used to lift them by whatever got out of the VM.
+        // SAFETY: the handle this function made, closed once.
+        unsafe { CloseHandle(job) };
+        applied
+    }
+
+    /// Where the DLL called `name` was loaded from, loading it first if it
+    /// is not yet: libkrun loads libkrunfw only once the VM is being made.
+    pub(super) fn module_path(name: &str) -> Option<PathBuf> {
+        let wide: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: a NUL-terminated name.
+        let mut module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if module.is_null() {
+            // SAFETY: as above. Loaded once and kept, which is what libkrun
+            // does with it a moment later.
+            module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        }
+        if module.is_null() {
+            return None;
+        }
+        let mut path = vec![0u16; 32 * 1024];
+        // SAFETY: a loaded module and a buffer of the length given.
+        let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+        (len > 0).then(|| std::ffi::OsString::from_wide(&path[..len as usize]).into())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn confine(_spec: &Spec) -> Result<Record> {
     Ok(Record {
         confinement: "none",

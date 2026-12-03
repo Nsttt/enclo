@@ -20,6 +20,16 @@
 //! must not change these. That is what lets a new `enclo` stop a VM that
 //! an old supervisor started.
 
+/// The guest's signal numbers, Linux's, which are what every signal field
+/// carries whatever the host is. On Windows the host has none of its own.
+pub mod signal {
+    pub const HUP: i32 = 1;
+    pub const INT: i32 = 2;
+    pub const KILL: i32 = 9;
+    pub const TERM: i32 = 15;
+    pub const CONT: i32 = 18;
+}
+
 use std::fmt;
 use std::io::{self, Read, Write};
 

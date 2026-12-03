@@ -11,7 +11,7 @@
 //! relayed, and ICMP echo is not answered. The policies are the three
 //! built-in ones, [`Policy`], under a [`Floor`]. There are no rule lists, no
 //! pin table, no TLS inspection, and no limits yet. The loop is a plain
-//! thread around `poll(2)`, not tokio.
+//! thread around `poll(2)`, `WSAPoll` on Windows, not tokio.
 
 pub mod dns;
 mod egress;
@@ -25,4 +25,4 @@ pub use egress::{
     Egress, Floor, METADATA_RANGE, Policy, Refusal, Requester, UnknownPolicy, is_public,
 };
 pub use host::networks as host_networks;
-pub use stack::{Handle, StackConfig, StatsSnapshot, spawn, vm_socket_pair};
+pub use stack::{Handle, StackConfig, StatsSnapshot, spawn, spawn_listening, vm_socket_pair};

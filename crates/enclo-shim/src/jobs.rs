@@ -15,16 +15,17 @@
 //! an idle VM can therefore never both win, and a request that comes during
 //! the shutdown is turned away rather than started under it.
 
+use enclo_sys::fs::{DirBuilderExt, OpenOptionsExt};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use enclo_ctl::signal;
 use enclo_ctl::{
     Code, CommandRecord, EndedBy, ExecKind, ExecRecord, ExecRequest, Failure, Reason,
     RecordedCommand, RequestRecord, RunningExec, SHUT_DOWN_TEXT, ShutdownReply, Status,
@@ -166,7 +167,7 @@ pub fn run_command(
                     // once: whatever it sends next has no place to go.
                     let asked = if overrun {
                         Some(Ask {
-                            signal: libc::SIGKILL,
+                            signal: signal::KILL,
                             grace: Duration::ZERO,
                         })
                     } else {
@@ -177,19 +178,19 @@ pub fn run_command(
                         // A signal that cannot be sent leaves the ladder to run
                         // its course. The give-up at its end still comes.
                         let _ = mux.signal(stream, asked.signal);
-                        stage = if asked.signal == libc::SIGKILL {
+                        stage = if asked.signal == signal::KILL {
                             Stage::Killed(now + ladder.give_up)
                         } else {
                             Stage::Termed(now + asked.grace)
                         };
                     } else if now >= deadline {
                         why = Some(Why::Timeout);
-                        let _ = mux.signal(stream, libc::SIGTERM);
+                        let _ = mux.signal(stream, signal::TERM);
                         stage = Stage::Termed(now + ladder.kill_grace);
                     }
                 }
                 Stage::Termed(at) if now >= at => {
-                    let _ = mux.signal(stream, libc::SIGKILL);
+                    let _ = mux.signal(stream, signal::KILL);
                     stage = Stage::Killed(now + ladder.give_up);
                 }
                 Stage::Killed(at) if now >= at => break,
@@ -1358,8 +1359,8 @@ fn judge(ran: io::Result<Ran>, mux: &Mux) -> (CommandRecord, Option<Halt>) {
             exit.as_ref().map_or_else(
                 || CommandRecord {
                     status: Status::Signaled,
-                    exit_code: Some(128 + libc::SIGKILL),
-                    signal: Some(libc::SIGKILL),
+                    exit_code: Some(128 + signal::KILL),
+                    signal: Some(signal::KILL),
                     ..stopped(&ran)
                 },
                 from_exit,
@@ -1442,8 +1443,8 @@ pub fn prune_plan(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use enclo_sys::UnixStream;
     use std::collections::HashMap;
-    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 
@@ -1542,7 +1543,7 @@ pub(crate) mod tests {
         // when it is killed.
         let (mux, asked) = mux_with_agent(|frame| match &frame.body {
             Some(Body::ExecStart(_)) => vec![output(1, 1, b"partial ")],
-            Some(Body::ExecSignal(signal)) if signal.signal == libc::SIGTERM => {
+            Some(Body::ExecSignal(signal)) if signal.signal == signal::TERM => {
                 vec![output(1, 1, b"told to stop ")]
             }
             Some(Body::ExecSignal(_)) => vec![output(1, 2, b"killed"), exit(1, 137, 9)],
@@ -1559,7 +1560,7 @@ pub(crate) mod tests {
         let took = started.elapsed();
         assert_eq!(ran.why, Some(Why::Timeout));
         assert_eq!(ran.exit.unwrap().signal, 9);
-        assert_eq!(signals(&asked), [libc::SIGTERM, libc::SIGKILL]);
+        assert_eq!(signals(&asked), [signal::TERM, signal::KILL]);
         assert!(
             took >= Duration::from_millis(300) + TEST_LADDER.kill_grace,
             "{took:?}"
@@ -1582,7 +1583,7 @@ pub(crate) mod tests {
             &mut never(),
         );
         assert_eq!(ran.why, Some(Why::Timeout));
-        assert_eq!(signals(&asked), [libc::SIGTERM]);
+        assert_eq!(signals(&asked), [signal::TERM]);
     }
 
     #[test]
@@ -1601,7 +1602,7 @@ pub(crate) mod tests {
         );
         let took = started.elapsed();
         assert!(ran.exit.is_none() && !ran.link_ended);
-        assert_eq!(signals(&asked), [libc::SIGTERM, libc::SIGKILL]);
+        assert_eq!(signals(&asked), [signal::TERM, signal::KILL]);
         assert!(took >= Duration::from_millis(100) + TEST_LADDER.kill_grace + TEST_LADDER.give_up);
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert_eq!(out, b"kept");
@@ -1615,19 +1616,19 @@ pub(crate) mod tests {
     #[test]
     fn an_ask_ends_the_command_with_its_own_signal_and_grace() {
         let (mux, asked) = mux_with_agent(|frame| match &frame.body {
-            Some(Body::ExecSignal(signal)) if signal.signal == libc::SIGINT => Vec::new(),
+            Some(Body::ExecSignal(signal)) if signal.signal == signal::INT => Vec::new(),
             Some(Body::ExecSignal(_)) => vec![exit(1, 137, 9)],
             _ => Vec::new(),
         });
         let mut once = Some(Ask {
-            signal: libc::SIGINT,
+            signal: signal::INT,
             grace: Duration::from_millis(50),
         });
         let (ran, _, _) = run_one(&mux, "asked", Duration::from_secs(10), None, &mut || {
             once.take()
         });
         assert_eq!(ran.why, Some(Why::Asked));
-        assert_eq!(signals(&asked), [libc::SIGINT, libc::SIGKILL]);
+        assert_eq!(signals(&asked), [signal::INT, signal::KILL]);
         let (record, halt) = judge(Ok(ran), &mux);
         assert_eq!(
             (record.status, record.exit_code),
@@ -1667,7 +1668,7 @@ pub(crate) mod tests {
             Frame::on(
                 1,
                 Body::ExecSignal(ExecSignal {
-                    signal: libc::SIGTERM
+                    signal: signal::TERM
                 })
             )
         );
@@ -1694,7 +1695,7 @@ pub(crate) mod tests {
             thread::spawn(move || {
                 while let Ok(Some(frame)) = read_frame(&mut theirs) {
                     if let Some(Body::ExecSignal(signal)) = frame.body
-                        && signal.signal == libc::SIGKILL
+                        && signal.signal == signal::KILL
                     {
                         killed.store(true, Ordering::SeqCst);
                     }
@@ -1828,7 +1829,7 @@ pub(crate) mod tests {
             .kill(
                 None,
                 Ask {
-                    signal: libc::SIGTERM,
+                    signal: signal::TERM,
                     grace: Duration::from_secs(5),
                 },
             )
@@ -2164,7 +2165,7 @@ pub(crate) mod tests {
                         if lock(&deaf).contains(&stream) {
                             continue;
                         }
-                        let _ = tx.send(Input::Signal(libc::SIGKILL));
+                        let _ = tx.send(Input::Signal(signal::KILL));
                     }
                     // Every exit goes out before the bye.
                     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2237,7 +2238,7 @@ pub(crate) mod tests {
             },
             "termdeaf" => loop {
                 match input.recv() {
-                    Ok(Input::Signal(libc::SIGKILL)) => return killed(libc::SIGKILL),
+                    Ok(Input::Signal(signal::KILL)) => return killed(signal::KILL),
                     Ok(_) => {}
                     Err(_) => return None,
                 }
@@ -2515,7 +2516,7 @@ pub(crate) mod tests {
         assert_eq!((record.status, record.exit_code), (Status::TimedOut, 124));
         assert!(record.timed_out);
         assert_eq!(record.ended_by, Some(EndedBy::Timeout));
-        assert_eq!(bench.log.signals_on(1), [libc::SIGTERM, libc::SIGKILL]);
+        assert_eq!(bench.log.signals_on(1), [signal::TERM, signal::KILL]);
         // And the next one runs.
         let next = bench.exec(&["echo", "after"], 10).unwrap();
         assert!(done(&next).succeeded());
@@ -2547,7 +2548,7 @@ pub(crate) mod tests {
             .kill(
                 Some(first.exec),
                 Ask {
-                    signal: libc::SIGTERM,
+                    signal: signal::TERM,
                     grace: Duration::from_secs(5),
                 },
             )
@@ -2666,7 +2667,7 @@ pub(crate) mod tests {
             .kill(
                 Some(job.exec),
                 Ask {
-                    signal: libc::SIGKILL,
+                    signal: signal::KILL,
                     grace: Duration::ZERO,
                 },
             )
@@ -2745,7 +2746,7 @@ pub(crate) mod tests {
         assert_eq!(failure.code, Code::QuotaExceeded);
         // Once one ends there is room again.
         running[0].request_kill(Ask {
-            signal: libc::SIGKILL,
+            signal: signal::KILL,
             grace: Duration::ZERO,
         });
         done(&running[0]);
@@ -2864,7 +2865,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_request_and_its_files_are_written_before_the_reply_and_kept_private() {
-        use std::os::unix::fs::PermissionsExt;
         let bench = bench("files", AgentOptions::default(), true);
         let secret = "x".repeat(1000);
         let job = bench
@@ -2884,10 +2884,12 @@ pub(crate) mod tests {
             .unwrap()
             .0;
         let dir = bench.dir.join("execs").join(job.exec.to_string());
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        for name in [files::REQUEST, files::STDOUT, files::STDERR] {
-            assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
+        let mode = |path: &Path| enclo_sys::fs::mode_of(path).map(|mode| mode & 0o777);
+        if cfg!(unix) {
+            assert_eq!(mode(&dir), Some(0o700));
+            for name in [files::REQUEST, files::STDOUT, files::STDERR] {
+                assert_eq!(mode(&dir.join(name)), Some(0o600), "{name}");
+            }
         }
         let text = fs::read_to_string(dir.join(files::REQUEST)).unwrap();
         assert!(!text.contains("hunter2"), "{text}");

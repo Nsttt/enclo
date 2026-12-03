@@ -148,7 +148,6 @@ pub fn fetch(pin: &Pin, dest: &Path, progress: &mut dyn FnMut(u64, u64)) -> Resu
 /// Takes the lock of the image at `dest`, waiting for whoever holds it, and
 /// holds it until the file returned is dropped.
 fn lock_beside(dest: &Path) -> Result<File> {
-    use std::os::fd::AsRawFd;
     let path = dest.with_extension("erofs.lock");
     let file = OpenOptions::new()
         .create(true)
@@ -157,13 +156,10 @@ fn lock_beside(dest: &Path) -> Result<File> {
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     loop {
-        // SAFETY: flock on a descriptor this function owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(anyhow!(err).context(format!("locking {}", path.display())));
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(anyhow!(err).context(format!("locking {}", path.display()))),
         }
     }
 }

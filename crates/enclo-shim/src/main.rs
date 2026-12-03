@@ -106,9 +106,9 @@ fn main() -> ExitCode {
         [_, command, rest @ ..] if command == "serve" => {
             let (lock_fd, spec) = match rest {
                 [spec] => (None, spec),
-                [flag, fd, spec] if flag == "--lock-fd" => match fd.parse() {
-                    Ok(fd) => (Some(fd), spec),
-                    Err(_) => {
+                [flag, fd, spec] if flag == "--lock-fd" => match lock_fd(fd) {
+                    Some(fd) => (Some(fd), spec),
+                    None => {
                         say!("enclo-shim serve: --lock-fd takes a descriptor number\n{USAGE}");
                         return ExitCode::from(EXIT_USAGE);
                     }
@@ -150,6 +150,18 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_FAILED)
         }
     }
+}
+
+/// The descriptor `--lock-fd` names. Windows passes none: see
+/// `supervisor::windows::adopt_lock`.
+#[cfg(unix)]
+fn lock_fd(value: &str) -> Option<enclo_sys::fs::RawFile> {
+    value.parse().ok()
+}
+
+#[cfg(windows)]
+fn lock_fd(_: &str) -> Option<enclo_sys::fs::RawFile> {
+    None
 }
 
 /// How much of the console log a failure report reads, and shows.

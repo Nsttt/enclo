@@ -21,9 +21,15 @@
 //! Everything outside the extents is zero. [`pack`] leaves out every
 //! 4 KiB block that is zero, whether the file stored it or not, so a
 //! template made on any filesystem packs to the same bytes.
+//!
+//! On Windows the file [`unpack`] makes is marked sparse before it is sized,
+//! since NTFS gives every byte of a plain file's length a cluster, and
+//! [`pack`] reads the whole file, as it does on a filesystem that reports no
+//! holes.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -110,6 +116,12 @@ fn nonzero_extents(file: &mut File, size: u64) -> Result<Vec<(u64, u64)>> {
 /// The next region of `file` at or after `from` that the filesystem says
 /// may hold data, as a start and an end. None when only a hole is left.
 /// A filesystem that cannot say is read whole.
+#[cfg(windows)]
+fn data_region(_: &File, from: u64, size: u64) -> Option<(u64, u64)> {
+    Some((from, size))
+}
+
+#[cfg(unix)]
 fn data_region(file: &File, from: u64, size: u64) -> Option<(u64, u64)> {
     let fd = file.as_raw_fd();
     // SAFETY: lseek on a descriptor this function borrows. It moves the
@@ -137,6 +149,8 @@ pub fn unpack(packed: &[u8], dst: &Path) -> Result<()> {
         .create_new(true)
         .open(dst)
         .with_context(|| format!("creating {}", dst.display()))?;
+    #[cfg(windows)]
+    set_sparse(&out).with_context(|| format!("making {} sparse", dst.display()))?;
     out.set_len(size)
         .with_context(|| format!("sizing {}", dst.display()))?;
     let mut at = 0usize;
@@ -149,6 +163,32 @@ pub fn unpack(packed: &[u8], dst: &Path) -> Result<()> {
     }
     out.sync_all()
         .with_context(|| format!("writing {}", dst.display()))?;
+    Ok(())
+}
+
+/// Marks a file sparse, so the length it is given takes no clusters.
+#[cfg(windows)]
+pub fn set_sparse(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+    let mut returned = 0u32;
+    // SAFETY: a valid handle, no input and no output buffer.
+    let done = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if done == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -256,8 +296,13 @@ mod tests {
         }
         // Sparse: far less on disk than its length. APFS gave these four
         // blocks 4 MiB, so the bound is loose.
-        use std::os::unix::fs::MetadataExt;
-        assert!(std::fs::metadata(&out).unwrap().blocks() * 512 < 64 << 20);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert!(std::fs::metadata(&out).unwrap().blocks() * 512 < 64 << 20);
+        }
+        #[cfg(windows)]
+        assert!(allocated(&out) < 64 << 20);
         // A second unpack does not overwrite.
         assert!(unpack(&bytes, &out).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -288,5 +333,17 @@ mod tests {
         many[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(parse(&many).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The bytes a file takes on disk.
+    #[cfg(windows)]
+    fn allocated(path: &Path) -> u64 {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut high = 0u32;
+        // SAFETY: a NUL-terminated path and a place for the high word.
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+        (u64::from(high) << 32) | u64::from(low)
     }
 }

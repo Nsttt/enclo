@@ -22,7 +22,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -174,10 +173,10 @@ impl Store {
         for entry in entries {
             let name = entry?.file_name();
             let name = name.to_string_lossy();
-            if let Some(digest) = name.strip_suffix(".json") {
-                if let Some(image) = self.get(&digest.replacen('-', ":", 1))? {
-                    images.push(image);
-                }
+            if let Some(digest) = name.strip_suffix(".json")
+                && let Some(image) = self.get(&digest.replacen('-', ":", 1))?
+            {
+                images.push(image);
             }
         }
         images.sort_by_key(|image| std::cmp::Reverse(image.created));
@@ -449,11 +448,8 @@ impl FileLock {
             .write(true)
             .open(path)
             .with_context(|| format!("opening {}", path.display()))?;
-        // SAFETY: flock takes a descriptor this function owns.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(anyhow!(std::io::Error::last_os_error())
-                .context(format!("locking {}", path.display())));
-        }
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
         Ok(FileLock { _file: file })
     }
 }

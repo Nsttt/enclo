@@ -272,10 +272,22 @@ pub struct VmConfig {
     /// `None` gives the guest no network device at all.
     pub net: Option<NetDevice>,
     pub vsock_ports: Vec<VsockPort>,
-    /// The guest's console, kernel messages and what init writes, goes
-    /// here. Guest stdin is not connected.
-    pub console_log: PathBuf,
+    /// Where the guest's console, kernel messages and what init writes,
+    /// goes. Guest stdin is not connected.
+    pub console: Console,
     pub log_level: LogLevel,
+}
+
+/// Where the guest's console goes.
+#[derive(Debug)]
+pub enum Console {
+    /// A file or a named pipe, opened for writing when the VM is built.
+    Path(PathBuf),
+    /// The write end of a pipe this process made. Windows has no named pipe
+    /// a path can open the way Unix does, so there the VM process reads the
+    /// console itself.
+    #[cfg(windows)]
+    Handle(std::os::windows::io::OwnedHandle),
 }
 
 /// A libkrun call that failed.
@@ -494,14 +506,20 @@ unsafe fn build(config: VmConfig) -> Result<ffi::Handle, Error> {
 
         // The console comes first, so it is hvc0, the console the kernel
         // command line names.
-        let console_file = OpenOptions::new()
-            .append(true)
-            .open(&config.console_log)
-            .map_err(|e| Error {
-                call: "opening the console log",
-                message: e.to_string(),
-                detail: Some(config.console_log.display().to_string()),
-            })?;
+        let console_file = match config.console {
+            Console::Path(path) => {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| Error {
+                        call: "opening the console log",
+                        message: e.to_string(),
+                        detail: Some(path.display().to_string()),
+                    })?
+            }
+            #[cfg(windows)]
+            Console::Handle(handle) => std::fs::File::from(handle),
+        };
         // libkrun borrows it until the process ends.
         #[cfg(unix)]
         let console_fd: ffi::RawIo = console_file.into_raw_fd();
@@ -766,7 +784,7 @@ mod tests {
             },
             net: None,
             vsock_ports: Vec::new(),
-            console_log: "console.log".into(),
+            console: Console::Path("console.log".into()),
             log_level: LogLevel::Off,
         }
     }

@@ -14,9 +14,6 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,11 +21,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use enclo_ctl::signal;
 use enclo_ctl::{
     CHANNEL_STDIN, CHANNEL_STDOUT, Code, DATA_CHUNK, Event, ExecReply, Failure, Frame, FreezeReply,
     KillReply, Reason, Request, StreamReply, ThawReply, WaitReply, files, ok_reply, parse_request,
     read_frame, write_data, write_json,
 };
+use enclo_sys::sock::{hung_up, peer_closed};
+use enclo_sys::{UnixListener, UnixStream};
 use serde_json::Value;
 
 use crate::jobs::{ABANDONED_GRACE, Ask, Job, Jobs, StreamIo};
@@ -65,8 +65,7 @@ pub fn bind(dir: &Path) -> Result<UnixListener> {
         Err(e) => return Err(e).context("removing a stale control socket"),
     }
     let listener = UnixListener::bind(&path).context("binding the control socket")?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .context("making the control socket private")?;
+    enclo_sys::fs::set_mode(&path, 0o600).context("making the control socket private")?;
     Ok(listener)
 }
 
@@ -77,51 +76,10 @@ pub fn start(listener: UnixListener, jobs: Arc<Jobs>) -> io::Result<thread::Join
         .spawn(move || accept_all(&listener, &jobs))
 }
 
-/// This process's user, which is the only one let in.
-fn our_uid() -> u32 {
-    // SAFETY: geteuid takes nothing and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
-/// The user at the other end of a Unix socket.
-#[cfg(target_os = "macos")]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: getpeereid writes the two ids and keeps no pointer.
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(uid)
-}
-
-/// The user at the other end of a Unix socket.
-#[cfg(not(target_os = "macos"))]
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    // SAFETY: `ucred` is a plain C struct, and all-zero bytes are a valid
-    // value of it.
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: getsockopt writes at most `len` bytes to `cred` and keeps no
-    // pointer.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(cred.uid)
-}
-
 /// Whether a peer may talk to this supervisor: only its own user, and not
 /// one whose user cannot be told.
-pub fn admit(peer: io::Result<u32>, ours: u32) -> bool {
-    matches!(peer, Ok(uid) if uid == ours)
+pub fn admit<U: PartialEq>(peer: io::Result<U>, ours: &U) -> bool {
+    matches!(peer, Ok(user) if user == *ours)
 }
 
 /// One of the [`MAX_CONNECTIONS`] places. It is given back when it is
@@ -147,7 +105,13 @@ impl Drop for Slot {
 
 fn accept_all(listener: &UnixListener, jobs: &Arc<Jobs>) {
     let open = Arc::new(AtomicUsize::new(0));
-    let ours = our_uid();
+    let ours = match enclo_sys::user::current() {
+        Ok(user) => user,
+        Err(e) => {
+            say!("enclo-shim: the control socket cannot tell who this process runs as: {e}");
+            return;
+        }
+    };
     loop {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -159,7 +123,7 @@ fn accept_all(listener: &UnixListener, jobs: &Arc<Jobs>) {
                 continue;
             }
         };
-        if !admit(peer_uid(&stream), ours) {
+        if !admit(enclo_sys::user::peer(&stream), &ours) {
             continue;
         }
         let Some(slot) = Slot::take(&open, MAX_CONNECTIONS) else {
@@ -264,7 +228,7 @@ fn handle(stream: UnixStream, jobs: &Arc<Jobs>) {
                     bridge(stream, &io, jobs);
                 } else {
                     io.job.request_kill(Ask {
-                        signal: libc::SIGTERM,
+                        signal: signal::TERM,
                         grace: ABANDONED_GRACE,
                     });
                 }
@@ -285,18 +249,18 @@ fn handle(stream: UnixStream, jobs: &Arc<Jobs>) {
         ),
         Request::Shutdown(shutdown) => {
             let reason = shutdown.reason.unwrap_or(Reason::Stop);
-            if shutdown.if_idle {
-                if let Err(running) = jobs.request_shutdown_if_idle(reason, shutdown.grace_ms) {
-                    let failure = Failure::new(
-                        Code::Conflict,
-                        format!(
-                            "{running} command{} running in this sandbox",
-                            if running == 1 { " is" } else { "s are" }
-                        ),
-                    );
-                    refuse(&stream, &failure);
-                    return;
-                }
+            if shutdown.if_idle
+                && let Err(running) = jobs.request_shutdown_if_idle(reason, shutdown.grace_ms)
+            {
+                let failure = Failure::new(
+                    Code::Conflict,
+                    format!(
+                        "{running} command{} running in this sandbox",
+                        if running == 1 { " is" } else { "s are" }
+                    ),
+                );
+                refuse(&stream, &failure);
+                return;
             }
             jobs.repliers.fetch_add(1, Ordering::SeqCst);
             jobs.request_shutdown(reason, shutdown.grace_ms);
@@ -321,71 +285,6 @@ fn killed(targets: &[Arc<Job>], grace: Duration) -> KillReply {
         }
     }
     KillReply { ended, pending }
-}
-
-/// Whether the client hung up. A client that sent something more has not.
-fn peer_closed(stream: &UnixStream) -> bool {
-    let mut pollfd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid entry, and the count says so.
-    if unsafe { libc::poll(&mut pollfd, 1, 0) } <= 0 {
-        return false;
-    }
-    let mut byte = 0u8;
-    // SAFETY: recv writes at most one byte to `byte` and keeps no pointer.
-    let peeked = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            (&mut byte as *mut u8).cast(),
-            1,
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    peeked == 0 || (peeked < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock)
-}
-
-/// Whether the client can no longer read what is sent to it. A client
-/// that only shut its own sending side still can, and is still waiting.
-///
-/// The two hosts tell it apart differently. On macOS `poll` reports a hang
-/// up for both, but a write of nothing fails with EPIPE only when the peer
-/// is gone. On Linux that write succeeds either way, and `poll` reports
-/// POLLHUP only once both directions are shut.
-#[cfg(target_os = "macos")]
-fn hung_up(stream: &UnixStream) -> bool {
-    // SAFETY: a send of no bytes reads nothing from the pointer. The
-    // process ignores SIGPIPE, as Rust programs do, so a peer that is gone
-    // gives EPIPE and no signal.
-    let sent = unsafe {
-        libc::send(
-            stream.as_raw_fd(),
-            [0u8; 1].as_ptr().cast(),
-            0,
-            libc::MSG_DONTWAIT,
-        )
-    };
-    sent < 0
-        && !matches!(
-            io::Error::last_os_error().kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        )
-}
-
-/// Whether the client can no longer read what is sent to it. See the
-/// macOS version for why there are two.
-#[cfg(not(target_os = "macos"))]
-fn hung_up(stream: &UnixStream) -> bool {
-    let mut pollfd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: 0,
-        revents: 0,
-    };
-    // SAFETY: one valid entry, and the count says so.
-    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
-    ready > 0 && pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Waits for a job's record and sends it as the exit event, unless the
@@ -473,7 +372,7 @@ fn bridge(stream: UnixStream, io: &StreamIo, jobs: &Arc<Jobs>) {
         Ok(out) => out,
         Err(_) => {
             io.job.request_kill(Ask {
-                signal: libc::SIGTERM,
+                signal: signal::TERM,
                 grace: ABANDONED_GRACE,
             });
             return;
@@ -497,7 +396,7 @@ fn bridge(stream: UnixStream, io: &StreamIo, jobs: &Arc<Jobs>) {
             let _ = writer.join();
         }
         Err(_) => io.job.request_kill(Ask {
-            signal: libc::SIGTERM,
+            signal: signal::TERM,
             grace: ABANDONED_GRACE,
         }),
     }
@@ -538,7 +437,7 @@ fn pump_out(out: &UnixStream, mux: &Mux, job: &Job, route: &crate::mux::Route, s
                 if write_data(&mut &*out, CHANNEL_STDOUT, piece).is_err() {
                     client = false;
                     job.request_kill(Ask {
-                        signal: libc::SIGTERM,
+                        signal: signal::TERM,
                         grace: ABANDONED_GRACE,
                     });
                     break;
@@ -571,7 +470,7 @@ fn pump_in(stream: &UnixStream, mux: &Mux, io: &StreamIo) {
     let abandon = || {
         if io.job.done().is_none() {
             io.job.request_kill(Ask {
-                signal: libc::SIGTERM,
+                signal: signal::TERM,
                 grace: ABANDONED_GRACE,
             });
         }
@@ -682,41 +581,10 @@ mod tests {
 
     #[test]
     fn a_peer_with_another_uid_or_none_is_refused() {
-        assert!(admit(Ok(501), 501));
-        assert!(!admit(Ok(0), 501));
-        assert!(!admit(Ok(502), 501));
-        assert!(!admit(Err(io::Error::other("no credentials")), 501));
-    }
-
-    #[test]
-    fn the_peer_of_a_socket_pair_is_this_user() {
-        let (ours, _theirs) = UnixStream::pair().unwrap();
-        assert_eq!(peer_uid(&ours).unwrap(), our_uid());
-    }
-
-    #[test]
-    fn a_closed_peer_is_told_from_a_quiet_one_and_from_one_that_wrote() {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        assert!(!peer_closed(&ours));
-        write_json(&mut &theirs, &serde_json::json!({"op": "thaw"})).unwrap();
-        assert!(!peer_closed(&ours));
-        drop(theirs);
-        // Data that was sent before the hangup is still there to read.
-        assert!(!peer_closed(&ours));
-        let _ = read_frame(&mut &ours).unwrap();
-        assert!(peer_closed(&ours));
-    }
-
-    #[test]
-    fn a_peer_that_only_shut_its_sending_side_has_not_hung_up() {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        assert!(!hung_up(&ours));
-        theirs.shutdown(std::net::Shutdown::Write).unwrap();
-        // It reads as the end of the stream, and the peer still listens.
-        assert!(peer_closed(&ours));
-        assert!(!hung_up(&ours));
-        drop(theirs);
-        assert!(hung_up(&ours));
+        assert!(admit(Ok(501), &501));
+        assert!(!admit(Ok(0), &501));
+        assert!(!admit(Ok(502), &501));
+        assert!(!admit(Err(io::Error::other("no credentials")), &501));
     }
 
     #[test]

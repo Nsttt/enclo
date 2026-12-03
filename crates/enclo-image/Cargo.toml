@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 flate2 = "1.1.11"
-libc.workspace = true
 ruzstd = "0.8.2"
 serde.workspace = true
 serde_json.workspace = true
