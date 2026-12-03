@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.1](https://github.com/Nsttt/enclo/compare/v0.5.0...v0.5.1) (2026-12-03)
+
+
+### Fixes
+
+* **agent:** collapse nested ifs into let-chains for clippy 1.100 ([42ba492](https://github.com/Nsttt/enclo/commit/42ba49265ad838eb17431e331770fe9891cdb6ec))
+* **ci:** check every text file out with LF, not just patches ([c5384d4](https://github.com/Nsttt/enclo/commit/c5384d42830614dfd15325b0fa4a672332ef7337))
+* **ci:** check patches out with LF so git apply works on Windows ([f07b0d5](https://github.com/Nsttt/enclo/commit/f07b0d599a39a9935429b9aaeac42de3a040d8c1))
+
 ## [0.5.0](https://github.com/Nsttt/enclo/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
