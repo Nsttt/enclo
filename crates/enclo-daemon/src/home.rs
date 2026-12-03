@@ -31,16 +31,21 @@
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use enclo_sys::fs::DirBuilderExt;
 
 use crate::error::{Code, coded};
 use crate::id::SandboxId;
 
 /// The files of a dist, by the names `make install` and a release give them.
+#[cfg(unix)]
 pub const SHIM: &str = "enclo-shim";
+#[cfg(windows)]
+pub const SHIM: &str = "enclo-shim.exe";
 pub const SYSTEM_IMAGE: &str = "system.erofs";
 pub const ROOT_IMAGE: &str = "rootfs.erofs";
 /// What a release carries in place of the root image: where to download
@@ -142,6 +147,19 @@ impl Home {
     /// the program a sandbox's files name. So both must belong to this user
     /// and be writable by this user only. A directory that does not exist
     /// yet passes: there is nothing in it to rearrange.
+    ///
+    /// On Windows a directory has an ACL and no mode, and this check is not
+    /// made: a home under the user's profile, which is where enclo puts it,
+    /// inherits an ACL that lets in only the user, SYSTEM and the
+    /// administrators. A home set elsewhere with ENCLO_HOME is the user's to
+    /// keep private.
+    #[cfg(windows)]
+    pub fn check_private(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// See the Windows version above for what this checks.
+    #[cfg(unix)]
     pub fn check_private(&self) -> Result<()> {
         // SAFETY: geteuid takes no arguments and cannot fail.
         let me = unsafe { libc::geteuid() };
@@ -536,10 +554,27 @@ fn package_of(exe: &Path) -> Option<PathBuf> {
     if bin.file_name()?.to_str()? != "bin" {
         return None;
     }
-    let owner = fs::metadata(exe).ok()?.uid();
     let libexec = bin.parent()?.join("libexec");
     let package = libexec.join("enclo");
-    for dir in [&libexec, &package] {
+    #[cfg(windows)]
+    {
+        // No owners or modes to check: the directories must be real ones,
+        // not links, and the install's ACL decides who may write to them.
+        for dir in [&libexec, &package] {
+            if !fs::symlink_metadata(dir).ok()?.is_dir() {
+                return None;
+            }
+        }
+        Some(package)
+    }
+    #[cfg(unix)]
+    package_of_unix(exe, &libexec, &package)
+}
+
+#[cfg(unix)]
+fn package_of_unix(exe: &Path, libexec: &Path, package: &Path) -> Option<PathBuf> {
+    let owner = fs::metadata(exe).ok()?.uid();
+    for dir in [libexec, package] {
         // Not followed: a link here could point anywhere.
         let meta = fs::symlink_metadata(dir).ok()?;
         let ours = meta.uid() == owner || meta.uid() == 0;
@@ -547,7 +582,7 @@ fn package_of(exe: &Path) -> Option<PathBuf> {
             return None;
         }
     }
-    Some(package)
+    Some(package.to_path_buf())
 }
 
 /// The source tree a binary at `<repo>/target/{release,debug}/<name>` belongs
@@ -666,6 +701,8 @@ mod tests {
         );
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn a_release_whose_manifest_is_not_signed_by_a_trusted_key_is_refused() {
         // A release tree is found by its manifest. What it holds is used
@@ -710,6 +747,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_package_directory_someone_else_could_have_made_is_passed_over() {
         let tmp = TempDir::new("dist-package-foreign");
@@ -750,6 +788,8 @@ mod tests {
         assert_eq!(located(), in_home);
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn a_binary_in_a_source_tree_falls_back_to_that_tree() {
         let tmp = TempDir::new("dist-repo");
@@ -772,6 +812,7 @@ mod tests {
         assert!(text.contains("make install"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_home_others_can_write_to_is_refused_and_a_private_one_is_made() {
         let tmp = TempDir::new("home-private");

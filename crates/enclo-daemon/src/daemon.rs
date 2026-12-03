@@ -32,14 +32,13 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use enclo_api::connect::{self, SOCKET};
+use enclo_sys::fs::OpenOptionsExt;
 
 use crate::home::Home;
 use crate::server;
@@ -83,10 +82,8 @@ pub fn run(home: Home, system: Option<PathBuf>) -> Result<()> {
     clear_stale(&run_dir, &name, &socket)?;
     let listener = enclo_api::unix::bind(&run_dir, &name)
         .with_context(|| format!("binding {}", socket.display()))?;
-    listener.set_nonblocking(true)?;
     if system.is_some() {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))
+        enclo_sys::fs::set_mode(&socket, 0o660)
             .with_context(|| format!("opening {} to its group", socket.display()))?;
     }
     let bound = inode(&socket).context("reading the socket it bound")?;
@@ -130,13 +127,12 @@ fn take_pid_lock(run_dir: &Path) -> Result<Option<fs::File>> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Ok(None);
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(err)) => {
+            return Err(err).with_context(|| format!("locking {}", path.display()));
         }
-        return Err(err).with_context(|| format!("locking {}", path.display()));
     }
     file.set_len(0)?;
     writeln!(file, "{}", std::process::id())?;
@@ -155,17 +151,31 @@ fn clear_stale(run_dir: &Path, name: &str, socket: &Path) -> Result<()> {
     fs::remove_file(socket).with_context(|| format!("removing the stale {}", socket.display()))
 }
 
+/// What tells one socket file from another put in its place: its device
+/// and inode, and on Windows, where std names no file index, the moment it
+/// was made.
+#[cfg(unix)]
 fn inode(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn inode(path: &Path) -> Option<(u64, u64)> {
+    let made = fs::symlink_metadata(path).ok()?.created().ok()?;
+    let since = made.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((since.as_secs(), u64::from(since.subsec_nanos())))
 }
 
 /// A Unix listener that lets in only this user, or, for the system daemon,
 /// anyone the socket's mode lets open it.
-struct PeerChecked {
+#[cfg(unix)]
+pub(crate) struct PeerChecked {
     inner: tokio::net::UnixListener,
     uid: Option<u32>,
 }
 
+#[cfg(unix)]
 impl axum::serve::Listener for PeerChecked {
     type Io = tokio::net::UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
@@ -199,21 +209,114 @@ impl axum::serve::Listener for PeerChecked {
     }
 }
 
+/// The daemon's socket on Windows, where tokio has no AF_UNIX listener.
+///
+/// A thread accepts with uds_windows and checks each peer's user, and each
+/// connection goes to tokio as a `TcpStream` over the same socket. tokio's
+/// reactor on Windows waits on any socket the same way, through the AFD
+/// driver, and hyper only reads and writes it, so nothing TCP-specific is
+/// ever asked of it.
+#[cfg(windows)]
+pub(crate) struct PeerChecked {
+    accepted: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
+}
+
+#[cfg(windows)]
+impl PeerChecked {
+    fn start(listener: enclo_sys::UnixListener, system: bool) -> io::Result<PeerChecked> {
+        use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+        listener.set_nonblocking(false)?;
+        let ours = enclo_sys::user::current()?;
+        let (send, accepted) = tokio::sync::mpsc::channel(64);
+        std::thread::Builder::new()
+            .name("accept".to_owned())
+            .spawn(move || {
+                loop {
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) => {
+                            eprintln!("enclod: accepting: {e}");
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    };
+                    match enclo_sys::user::peer(&stream) {
+                        Ok(user) if system || user == ours => {}
+                        Ok(_) => {
+                            eprintln!("enclod: refused a connection from another user");
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("enclod: refused a connection whose peer is unknown: {e}");
+                            continue;
+                        }
+                    }
+                    // SAFETY: the socket is open and this is its one owner
+                    // from here on.
+                    let stream =
+                        unsafe { std::net::TcpStream::from_raw_socket(stream.into_raw_socket()) };
+                    if stream.set_nonblocking(true).is_err() || send.blocking_send(stream).is_err()
+                    {
+                        return;
+                    }
+                }
+            })?;
+        Ok(PeerChecked { accepted })
+    }
+}
+
+#[cfg(windows)]
+impl axum::serve::Listener for PeerChecked {
+    type Io = tokio::net::TcpStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Some(stream) = self.accepted.recv().await else {
+                std::future::pending::<()>().await;
+                unreachable!();
+            };
+            match tokio::net::TcpStream::from_std(stream) {
+                Ok(stream) => return (stream, ()),
+                Err(e) => eprintln!("enclod: taking a connection: {e}"),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(())
+    }
+}
+
+/// The daemon's listener for axum, letting in only this user, or anyone
+/// who can open the socket for `system`. Called in the runtime.
+pub(crate) fn listen(listener: enclo_sys::UnixListener, system: bool) -> io::Result<PeerChecked> {
+    #[cfg(unix)]
+    {
+        listener.set_nonblocking(true)?;
+        Ok(PeerChecked {
+            inner: tokio::net::UnixListener::from_std(listener)?,
+            // SAFETY: getuid cannot fail.
+            uid: (!system).then(|| unsafe { libc::getuid() }),
+        })
+    }
+    #[cfg(windows)]
+    {
+        PeerChecked::start(listener, system)
+    }
+}
+
 /// How long requests under way may take once the daemon is exiting.
 const DRAIN: Duration = Duration::from_secs(65);
 
 async fn serve(
     daemon: Arc<Daemon>,
-    listener: std::os::unix::net::UnixListener,
+    listener: enclo_sys::UnixListener,
     socket: PathBuf,
     bound: (u64, u64),
     pid: fs::File,
 ) -> Result<()> {
-    let listener = PeerChecked {
-        inner: tokio::net::UnixListener::from_std(listener)?,
-        // SAFETY: getuid cannot fail.
-        uid: (!daemon.system).then(|| unsafe { libc::getuid() }),
-    };
+    let listener = listen(listener, daemon.system)?;
     let watcher = daemon.clone();
     let watched = socket.clone();
     tokio::spawn(async move {
@@ -244,20 +347,29 @@ async fn serve(
     let stopped = Arc::new(tokio::sync::Notify::new());
     let notify = stopped.clone();
     let stop = async move {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let mut int =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+        #[cfg(unix)]
+        let (mut term, mut int) = (
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+        );
+        // Windows has no SIGTERM. Ctrl+C and Ctrl+Break stand in for both
+        // when the daemon runs in a console, and `enclo` asks it to exit
+        // over the socket otherwise.
+        #[cfg(windows)]
+        let (mut term, mut int) = (
+            tokio::signal::windows::ctrl_break().ok(),
+            tokio::signal::windows::ctrl_c().ok(),
+        );
         let mut look = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
                 _ = look.tick() => {}
                 _ = async { match term.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {
-                    eprintln!("enclod: SIGTERM");
+                    eprintln!("enclod: {}", if cfg!(windows) { "Ctrl+Break" } else { "SIGTERM" });
                     break;
                 }
                 _ = async { match int.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending().await } } => {
-                    eprintln!("enclod: SIGINT");
+                    eprintln!("enclod: {}", if cfg!(windows) { "Ctrl+C" } else { "SIGINT" });
                     break;
                 }
             }

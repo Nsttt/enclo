@@ -39,7 +39,6 @@ fn served(name: &str) -> Served {
     let run = tmp.path().join("r");
     fs::create_dir(&run).unwrap();
     let listener = enclo_api::unix::bind(&run, "s").unwrap();
-    listener.set_nonblocking(true).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -47,7 +46,7 @@ fn served(name: &str) -> Served {
         .unwrap();
     let router = router(daemon.clone());
     runtime.spawn(async move {
-        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let listener = crate::daemon::listen(listener, true).unwrap();
         axum::serve(listener, router).await.unwrap();
     });
     Served {

@@ -1149,7 +1149,7 @@ impl<B: Backend> Tools<B> {
     fn push(&self, args: &Args) -> Result<Reply> {
         args.allow(&["path", "dest", "sandbox", "exclude"])?;
         let path = args.need_text("path")?;
-        if !path.starts_with('/') {
+        if !Path::new(path).is_absolute() {
             bail!(
                 "`path` must be an absolute path of a directory on the user's machine, got {:?}",
                 shown(path)
@@ -1161,9 +1161,11 @@ impl<B: Backend> Tools<B> {
             bail!("{} is not a directory", dir.display());
         }
         let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .and_then(|home| std::fs::canonicalize(home).ok());
-        if dir == Path::new("/") || Some(&dir) == home.as_ref() {
+        // A root of any kind: `/`, or a drive on Windows.
+        if dir.parent().is_none() || Some(&dir) == home.as_ref() {
             bail!(
                 "{} is too wide to push. Name the directory of a project inside it",
                 dir.display()
@@ -3112,19 +3114,26 @@ mod tests {
     fn push_refuses_what_it_should_not_copy() {
         let tools = tools();
         let root = host_tree("guards");
-        let home = std::env::var("HOME").unwrap();
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap();
+        let (root_dir, missing, not_found) = if cfg!(windows) {
+            ("C:\\", "C:\\no\\such\\dir\\anywhere", "cannot find")
+        } else {
+            ("/", "/no/such/dir/anywhere", "No such file")
+        };
         for (arguments, why) in [
             (
                 json!({ "path": "relative/dir" }),
                 "must be an absolute path",
             ),
-            (json!({ "path": "/" }), "too wide to push"),
+            (json!({ "path": root_dir }), "too wide to push"),
             (json!({ "path": home }), "too wide to push"),
             (
                 json!({ "path": root.join("bytes").to_str().unwrap() }),
                 "is not a directory",
             ),
-            (json!({ "path": "/no/such/dir/anywhere" }), "No such file"),
+            (json!({ "path": missing }), not_found),
             (
                 json!({ "path": root.to_str().unwrap(), "dest": "relative" }),
                 "must be an absolute path in the sandbox",

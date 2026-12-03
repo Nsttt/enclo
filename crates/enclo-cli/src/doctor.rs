@@ -5,7 +5,9 @@
 //! 1. the shim and the guest images are where the dist says they are, and
 //!    the root image a release pins is downloaded, if it is not yet,
 //! 2. the hypervisor will let the shim create a VM: on macOS the shim must
-//!    carry the hypervisor entitlement, on Linux `/dev/kvm` must open,
+//!    carry the hypervisor entitlement, on Linux `/dev/kvm` must open, and
+//!    on Windows the Windows Hypervisor Platform must be enabled and its
+//!    hypervisor running,
 //! 3. a throwaway sandbox boots and runs `echo ok`,
 //! 4. it shuts down cleanly, with its disk unmounted,
 //! 5. what confined its VM process, and whether that process ran the
@@ -170,23 +172,31 @@ fn confinement_detail(record: Option<&[u8]>, dist: &Dist) -> Result<String> {
         .map_err(|err| anyhow::anyhow!("the shim's confinement record does not parse: {err}"))?;
     // A release keeps its own libkrun in `lib` beside `libexec`, and the
     // shim must have run that one.
+    // A Windows release keeps them beside the shim, where Windows looks.
     let bundled = dist
         .shim
         .parent()
         .filter(|dir| dir.file_name().is_some_and(|name| name == "libexec"))
-        .and_then(Path::parent)
-        .map(|root| root.join("lib"))
-        .filter(|lib| lib.join("libkrun.2.dylib").is_file())
+        .and_then(|libexec| {
+            if cfg!(windows) {
+                Some(libexec.to_path_buf()).filter(|dir| dir.join("krun.dll").is_file())
+            } else {
+                libexec
+                    .parent()
+                    .map(|root| root.join("lib"))
+                    .filter(|lib| lib.join("libkrun.2.dylib").is_file())
+            }
+        })
         .and_then(|lib| lib.canonicalize().ok());
     let libkrun = record["libkrun"].as_str().map(Path::new);
-    if let (Some(lib), Some(libkrun)) = (&bundled, libkrun) {
-        if !libkrun.starts_with(lib) {
-            bail!(
-                "the shim ran {} and not the libkrun bundled in {}. Install enclo again",
-                libkrun.display(),
-                lib.display()
-            );
-        }
+    if let (Some(lib), Some(libkrun)) = (&bundled, libkrun)
+        && !libkrun.starts_with(lib)
+    {
+        bail!(
+            "the shim ran {} and not the libkrun bundled in {}. Install enclo again",
+            libkrun.display(),
+            lib.display()
+        );
     }
     let libraries = match (&bundled, libkrun) {
         (Some(_), _) => " It ran the libkrun and libkrunfw bundled with this release.".to_owned(),
@@ -198,6 +208,12 @@ fn confinement_detail(record: Option<&[u8]>, dist: &Dist) -> Result<String> {
             "the VM process ran under its Seatbelt profile: it could not open files outside \
              its sandbox's, connect to any IP address, or start a process. The supervisor, \
              which holds the network, is not confined, and nothing limits CPU or I/O.{libraries}"
+        )),
+        Some("job") => Ok(format!(
+            "the VM process ran in a Windows Job object that let it start no process, inside \
+             the sandbox's, which keeps it and the supervisor from other windows, the \
+             clipboard and the desktop. It could still open this user's files and reach the \
+             network.{libraries}"
         )),
         Some("none") => Ok(format!(
             "nothing confines the VM process in this version. A guest that escapes the VM \
@@ -386,7 +402,72 @@ pub fn repair_hypervisor(_home: &Home) -> Repair {
     Repair::Nothing
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Asks the Windows Hypervisor Platform whether its hypervisor runs. Its
+/// library is loaded here, and not linked: on a machine without the
+/// feature, enclo has to start to say how to enable it.
+#[cfg(windows)]
+fn hypervisor(_dist: &Dist) -> Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    /// `WHvGetCapability`, as winhvplatform.h declares it.
+    type GetCapability =
+        unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+    /// `WHvCapabilityCodeHypervisorPresent`.
+    const HYPERVISOR_PRESENT: u32 = 0;
+    const ENABLE: &str = "Enable it in an administrator's PowerShell with `Enable-WindowsOptionalFeature \
+                          -Online -FeatureName HypervisorPlatform`, and restart";
+
+    let name: Vec<u16> = std::ffi::OsStr::new("WinHvPlatform.dll")
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: a NUL-terminated name, from System32 only.
+    let library = unsafe {
+        LoadLibraryExW(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if library.is_null() {
+        bail!("the Windows Hypervisor Platform is not installed. {ENABLE}");
+    }
+    // SAFETY: a library that is loaded, and a NUL-terminated name.
+    let Some(function) = (unsafe { GetProcAddress(library, c"WHvGetCapability".as_ptr().cast()) })
+    else {
+        bail!("WinHvPlatform.dll has no WHvGetCapability. {ENABLE}");
+    };
+    // SAFETY: the function has this signature, whatever GetProcAddress types
+    // it as.
+    let get: GetCapability = unsafe { std::mem::transmute(function) };
+    let mut present = 0i32;
+    let mut written = 0u32;
+    // SAFETY: a buffer of the size given for a BOOL, and a place for the
+    // size written.
+    let result = unsafe {
+        get(
+            HYPERVISOR_PRESENT,
+            (&mut present as *mut i32).cast(),
+            size_of::<i32>() as u32,
+            &mut written,
+        )
+    };
+    if result < 0 {
+        bail!("the Windows Hypervisor Platform did not answer (HRESULT {result:#x}). {ENABLE}");
+    }
+    if present == 0 {
+        bail!(
+            "the Windows Hypervisor Platform is installed and its hypervisor is not running. \
+             Enable virtualization in the firmware, or nested virtualization if this machine is \
+             itself a VM, and check that HypervisorPlatform is enabled. {ENABLE}"
+        );
+    }
+    Ok("the Windows Hypervisor Platform's hypervisor is running".to_owned())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn hypervisor(_dist: &Dist) -> Result<String> {
     match fs::OpenOptions::new()
         .read(true)
@@ -610,6 +691,8 @@ mod tests {
         assert!(shutdown_detail(stopped(false, true, false)).is_err());
     }
 
+    // Unix paths and programs.
+    #[cfg(unix)]
     #[test]
     fn the_confinement_check_says_what_held_the_vm_and_which_libkrun_it_ran() {
         let tmp = TempDir::new("doctor-confinement");

@@ -8,8 +8,6 @@
 //! id. `store::resolve` turns it into one.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
 
 use anyhow::{Context, Result, bail};
 
@@ -40,7 +38,6 @@ impl SandboxId {
 
     /// A new id from the operating system's random source.
     pub fn generate() -> Result<SandboxId> {
-        let mut source = File::open("/dev/urandom").context("opening /dev/urandom")?;
         let mut id = String::from(PREFIX);
         // 248 is the largest multiple of the alphabet's 31 characters that
         // fits in a byte. Bytes at or above it are thrown away, so every
@@ -48,9 +45,7 @@ impl SandboxId {
         let fair = (256 / ALPHABET.len() * ALPHABET.len()) as u8;
         let mut buf = [0u8; 16];
         while id.len() < PREFIX.len() + RANDOM_CHARS {
-            source
-                .read_exact(&mut buf)
-                .context("reading /dev/urandom")?;
+            enclo_sys::process::random(&mut buf).context("reading the system's random source")?;
             for &byte in &buf {
                 if byte < fair && id.len() < PREFIX.len() + RANDOM_CHARS {
                     id.push(ALPHABET[byte as usize % ALPHABET.len()] as char);

@@ -202,34 +202,7 @@ fn expire(d: &Daemon, id: &SandboxId) {
 
 /// When the host last booted, in Unix seconds.
 pub fn host_boot_secs() -> Option<i64> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut tv = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        let mut size = std::mem::size_of::<libc::timeval>();
-        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-        // SAFETY: the pointers and sizes describe `mib` and `tv`.
-        let done = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                2,
-                (&mut tv as *mut libc::timeval).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (done == 0 && tv.tv_sec > 0).then_some(tv.tv_sec)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        stat.lines()
-            .find_map(|line| line.strip_prefix("btime "))
-            .and_then(|secs| secs.trim().parse().ok())
-    }
+    enclo_sys::process::boot_time()
 }
 
 #[cfg(test)]

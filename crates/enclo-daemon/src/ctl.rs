@@ -11,12 +11,11 @@
 //! which `enclo_api::unix` handles for this socket and the daemon's.
 
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use enclo_ctl::{Envelope, Event, Frame, Request, files, read_frame, write_data, write_json};
+use enclo_sys::{AsRawSock, UnixStream};
 use serde_json::Value;
 
 /// How long a frame may take to arrive once its first byte has. A peer
@@ -67,7 +66,7 @@ impl Conn {
     /// The next frame, or `None` when `deadline` passes first. `None` as
     /// the deadline waits for as long as it takes.
     pub fn next_frame(&mut self, deadline: Option<Instant>) -> io::Result<Option<Frame>> {
-        if !wait_readable(self.stream.as_raw_fd(), deadline)? {
+        if !wait_readable(self.stream.as_raw_sock(), deadline)? {
             return Ok(None);
         }
         // The first byte is there. The rest of the frame comes right after
@@ -143,39 +142,17 @@ impl Conn {
     }
 }
 
-/// Waits until `fd` has something to read, or the deadline passes.
-fn wait_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<bool> {
+/// Waits until `sock` has something to read, or the deadline passes. A
+/// hangup or an error is readable too: the read says which.
+fn wait_readable(sock: enclo_sys::RawSock, deadline: Option<Instant>) -> io::Result<bool> {
     loop {
-        let timeout = match deadline {
-            None => -1,
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                // Rounded up, so a wait that has a little time left does not
-                // spin.
-                let ms = left.as_micros().div_ceil(1000);
-                ms.min(i32::MAX as u128) as i32
-            }
-        };
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one pollfd that outlives the call.
-        let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
-        if ready > 0 {
-            // A hangup or an error is readable too: the read says which.
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let mut fds = [enclo_sys::PollFd::new(sock, enclo_sys::poll::IN)];
+        if enclo_sys::poll(&mut fds, left)? > 0 {
             return Ok(true);
         }
-        if ready == 0 {
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(false);
-            }
-            continue;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(false);
         }
     }
 }
@@ -184,10 +161,14 @@ fn wait_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<bool> {
 mod tests {
     use super::*;
     use crate::testing::{TempDir, bind_anywhere};
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::io::{Read, Write};
     use std::thread;
 
+    // A long path is bound from inside its directory, which Windows cannot.
+    #[cfg(unix)]
     #[test]
     fn a_short_path_and_a_long_one_both_connect() {
         let short = TempDir::short("ctl-short");

@@ -194,12 +194,12 @@ pub fn data_dir(home: &Home) -> PathBuf {
 /// The `mkfs.erofs` a pull builds with: the release's own when it has
 /// one, else the one on PATH, else Homebrew's.
 pub fn mkfs_erofs(home: &Home) -> Result<PathBuf> {
-    if let Ok(dist) = Dist::find(home) {
-        if let Some(dir) = dist.shim.parent() {
-            let bundled = dir.join("mkfs.erofs");
-            if bundled.is_file() {
-                return Ok(bundled);
-            }
+    if let Ok(dist) = Dist::find(home)
+        && let Some(dir) = dist.shim.parent()
+    {
+        let bundled = dir.join("mkfs.erofs");
+        if bundled.is_file() {
+            return Ok(bundled);
         }
     }
     let path = std::env::var_os("PATH").unwrap_or_default();

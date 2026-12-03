@@ -23,10 +23,8 @@
 
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +35,7 @@ use enclo_ctl::{
     VmState, parse_reply,
 };
 use enclo_net::Policy;
+use enclo_sys::fs::OpenOptionsExt;
 use serde_json::{Value, json};
 
 use crate::clock;
@@ -305,8 +304,27 @@ fn call_cancellable(
                 // The supervisor holds the lock now, through the descriptor
                 // it inherited. This copy goes.
                 drop(held);
+                // On Windows the supervisor takes the lock itself, and until
+                // it has, the lock looks free, which the next pass would
+                // take for a boot that failed.
+                #[cfg(windows)]
+                wait_for_takeover(&paths.lock());
             }
         }
+    }
+}
+
+/// Waits, for a while at most, until someone else holds the lock: the
+/// supervisor just started, which on Windows takes it itself. A supervisor
+/// that never does has failed, and the caller finds that out next.
+#[cfg(windows)]
+fn wait_for_takeover(lock: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if Lock::is_held(lock).unwrap_or(true) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -605,6 +623,10 @@ pub fn write_spec(home: &Home, dist: &Dist, id: &SandboxId, meta: &Meta) -> Resu
 
 /// Starts `enclo-shim serve --lock-fd N <spec>` in a session of its own,
 /// holding the lock, with its output appended to the boot's log.
+///
+/// On Windows it is `enclo-shim serve <spec>`, which takes the lock itself,
+/// in a process group of its own and in the sandbox's Job object, which
+/// [`kill_group`] ends when the supervisor does not answer.
 pub fn spawn_supervisor(
     dist: &Dist,
     paths: &SandboxPaths,
@@ -618,37 +640,43 @@ pub fn spawn_supervisor(
         .open(paths.shim_log())
         .with_context(|| format!("opening {}", paths.shim_log().display()))?;
     let mut command = Command::new(&dist.shim);
-    command.arg("serve").arg("--lock-fd");
-    let fd = held.inherit_into(&mut command);
-    command
-        .arg(fd.to_string())
-        .arg(spec)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone().context("duplicating the log")?)
-        .stderr(log)
-        // Not the caller's directory: the supervisor must not keep it busy.
-        .current_dir("/");
-    // SAFETY: the closure runs in the forked child before exec and makes one
-    // setsid call, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            // A session of its own: no terminal can signal the supervisor,
-            // and it does not die with the process group that started it.
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    command.arg("serve");
+    #[cfg(unix)]
+    {
+        command.arg("--lock-fd");
+        let fd = held.inherit_into(&mut command);
+        command.arg(fd.to_string());
     }
-    let mut child = command.spawn().map_err(|e| {
-        coded(
-            Code::ImageNotFound,
-            format!(
-                "starting {}: {e}. `enclo doctor` checks the install",
-                dist.shim.display()
-            ),
-        )
-    })?;
+    #[cfg(windows)]
+    let _ = held;
+    command
+        .arg(spec)
+        // Not the caller's directory: the supervisor must not keep it busy.
+        // On Windows, where a working directory cannot be removed, the
+        // directory of every sandbox, which nobody removes.
+        .current_dir(if cfg!(windows) {
+            paths.dir().parent().unwrap_or(paths.dir())
+        } else {
+            std::path::Path::new("/")
+        });
+    // A session of its own: no terminal can signal the supervisor, and it
+    // does not die with the process group that started it.
+    // On Windows, in the sandbox's Job object from its first instruction,
+    // so whatever it starts is too, and [`kill_group`] ends them all.
+    #[cfg(windows)]
+    let job = Some(job_name(paths));
+    #[cfg(unix)]
+    let job: Option<String> = None;
+    let mut child =
+        enclo_sys::process::spawn_detached(&mut command, log, job.as_deref()).map_err(|e| {
+            coded(
+                Code::ImageNotFound,
+                format!(
+                    "starting {}: {e}. `enclo doctor` checks the install",
+                    dist.shim.display()
+                ),
+            )
+        })?;
     // Nobody waits for its status, which says nothing a file does not. But
     // a long-lived caller, which the MCP server is, must collect it, or it
     // stays in the process table.
@@ -846,6 +874,7 @@ fn ended_by_itself(paths: &SandboxPaths, since_ms: u64) -> Stopped {
 
 /// The process group of the processes that hold the lock, from `vm.json`,
 /// or from a 0.1.0 `runner.pid`.
+#[cfg(unix)]
 fn holder_group(paths: &SandboxPaths) -> Option<i32> {
     if let Some(state) = read_vm_state(paths) {
         let group = state.pgid as i32;
@@ -872,6 +901,7 @@ fn old_runner(paths: &SandboxPaths, id: &SandboxId) -> Option<i32> {
 /// Ends the processes that hold the sandbox's lock with SIGTERM, then
 /// SIGKILL, once one of them is recognisably this sandbox's. A group that
 /// is not is left alone, and the error says what holds the lock.
+#[cfg(unix)]
 fn kill_group(paths: &SandboxPaths, id: &SandboxId, started_ms: u64) -> Result<Stopped> {
     let Some(group) = holder_group(paths).filter(|&group| group_is_ours(group, paths, id)) else {
         // Maybe it went down by itself in the meantime.
@@ -1021,15 +1051,83 @@ fn group_commands(group: i32) -> Vec<String> {
     commands
 }
 
+/// No process groups on Windows: the sandbox's Job object stands in for
+/// one, and is the sandbox's by its name. See [`kill_group`].
+#[cfg(windows)]
+fn group_commands(_group: i32) -> Vec<String> {
+    Vec::new()
+}
+
+/// The name of a sandbox's Job object: its directory's, hashed, so two
+/// homes never share one.
+#[cfg(windows)]
+fn job_name(paths: &SandboxPaths) -> String {
+    // FNV-1a, which is stable across builds, unlike std's hasher.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in paths.dir().to_string_lossy().to_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("enclo-sandbox-{hash:016x}")
+}
+
+/// Ends the processes that hold the sandbox's lock: its Job object, and
+/// when there is none, which is when the daemon that started it ran in
+/// another login session, the supervisor and the VM process `vm.json`
+/// names, once each is shown to run `enclo-shim`. Windows has no SIGTERM to
+/// try first: the supervisor was asked to shut down already, and did not
+/// answer.
+#[cfg(windows)]
+fn kill_group(paths: &SandboxPaths, id: &SandboxId, started_ms: u64) -> Result<Stopped> {
+    const KILLED: u32 = 128 + 9;
+    let mut ended = enclo_sys::process::job::terminate(&job_name(paths), KILLED).unwrap_or(false);
+    if !ended && let Some(state) = read_vm_state(paths) {
+        // Both were started with this sandbox's spec on their command
+        // line. Checked and ended through one handle, so a process id that
+        // has passed to another process is never ended for this sandbox.
+        let spec = paths.vm_spec().display().to_string();
+        for pid in [Some(state.pid), state.vm_pid].into_iter().flatten() {
+            let Ok(process) = enclo_sys::process::Process::open(pid) else {
+                continue;
+            };
+            let ours = process
+                .command_line()
+                .is_ok_and(|line| line.contains(&spec));
+            if ours && process.terminate(KILLED).is_ok() {
+                ended = true;
+            }
+        }
+    }
+    if let Ok(Some(_free)) = Lock::acquire_within(&paths.lock(), KILL_WAIT) {
+        if !ended {
+            return Ok(ended_by_itself(paths, started_ms));
+        }
+        return Ok(Stopped {
+            was_running: true,
+            clean: false,
+            forced: true,
+            detail: "its supervisor did not answer, so its processes were ended".to_owned(),
+        });
+    }
+    Err(coded(
+        Code::Conflict,
+        format!(
+            "sandbox {id} is in use, but not by a VM or a command that enclo can find the \
+             processes of, so nothing was stopped. If it is being copied or removed, try \
+             again in a moment"
+        ),
+    ))
+}
+
 /// The command lines of the processes in process group `group`.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn group_commands(group: i32) -> Vec<String> {
     // No /proc here. `ps` prints the group and the whole command line of
     // every process, and an `=` after a column name leaves out its header.
     let Ok(output) = Command::new("ps")
         .args(["-A", "-o", "pgid=", "-o", "command="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
     else {
         return Vec::new();
@@ -1043,11 +1141,14 @@ fn group_commands(group: i32) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
+// The tests stand in for supervisors with shell scripts and process
+// groups, which Windows does not have.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::testing::{Answer, Script, StandIn, TempDir};
     use enclo_ctl::Envelope;
+    use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 

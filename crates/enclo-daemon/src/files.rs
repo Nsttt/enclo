@@ -3,8 +3,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+
+use enclo_sys::fs::{DirBuilderExt, NoFollow, OpenOptionsExt};
 
 /// Creates one directory that only its owner can enter.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -36,34 +37,20 @@ pub fn create_private(path: &Path) -> io::Result<File> {
         .write(true)
         // Fails if the name exists again by now, link or not.
         .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .no_follow()
         .mode(0o600)
         .open(path)
 }
 
 /// Bytes free for this user on the volume that holds `path`.
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL byte"))?;
-    // SAFETY: `stat` is plain data that statvfs fills in, and the path is a
-    // valid C string for the length of the call.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // The casts are no-ops on some platforms and widen on others.
-    #[allow(clippy::unnecessary_cast)]
-    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    enclo_sys::fs::free_space(path)
 }
 
 /// Space the files under `dir` really take on the host, which for a sparse
 /// file is less than its length. Symbolic links are not followed, and a
 /// directory that cannot be read counts as empty.
 pub fn allocated_bytes(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-
     fn walk(dir: &Path, depth: usize) -> u64 {
         let Ok(entries) = fs::read_dir(dir) else {
             return 0;
@@ -73,7 +60,7 @@ pub fn allocated_bytes(dir: &Path) -> u64 {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            total += meta.blocks() * 512;
+            total += enclo_sys::fs::allocated(&entry.path(), &meta);
             // The layout is two levels deep. The limit is for a directory
             // someone else built there.
             if meta.is_dir() && depth < 4 {
@@ -121,11 +108,13 @@ pub fn read_capped(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
     use crate::testing::TempDir;
 
+    #[cfg(unix)]
     #[test]
     fn an_atomic_write_replaces_the_file_and_leaves_nothing_behind() {
         let tmp = TempDir::new("atomic");
@@ -140,6 +129,7 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_under_a_name_about_to_be_written_is_replaced_not_followed() {
         let tmp = TempDir::new("nofollow");

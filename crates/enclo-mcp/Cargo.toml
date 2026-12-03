@@ -12,9 +12,19 @@ anyhow.workspace = true
 enclo-api.workspace = true
 enclo-ctl.workspace = true
 enclo-daemon.workspace = true
-libc.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
+enclo-sys.workspace = true
 enclo-daemon = { workspace = true, features = ["testing"] }
 enclo-tar.workspace = true

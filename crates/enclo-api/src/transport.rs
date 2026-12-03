@@ -12,7 +12,6 @@
 //! TLS arrives in milestone 3.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -20,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use enclo_sys::UnixStream;
 
 /// The command `ssh` runs on a deployed host. With a forced-command key
 /// sshd runs its own and ignores this one.

@@ -27,13 +27,24 @@
 //!
 //! What this does not do: wait in a queue. A caller that finds the lock held
 //! is told so and decides for itself.
+//!
+//! Windows has no descriptor to hand down, and its lock is `LockFileEx` on
+//! a range of bytes, held by the handle that took it. There the starter lets
+//! go once the supervisor runs, and the supervisor and its VM process each
+//! lock a byte of their own: see `enclo-shim`'s `supervisor/windows.rs`. A
+//! lock of the whole file, which is what is taken here, conflicts with
+//! either, so the question "can the lock be taken" means the same.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +64,8 @@ const PROBE_PATIENCE: Duration = Duration::from_millis(10);
 /// unless a child process inherited the descriptor and still has it open.
 #[derive(Debug)]
 pub struct Lock {
+    // Read on Unix, to hand the descriptor down. On Windows it is only held.
+    #[cfg_attr(windows, allow(dead_code))]
     file: File,
 }
 
@@ -61,15 +74,18 @@ impl Lock {
     /// kind `NotFound` means the sandbox is gone.
     pub fn try_acquire(path: &Path) -> io::Result<Option<Lock>> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        if !flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)? {
-            return Ok(None);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
         }
         // `rm` holds the lock while it deletes the sandbox. A caller that
         // opened the file just before would now hold a lock on a file no
         // directory names. Notice that here instead of working on a ghost.
-        let ours = file.metadata()?;
-        let named = fs::metadata(path)?;
-        if (ours.dev(), ours.ino()) != (named.dev(), named.ino()) {
+        if !enclo_sys::fs::same_file(&file, &File::open(path)?)? {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(Some(Lock { file }))
@@ -101,6 +117,7 @@ impl Lock {
     /// only, after the fork, because it is a property of the descriptor and
     /// not of the open file: clearing it in this process would leak the lock
     /// into every other child a thread here happens to start.
+    #[cfg(unix)]
     pub fn inherit_into(&self, command: &mut Command) -> RawFd {
         let fd = self.file.as_raw_fd();
         // SAFETY: the closure runs in the forked child before exec and makes
@@ -128,6 +145,7 @@ impl Lock {
 
     /// Takes over a descriptor inherited from the process that locked it.
     /// Checks that it really is `path` and that the lock really is held.
+    #[cfg(unix)]
     pub fn inherited(fd: RawFd, path: &Path) -> io::Result<Lock> {
         // SAFETY: `fstat` only reads the descriptor table, and the result is
         // checked before the number is treated as a file this process owns.
@@ -162,6 +180,7 @@ impl Lock {
 }
 
 /// `Ok(false)` means the lock is held elsewhere.
+#[cfg(unix)]
 fn flock(fd: RawFd, operation: i32) -> io::Result<bool> {
     loop {
         // SAFETY: flock takes no pointers.
@@ -237,14 +256,12 @@ mod tests {
             .unwrap();
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"").unwrap();
-        assert_ne!(
-            stale.metadata().unwrap().ino(),
-            fs::metadata(&path).unwrap().ino()
-        );
+        assert!(!enclo_sys::fs::same_file(&stale, &File::open(&path).unwrap()).unwrap());
         // The new file locks fine.
         assert!(Lock::try_acquire(&path).unwrap().is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_child_that_inherits_the_descriptor_keeps_the_lock() {
         let tmp = TempDir::new("lock-inherit");
@@ -265,6 +282,7 @@ mod tests {
         assert!(Lock::try_acquire(&path).unwrap().is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_holder_can_free_the_lock_for_the_others() {
         let tmp = TempDir::new("lock-shared");
@@ -291,6 +309,7 @@ mod tests {
         assert!(Lock::try_acquire(&path).unwrap().is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_inherited_descriptor_is_checked_before_it_is_trusted() {
         let tmp = TempDir::new("lock-check");

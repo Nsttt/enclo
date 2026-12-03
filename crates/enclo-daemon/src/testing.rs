@@ -7,9 +7,10 @@
 
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use enclo_ctl::{Frame, files, read_frame, write_json};
+use enclo_sys::{UnixListener, UnixStream};
 use serde_json::Value;
 
 use crate::lock::Lock;
@@ -29,19 +31,26 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn new(name: &str) -> TempDir {
-        TempDir::under(
-            &std::env::temp_dir(),
-            &format!("enclo-cli-test-{name}-{}", std::process::id()),
-        )
+        // Short on Windows, where a socket path in it must fit in 108
+        // bytes and nothing binds one from inside its directory.
+        let stem = if cfg!(windows) {
+            format!("e{}", std::process::id())
+        } else {
+            format!("enclo-cli-test-{name}-{}", std::process::id())
+        };
+        TempDir::under(&std::env::temp_dir(), &stem)
     }
 
     /// One with a short path, under `/tmp`, for a socket whose path has to
     /// fit in `sockaddr_un` without the fork that a long one needs.
     pub fn short(name: &str) -> TempDir {
-        TempDir::under(
-            Path::new("/tmp"),
-            &format!("ecl-{name}-{}", std::process::id()),
-        )
+        // Windows has no /tmp, and its temporary directory is short enough.
+        let parent = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        TempDir::under(&parent, &format!("ecl-{name}-{}", std::process::id()))
     }
 
     fn under(parent: &Path, stem: &str) -> TempDir {
@@ -50,13 +59,17 @@ impl TempDir {
         fs::create_dir_all(&path).unwrap();
         // Whatever the umask of whoever runs the tests: a home that others
         // can write to is refused, and many tests make this their home.
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        enclo_sys::fs::set_mode(&path, 0o700).unwrap();
         // The macOS temporary directory is reached through a symlink. Tests
         // compare paths, so use the real one.
         let path = path.canonicalize().unwrap();
+        // Windows writes a canonical path with `\\?\`, which a socket
+        // path cannot have.
+        #[cfg(windows)]
+        let path = path
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+            .map_or_else(|| path.clone(), PathBuf::from);
         TempDir { path }
     }
 
@@ -78,6 +91,17 @@ pub fn bind_anywhere(path: &Path) -> UnixListener {
     if let Ok(listener) = UnixListener::bind(path) {
         return listener;
     }
+    bind_from_inside(path)
+}
+
+/// Windows has no fork, and no path too long a test makes.
+#[cfg(windows)]
+fn bind_from_inside(path: &Path) -> UnixListener {
+    panic!("{} is too long for a socket", path.display())
+}
+
+#[cfg(unix)]
+fn bind_from_inside(path: &Path) -> UnixListener {
     let dir = fs::File::open(path.parent().unwrap()).unwrap();
     let name = path.file_name().unwrap().as_bytes();
     // SAFETY: socket takes no pointers.
