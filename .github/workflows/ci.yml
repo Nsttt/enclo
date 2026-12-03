@@ -1,16 +1,19 @@
-# Builds and tests enclo on macOS arm64 and Linux x86-64, and builds the
-# macOS release tarball.
+# Builds and tests enclo on macOS arm64, Linux x86-64 and Windows x86-64,
+# and builds their releases.
 #
 # What CI cannot do: boot a sandbox. GitHub's macOS runners are VMs without
-# nested virtualization, so Hypervisor.framework refuses them, and the
+# nested virtualization, so Hypervisor.framework refuses them, its Linux and
+# Windows runners offer no KVM and no Windows Hypervisor Platform, and the
 # scripts that boot real VMs (make m0, make e2e) run on real machines and
 # are recorded in commit messages. CI runs the unit tests, clippy and
 # rustfmt, and checks that the release builds, is signed, and verifies.
 #
-# The release jobs, one for macOS arm64 and one for Linux x86-64, sign with
+# The release jobs, for macOS arm64, Linux x86-64 and Windows x86-64, sign with
 # the release key, which is the Actions secret ENCLO_RELEASE_SIGNING_KEY,
-# and upload the tarball as an artifact. They never publish a release:
-# that is a person's step, described in docs/releasing.md.
+# and upload the tarball, or the zip, as an artifact. They never publish a
+# release: that is a person's step, described in docs/releasing.md. The
+# Windows release takes the guest images from the Linux one, so it needs
+# that job in the same run.
 #
 # Started by hand, `ref` builds the releases from another ref than the one
 # the workflow runs from, such as a tag made before a release job existed,
@@ -37,7 +40,7 @@ on:
       release:
         description: Which releases to build
         type: choice
-        options: [all, linux, macos]
+        options: [all, linux, macos, windows]
         default: all
 
 concurrency:
@@ -49,7 +52,9 @@ env:
 
 jobs:
   macos:
-    if: github.event_name != 'workflow_dispatch' || inputs.release != 'linux'
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.release == 'all' || inputs.release == 'macos'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -135,7 +140,8 @@ jobs:
   release-macos:
     needs: macos
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.release != 'linux') ||
+      (github.event_name == 'workflow_dispatch' &&
+        (inputs.release == 'all' || inputs.release == 'macos')) ||
       startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     steps:
@@ -277,4 +283,109 @@ jobs:
           path: |
             target/dist/enclo-*-linux-x86_64.tar.gz
             target/dist/enclo-rootfs-*-x86_64.erofs.zst.*
+          if-no-files-found: error
+
+  windows:
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.release == 'all' || inputs.release == 'windows'
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal -c clippy,rustfmt
+      # libkrunfw.dll embeds the guest kernel with C23's #embed, which clang
+      # has had since 19.
+      - name: LLVM
+        run: |
+          $version = if (Get-Command clang -ErrorAction SilentlyContinue) { [int]((clang --version | Select-Object -First 1) -replace '.*version (\d+).*', '$1') } else { 0 }
+          if ($version -lt 19) { choco install llvm -y --no-progress }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-cargo-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/cache
+            guest/out/vmm
+          key: windows-vmm-${{ hashFiles('scripts/build-vmm.ps1', 'scripts/libkrunfw-windows.c', 'scripts/libkrun-windows-hangup.patch') }}
+      - name: The VMM and the guest kernel library
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-vmm.ps1
+      # The guest agent is a Linux program and builds for Linux alone.
+      - name: clippy
+        run: cargo clippy --workspace --exclude enclo-agent --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --workspace --exclude enclo-agent --locked
+
+  release-windows:
+    needs: [windows, release-linux]
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+        (inputs.release == 'all' || inputs.release == 'windows')) ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: LLVM
+        run: |
+          $version = if (Get-Command clang -ErrorAction SilentlyContinue) { [int]((clang --version | Select-Object -First 1) -replace '.*version (\d+).*', '$1') } else { 0 }
+          if ($version -lt 19) { choco install llvm -y --no-progress }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            guest/out/cache
+            guest/out/vmm
+          key: windows-vmm-${{ hashFiles('scripts/build-vmm.ps1', 'scripts/libkrunfw-windows.c', 'scripts/libkrun-windows-hangup.patch') }}
+      # The guest images are the Linux x86-64 release's.
+      - uses: actions/download-artifact@v4
+        with:
+          name: enclo-linux-x86_64
+          path: ${{ runner.temp }}/linux
+      - name: Build the release
+        env:
+          ENCLO_RELEASE_SIGNING_KEY: ${{ secrets.ENCLO_RELEASE_SIGNING_KEY }}
+        run: |
+          if (-not $env:ENCLO_RELEASE_SIGNING_KEY) { throw 'the release key is not available to this run' }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'linux-unpacked'
+          New-Item -ItemType Directory -Force $unpacked | Out-Null
+          $tarball = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'linux') -Filter 'enclo-*-linux-x86_64.tar.gz' | Select-Object -First 1
+          tar -xzf $tarball.FullName -C $unpacked
+          $tree = (Get-ChildItem $unpacked -Directory | Select-Object -First 1).FullName
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1 -Linux $tree
+          if ($LASTEXITCODE -ne 0) { throw 'scripts/release-windows.ps1 failed' }
+      - name: Check it the way a user's enclo does
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Expand-Archive (Get-ChildItem target/dist -Filter 'enclo-*-windows-x86_64.zip').FullName $unpacked
+          $tree = (Get-ChildItem $unpacked -Directory | Select-Object -First 1).FullName
+          & "$tree/bin/enclo.exe" version
+          if ($LASTEXITCODE -ne 0) { throw 'enclo version failed' }
+          # Copies the runtime into a home and checks it against the
+          # signed manifest, which is what a first `enclo` call does. The
+          # runner has no Windows Hypervisor Platform, so the boot check
+          # fails and is ignored.
+          $env:ENCLO_HOME = Join-Path $env:RUNNER_TEMP 'home'
+          & "$tree/bin/enclo.exe" doctor
+          Get-ChildItem (Join-Path $env:ENCLO_HOME 'dist') -ErrorAction Stop
+          # The doctor's exit code is not this step's.
+          $global:LASTEXITCODE = 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enclo-windows-x86_64
+          path: target/dist/enclo-*-windows-x86_64.zip
           if-no-files-found: error
