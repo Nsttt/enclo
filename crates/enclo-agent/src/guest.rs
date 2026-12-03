@@ -267,10 +267,10 @@ fn serve(reader: &mut File, link: &Arc<Wire>, table: &Arc<Table>) -> io::Result<
                 // Under the table's lock, so the group cannot be collected
                 // and its number reused between the check and the kill.
                 let slots = table.lock();
-                if let Some(pgid) = slots.signal_target(stream) {
-                    if let Err(e) = sys::signal_group(pgid, signal.signal) {
-                        eprintln!("enclo-agent: {e}");
-                    }
+                if let Some(pgid) = slots.signal_target(stream)
+                    && let Err(e) = sys::signal_group(pgid, signal.signal)
+                {
+                    eprintln!("enclo-agent: {e}");
                 }
             }
             Some(Body::ExecStdin(input)) => {
@@ -310,10 +310,10 @@ fn serve(reader: &mut File, link: &Arc<Wire>, table: &Arc<Table>) -> io::Result<
             }
             Some(Body::FsThaw(_)) => answer_freeze(link, || sys::thaw(RW_DIR, false)),
             Some(Body::Clock(clock)) => {
-                if clock.unix_ns != 0 {
-                    if let Err(e) = sys::set_clock(clock.unix_ns) {
-                        eprintln!("enclo-agent: {e}");
-                    }
+                if clock.unix_ns != 0
+                    && let Err(e) = sys::set_clock(clock.unix_ns)
+                {
+                    eprintln!("enclo-agent: {e}");
                 }
             }
             other => eprintln!("enclo-agent: ignoring unexpected frame {other:?}"),
@@ -733,10 +733,10 @@ fn teardown(table: &Table, grace_ms: u32) -> (bool, String) {
     clear_the_root(&mut problems);
     // With no process left in it, the namespace goes with its pin, and
     // with it every mount a command made there.
-    if NAMESPACED.load(Ordering::SeqCst) {
-        if let Err(e) = unmount(WORKLOAD_NS.as_bytes(), libc::MNT_DETACH) {
-            problems.push(e.to_string());
-        }
+    if NAMESPACED.load(Ordering::SeqCst)
+        && let Err(e) = unmount(WORKLOAD_NS.as_bytes(), libc::MNT_DETACH)
+    {
+        problems.push(e.to_string());
     }
     let clean = mounts::release_disk(&mut Mounts, ROOT_DIR, RW_DIR, &mut problems);
     if let Err(e) = unmount(LOWER_DIR.as_bytes(), 0) {
