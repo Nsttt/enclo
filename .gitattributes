@@ -1,0 +1,3 @@
+# The libkrun patch is applied with git apply on Windows, where a CRLF
+# checkout would stop its context lines matching the LF source.
+*.patch text eol=lf
