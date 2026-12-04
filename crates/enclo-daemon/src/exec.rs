@@ -100,6 +100,10 @@ const POLL_REPLY_WAIT: Duration = Duration::from_secs(1);
 /// How long a connect may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The script of [`CommandSpec::bash`], with the line as `$1`.
+const BASH_OR_SH: &str =
+    "command -v bash >/dev/null 2>&1 && exec bash -c \"$1\"; exec sh -c \"$1\"";
+
 /// One command to run in the guest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -122,6 +126,22 @@ impl CommandSpec {
     /// A shell command line, run as `sh -c <line>`.
     pub fn shell(line: &str) -> CommandSpec {
         CommandSpec::argv(vec!["sh".to_owned(), "-c".to_owned(), line.to_owned()])
+    }
+
+    /// A shell command line, run as `bash -c <line>` where the sandbox has
+    /// bash, as enclo's image does, and as `sh -c <line>` where it does not.
+    /// What an agent writes is bash more often than not: `pipefail`,
+    /// `${PIPESTATUS[@]}`, `[[ ]]`. And bash says `Exec format error` of a
+    /// binary for another CPU, where busybox's sh reads it as a script and
+    /// reports a syntax error.
+    pub fn bash(line: &str) -> CommandSpec {
+        CommandSpec::argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            BASH_OR_SH.to_owned(),
+            "sh".to_owned(),
+            line.to_owned(),
+        ])
     }
 
     /// An argument vector, run as it is, with the default directory,

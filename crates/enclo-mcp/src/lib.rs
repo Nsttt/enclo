@@ -15,8 +15,8 @@ pub(crate) mod fake;
 
 // The paths the server's files were written against, from when they were
 // one crate with the rest.
+#[cfg(test)]
+pub(crate) use enclo_daemon::testing;
 pub(crate) use enclo_daemon::{
     base64, config, error, exec, home, id, output, push, store, transfer, units, vm,
 };
-#[cfg(test)]
-pub(crate) use enclo_daemon::{ignore, testing};

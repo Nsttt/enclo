@@ -4,7 +4,7 @@
 //! lets Codex call the tools without asking each time.
 //!
 //! It says the same things as the server's own instructions, `mcp.rs`
-//! `INSTRUCTIONS`, in the words a project file uses.
+//! `instructions()`, in the words a project file uses.
 
 /// The block for `CLAUDE.md` or `AGENTS.md`.
 pub const AGENT_GUIDE: &str = "\
@@ -13,16 +13,22 @@ pub const AGENT_GUIDE: &str = "\
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is a Wolfi Linux microVM. Commands run as `user` in /home/user,
-  with passwordless sudo. Node.js, Python, Go, Rust, Java, Ruby, PHP, .NET,
-  Docker, git and gh are installed, and `sudo apk add` installs more. It
-  uses glibc, so most prebuilt Linux binaries run as they are.
+- A sandbox is a Wolfi Linux microVM. Commands run with bash as `user` in
+  /home/user, with passwordless sudo. Node.js, Python, Go, Rust, Java, Ruby,
+  PHP, .NET, Docker, git and gh are installed, and `sudo apk add` installs
+  more. It uses glibc and this computer's CPU, arm64 on Apple silicon, so
+  most prebuilt Linux binaries for that CPU run as they are.
+- Node.js is 24. `nvm install 22`, or `nvm install` by an .nvmrc, switches
+  every later command to another version, and `nvm use` between them.
 - It has internet access and no access to this computer: no directory of it
   is shared. Copy a project in with `push`, which leaves out what .gitignore
   does, and read files back with `read_file`, with `encoding: \"base64\"` for
   binary ones.
 - The sandbox stays up between calls. The first `run` boots it and later
   ones start at once. Files and packages always persist.
+- For a big build, `create` one with more `cpus` and `memory_mib` before
+  the first `run`. `create` with a `name`, set it up and `shutdown` to keep
+  it: a later session starts from a copy with `create` and `from`.
 - Background processes persist while the sandbox is up, and it shuts down
   after 15 minutes with no command running, even if a server in it is still
   serving. Start a server with `nohup CMD > /tmp/server.log 2>&1 &` and use
@@ -72,9 +78,10 @@ mod tests {
 
     #[test]
     fn the_guide_and_the_instructions_say_everything_and_nothing_stale() {
+        let instructions = crate::mcp::instructions();
         for (name, text) in [
             ("AGENT_GUIDE", AGENT_GUIDE),
-            ("INSTRUCTIONS", crate::mcp::INSTRUCTIONS),
+            ("INSTRUCTIONS", instructions.as_str()),
         ] {
             for words in REQUIRED {
                 assert!(
