@@ -33,7 +33,7 @@ seconds, `run` returns a still-running status with an `exec_id`.
 
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `command` | string | | Shell command line executed as `sh -c <command>` by root. Required unless `exec_id` is provided |
+| `command` | string | | Shell command line executed as `bash -c <command>` by `user` (with `sh -c` in an image without bash). Required unless `exec_id` is provided |
 | `sandbox` | string | the session's | Target sandbox ID |
 | `cwd` | string | `/home/user` | Absolute working directory inside the sandbox. Must already exist |
 | `timeout_seconds` | integer | 600 | Maximum runtime in seconds (up to 3600) before the command is stopped with exit code 124 |
@@ -66,7 +66,9 @@ file (including binary files) with `encoding: "base64"`.
 
 Copies a directory from your host machine into a sandbox, merging into any
 existing files at the destination. Files matched by `.gitignore` are skipped,
-while `.git` is included. Prefer `push` over `write_file` for multi-file
+while `.git` is included. A git worktree's `.git`, a file that points at the
+host, is replaced with a copy of the repository it points at, on the
+worktree's branch, so git works in the sandbox as in any checkout. Prefer `push` over `write_file` for multi-file
 projects. If a copy takes longer than 45 seconds, `push` returns an `exec_id`
 that you can pass to `run` to keep waiting or to `stop` to cancel.
 
@@ -82,18 +84,27 @@ that you can pass to `run` to keep waiting or to `stop` to cancel.
 Creates a new sandbox and returns its ID. Without `from`, the sandbox starts
 empty; with `from`, it starts as a copy of the named sandbox's disk. You do not
 need to call `create` before `run` because the session's default sandbox is
-created automatically on first use.
+created automatically on first use, at the default size. For a large build,
+call `create` with more `cpus` and `memory_mib` before the first `run`: the
+first sandbox a session creates becomes the session's sandbox.
+
+Give a sandbox a `name` to keep a set-up environment, such as a Node.js
+version installed with nvm and a project's dependencies. Shut it down once it
+is ready, and a later session can call `create` with `from` set to the name to
+start from a copy instead of setting it up again. A named sandbox is kept
+until it is removed, and `list` shows it in every session.
 
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `from` | string | | ID of any existing sandbox on this machine whose disk should be copied |
+| `from` | string | | ID or name of any existing sandbox on this machine whose disk should be copied |
+| `name` | string | | A name unique on this machine: a lowercase letter, then up to 31 lowercase letters, digits and hyphens |
 | `cpus` | integer | 2 | Number of vCPUs, up to the host's core count |
 | `memory_mib` | integer | 2048 | Memory in MiB, from 128 up to half of host memory |
 | `network` | boolean | `true` | Whether the sandbox has outbound internet access |
 
 ## list
 
-Lists sandboxes created by the MCP tools, showing each sandbox's ID, running
+Lists sandboxes created by the MCP tools, showing each sandbox's ID and name, running
 state, active command count, creation and last-used timestamps, and disk usage.
 The session's default sandbox is marked. Sandboxes created manually with
 `enclo new` are included in the total count but omitted from the list. Takes no

@@ -103,31 +103,53 @@ and shutdown. The sandboxes it creates are kept, and left running, when it
 exits: `enclo ls` lists them and `enclo rm` removes them.
 ";
 
-/// What the model is told about this server before it uses a tool.
-pub const INSTRUCTIONS: &str = "\
+/// What the model is told about this server before it uses a tool. The
+/// CPU is the user's machine's, so it is named at run time.
+pub fn instructions() -> String {
+    let arch = crate::tools::ARCH;
+    let builds = match arch {
+        "aarch64" => "arm64 (aarch64)",
+        "x86_64" => "x64 (x86_64, amd64)",
+        other => other,
+    };
+    format!(
+        "\
 enclo runs commands in sandboxes. A sandbox is a Wolfi Linux microVM with its own disk. It \
 has internet access, and no access to the user's machine, its files or private networks, so it \
-is a safe place to run code you do not trust yet. Commands run as `user` in /home/user, with \
-passwordless sudo. A sandbox stays up between calls: the first run call boots it, and later \
-ones start at once. Files and installed packages always persist. Background processes persist while the sandbox is up, and it shuts \
-down after 15 minutes with no command running, even if a server in it is still serving. So \
-start a server with `nohup CMD > /tmp/server.log 2>&1 &` and use it from later calls. What a \
-background process prints after its command returned is discarded unless it is redirected. \
-Several commands can run at once. Leave `sandbox` out to use this session's sandbox, which is \
-created on first use and kept afterwards. Installed: Node.js 24 with npm, pnpm, bun and deno, \
-Python 3.12 with pip and uv, Go, Rust, Java 21 with Maven and Gradle, Kotlin, Ruby, PHP, \
-Elixir, .NET, R, GCC, Clang, CMake, git, gh, ripgrep, jq, Chromium and ffmpeg, and Docker with \
-Compose, which starts a few seconds after boot. Install more with `sudo apk add`, or with npm \
-or pip, which install into ~/.local without sudo. The system uses glibc, so most prebuilt \
-Linux binaries run as they are. Get code in with `git clone`, with write_file, or with push, \
-which copies a directory from the user's machine and leaves out what .gitignore does. \
-read_file with `encoding: \"base64\"` reads a binary file. The first sandbox downloads \
-enclo's image, which takes a few minutes once: a call that says so is worth repeating a \
-little later. A run call waits at most 45 seconds. A longer \
-command comes back as still running with an exec_id, and calling run again with that exec_id \
-waits for more and returns the output since the last call. The stop tool ends a command and \
-leaves the sandbox up. The shutdown tool powers the sandbox off, and the next run boots it \
-again with its files.";
+is a safe place to run code you do not trust yet. Commands run with bash as `user` in \
+/home/user, with passwordless sudo. A sandbox stays up between calls: the first run call boots \
+it, and later ones start at once. Files and installed packages always persist. Background \
+processes persist while the sandbox is up, and it shuts down after 15 minutes with no command \
+running, even if a server in it is still serving. So start a server with \
+`nohup CMD > /tmp/server.log 2>&1 &` and use it from later calls. What a background process \
+prints after its command returned is discarded unless it is redirected. Several commands can \
+run at once. Leave `sandbox` out to use this session's sandbox, which is created on first use, \
+at the default size, and kept afterwards. For a large build or test suite, such as a monorepo's \
+install and type-check, call create with more cpus and memory_mib before the first run: the \
+first sandbox a session creates becomes its sandbox. Installed: Node.js 24 with npm, pnpm, \
+bun and deno, Python 3.12 with pip and uv, Go, Rust, Java 21 with Maven and Gradle, Kotlin, \
+Ruby, PHP, Elixir, .NET, R, GCC, Clang, CMake, git, gh, ripgrep, jq, Chromium and ffmpeg, and \
+Docker with Compose, which starts a few seconds after boot. For another Node.js version, use \
+nvm: `nvm install 22`, or `nvm install` where an .nvmrc is, installs it and makes it the node, \
+npm and npx of every later command, `nvm use` switches between installed ones, and `nvm use \
+system` goes back to the image's. Install more with `sudo apk add`, or with npm or pip, which \
+install into ~/.local without sudo. The CPU is {arch}, the user's machine's, so download \
+linux {builds} builds: a binary for another CPU does not run, and fails with `Exec format \
+error`. The system uses glibc, so most prebuilt Linux binaries for {arch} run as they are. \
+Get code in with `git clone`, with write_file, or with push, which copies a directory from the \
+user's machine and leaves out what .gitignore does. read_file with `encoding: \"base64\"` \
+reads a binary file. To keep a set-up environment, such as a runtime and a project's \
+dependencies, for later sessions: create a sandbox with a `name`, set it up, call shutdown, \
+and in a later session create with `from` that name, which starts from a copy of its disk. \
+list shows named sandboxes in every session. The first sandbox downloads enclo's image, which \
+takes a few minutes once: a call that says so is worth repeating a little later. A run call \
+waits at most {wait} seconds. A longer command comes back as still running with an exec_id, \
+and calling run again with that exec_id waits for more and returns the output since the last \
+call. The stop tool ends a command and leaves the sandbox up. The shutdown tool powers the \
+sandbox off, and the next run boots it again with its files.",
+        wait = crate::tools::RUN_WAIT.as_secs(),
+    )
+}
 
 /// The server: the protocol in front of the tools.
 pub struct Server<B> {
@@ -301,7 +323,7 @@ fn initialize(params: Option<&Value>) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "enclo", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions(),
     })
 }
 
@@ -1037,6 +1059,14 @@ mod tests {
             "exec_id",
             "The stop tool",
             "The shutdown tool",
+            "bash",
+            "nvm install",
+            "nvm use",
+            "Exec format error",
+            crate::tools::ARCH,
+            "memory_mib",
+            "`name`",
+            "`from`",
         ] {
             assert!(
                 instructions.contains(words),

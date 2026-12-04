@@ -23,7 +23,6 @@ use anyhow::{Result, bail};
 use crate::error::{Code, coded, coded_retry};
 use crate::exec::{EndedBy, ExecResult, Offsets, Progress, Request, Status};
 use crate::id::{ALPHABET, Name, SandboxId};
-use crate::ignore::Rules;
 use crate::output::cap_middle;
 use crate::push::{PushOptions, PushSummary};
 use crate::store::{self, CreateOptions, Info, Meta, State};
@@ -382,7 +381,8 @@ impl Backend for Fake {
             None => {
                 let plan = if inner.plans.is_empty() {
                     Plan {
-                        stdout: format!("ran: {}\n", request.commands[0].argv[2]).into_bytes(),
+                        stdout: format!("ran: {}\n", request.commands[0].argv.last().unwrap())
+                            .into_bytes(),
                         stderr: Vec::new(),
                         ends: Some((Status::Exited, 0)),
                     }
@@ -479,15 +479,8 @@ impl Backend for Fake {
             Some(rest) => format!("/home/user{rest}"),
             None => dest,
         };
-        let mut rules = Rules::new(dir, &options.excludes, options.no_ignore);
-        let mut writer = enclo_tar::Writer::new(Vec::new());
-        let packed = enclo_tar::pack(
-            dir,
-            &mut |path, is_dir| !rules.is_ignored(path, is_dir),
-            false,
-            &mut writer,
-        )?;
-        let bytes = writer.finish()?;
+        let mut bytes = Vec::new();
+        let packed = crate::push::pack(dir, options, &mut bytes)?;
         let mut inner = self.lock();
         if !inner.has(id.as_str()) {
             bail!("sandbox {id} does not exist");
@@ -508,6 +501,7 @@ impl Backend for Fake {
             dest: dest.clone(),
             exec: number,
             ignored: packed.ignored,
+            worktree: packed.worktree,
             ..PushSummary::default()
         };
         while let Some(entry) = reader.next()? {

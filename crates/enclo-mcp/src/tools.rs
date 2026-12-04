@@ -383,6 +383,19 @@ fn vcpus(count: u8) -> String {
     format!("{count} vCPU{}", if count == 1 { "" } else { "s" })
 }
 
+/// The CPU of every sandbox: the user's machine's, since a sandbox is a
+/// virtual machine and not an emulated one.
+pub const ARCH: &str = std::env::consts::ARCH;
+
+/// A sandbox's size and CPU, for the line that says it was made.
+fn shape(meta: &Meta) -> String {
+    format!(
+        "{ARCH}, {}, {} MiB of memory",
+        vcpus(meta.cpus),
+        meta.memory_mib
+    )
+}
+
 /// Adds one output stream to a report, under a line that names it.
 /// `running` says the command has not ended, so more may follow.
 fn section(text: &mut String, name: &str, when: &str, window: &Window, running: bool) {
@@ -513,14 +526,16 @@ impl<B: Backend> Tools<B> {
             other => other.clone(),
         };
         let options = self.backend.session_options()?;
-        let id = SandboxId::parse(&self.backend.create(&options)?.id)?;
+        let meta = self.backend.create(&options)?;
+        let id = SandboxId::parse(&meta.id)?;
         state.session = Some(id.clone());
         let note = match lost {
             Some(old) => format!(
                 "This session's sandbox {old} no longer exists, so sandbox {id} was created \
-                 in its place. It starts empty."
+                 in its place: {}. It starts empty.",
+                shape(&meta)
             ),
-            None => format!("Created sandbox {id} for this session."),
+            None => format!("Created sandbox {id} for this session: {}.", shape(&meta)),
         };
         Ok((id, Some(note)))
     }
@@ -569,7 +584,7 @@ impl<B: Backend> Tools<B> {
         if line.trim().is_empty() {
             bail!("`command` is empty");
         }
-        let mut command = CommandSpec::shell(line);
+        let mut command = CommandSpec::bash(line);
         if let Some(timeout) = args.number("timeout_seconds")? {
             if timeout == 0 || timeout > MAX_TIMEOUT_SECS {
                 bail!("`timeout_seconds` must be between 1 and {MAX_TIMEOUT_SECS}, got {timeout}");
@@ -838,7 +853,28 @@ impl<B: Backend> Tools<B> {
     }
 
     fn create(&self, args: &Args) -> Result<Reply> {
-        args.allow(&["from", "cpus", "memory_mib", "network", "image"])?;
+        args.allow(&["from", "cpus", "memory_mib", "network", "image", "name"])?;
+        let name = args
+            .text("name")?
+            .map(|text| {
+                Name::parse(text).map_err(|_| {
+                    anyhow!(
+                        "`name` must be a lowercase letter, then up to 31 lowercase letters, \
+                         digits and hyphens, such as node26-myapp, got {:?}",
+                        shown(text)
+                    )
+                })
+            })
+            .transpose()?;
+        if let Some(name) = &name
+            && self.backend.resolve_name(name)?.is_some()
+        {
+            bail!(
+                "a sandbox is already called {name}. Pass it as `from` to start from a copy \
+                 of it, pass it as `sandbox` to use it, or pick another name",
+                name = name.as_str()
+            );
+        }
         // The same limits the schema states. The store checks them again,
         // and the minimums with them.
         let limits = self.backend.limits();
@@ -893,16 +929,19 @@ impl<B: Backend> Tools<B> {
                 .transpose()?,
             label: Some(LABEL.to_owned()),
             idle_timeout_secs: None,
-            name: None,
+            name,
             make_current: false,
         };
         let meta = self.backend.create(&options)?;
         let id = SandboxId::parse(&meta.id)?;
 
         let mut text = format!(
-            "Created sandbox {id}: {}, {} MiB of memory, network {}",
-            vcpus(meta.cpus),
-            meta.memory_mib,
+            "Created sandbox {id}{}: {}, network {}",
+            meta.name
+                .as_ref()
+                .map(|name| format!(", called {name}"))
+                .unwrap_or_default(),
+            shape(&meta),
             if meta.network { "on" } else { "off" }
         );
         match &meta.forked_from {
@@ -923,6 +962,13 @@ impl<B: Backend> Tools<B> {
                     " It is now this session's sandbox, used by calls that leave `sandbox` out.",
                 );
             }
+        }
+        if let Some(name) = &meta.name {
+            text.push_str(&format!(
+                " It is kept until it is removed, and a later session finds it by its name: \
+                 call shutdown on it once it is set up, and create with from \"{name}\" to \
+                 start from a copy of it."
+            ));
         }
         Ok(Reply::text(text))
     }
@@ -1242,6 +1288,13 @@ impl<B: Backend> Tools<B> {
                         if done.skipped == 1 { " was" } else { "s were" }
                     ));
                 }
+                if done.worktree {
+                    text.push_str(
+                        " The directory is a git worktree, whose .git file points at the \
+                         user's machine, so its repository was copied to .git in its place, \
+                         on the worktree's branch: git works there as in any checkout.",
+                    );
+                }
                 Ok(Reply::text(text))
             }
             Ok(Err(err)) => Err(err),
@@ -1296,9 +1349,14 @@ impl<B: Backend> Tools<B> {
                 .is_some_and(|id| id.as_str() == info.meta.id);
             session_listed |= mine;
             text.push_str(&format!(
-                "\n{} {}  {}  created {}  last used {}  disk {}  {}  {} MiB  network {}",
+                "\n{} {}{}  {}  created {}  last used {}  disk {}  {}  {} MiB  network {}",
                 if mine { "*" } else { " " },
                 info.meta.id,
+                info.meta
+                    .name
+                    .as_ref()
+                    .map(|name| format!(" ({name})"))
+                    .unwrap_or_default(),
                 state_word(info.state, info.commands),
                 info.meta.created,
                 info.last_used.as_deref().unwrap_or("never"),
@@ -1543,9 +1601,10 @@ pub fn definitions(limits: Limits) -> Value {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "A shell command line, run as `sh -c <command>` by \
-                                        `user`, who has passwordless sudo. Required unless \
-                                        exec_id is given.",
+                        "description": "A shell command line, run as `bash -c <command>` \
+                                        by `user`, who has passwordless sudo, or with sh in \
+                                        an image without bash. Required unless exec_id is \
+                                        given.",
                     },
                     "sandbox": sandbox_property(),
                     "cwd": {
@@ -1580,15 +1639,31 @@ pub fn definitions(limits: Limits) -> Value {
             "title": "Create a sandbox",
             "description": "Create another sandbox and return its id: an empty one, or a \
                             copy of an existing sandbox's disk with `from`. Not needed \
-                            before run: this session's sandbox is created on first use.",
+                            before run: this session's sandbox is created on first use, at \
+                            the default size. For a large build or test suite, create one \
+                            with more cpus and memory_mib before the first run: the first \
+                            sandbox a session creates becomes this session's sandbox. Give \
+                            it a `name` to keep a set-up environment for later sessions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "from": {
                         "type": "string",
-                        "description": "The id of a sandbox to copy the disk of, any \
-                                        sandbox on this machine. It must be stopped: call \
+                        "description": "The id or name of a sandbox to copy the disk of, \
+                                        any sandbox on this machine: its files and installed \
+                                        packages come with it. It must be stopped: call \
                                         shutdown first if it is running.",
+                    },
+                    "name": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                        "description": "A name for it, unique on this machine, such as \
+                                        node26-myapp. A named sandbox is kept until it is \
+                                        removed, list shows it in every session, and \
+                                        `from` and `sandbox` take the name. Name one that \
+                                        holds a set-up environment, such as a runtime and a \
+                                        project's dependencies, so a later session can start \
+                                        from a copy of it instead of setting it up again.",
                     },
                     "cpus": {
                         "type": "integer",
@@ -1722,8 +1797,8 @@ pub fn definitions(limits: Limits) -> Value {
         {
             "name": "list",
             "title": "List sandboxes",
-            "description": "List the sandboxes the enclo tools made: id, whether it is \
-                            running and how many commands, when it was created and last \
+            "description": "List the sandboxes the enclo tools made: id and name, whether \
+                            it is running and how many commands, when it was created and last \
                             used, and disk space. This session's own is marked. The \
                             user's own sandboxes are counted and not listed.",
             "inputSchema": {
@@ -1839,7 +1914,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Created sandbox {FIRST} for this session.\n\
+                "Created sandbox {FIRST} for this session: {ARCH}, 2 vCPUs, 2048 MiB of memory.\n\
                  sandbox {FIRST}, exec 1: exit code 0, ran for 1.2s\n\
                  \nstdout:\nran: echo hi\n"
             )
@@ -1854,7 +1929,8 @@ mod tests {
         assert_eq!(inner.sandboxes.len(), 1);
         assert_eq!(inner.sandboxes[0].label.as_deref(), Some("mcp"));
         let command = &inner.execs[0].request.commands[0];
-        assert_eq!(command.argv, ["sh", "-c", "echo hi"]);
+        assert_eq!(command.argv[..2], ["sh", "-c"]);
+        assert_eq!(command.argv.last().unwrap(), "echo hi");
         assert_eq!((command.cwd.as_str(), command.timeout_secs), ("", 600));
         assert!(command.env.is_empty());
     }
@@ -2542,7 +2618,9 @@ mod tests {
             json!({ "cpus": 4, "memory_mib": 512, "network": false }),
         );
         assert!(
-            text.starts_with(&format!("Created sandbox {FIRST}: 4 vCPUs, 512 MiB")),
+            text.starts_with(&format!(
+                "Created sandbox {FIRST}: {ARCH}, 4 vCPUs, 512 MiB"
+            )),
             "{text}"
         );
         assert!(
@@ -2576,6 +2654,51 @@ mod tests {
     }
 
     #[test]
+    fn a_named_sandbox_is_listed_by_name_and_copied_by_it() {
+        let tools = tools();
+        let text = ok(&tools, "create", json!({ "name": "node26-app", "cpus": 4 }));
+        assert!(
+            text.starts_with(&format!(
+                "Created sandbox {FIRST}, called node26-app: {ARCH}, 4 vCPUs"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("from \"node26-app\""), "{text}");
+        tools
+            .backend
+            .lock()
+            .files
+            .entry(FIRST.to_owned())
+            .or_default()
+            .insert("/home/user/.nvm/ready".to_owned(), b"yes".to_vec());
+
+        let text = ok(&tools, "list", json!({}));
+        assert!(text.contains(&format!("{FIRST} (node26-app)")), "{text}");
+
+        let text = refused(&tools, "create", json!({ "name": "node26-app" }));
+        assert!(text.contains("already called node26-app"), "{text}");
+
+        // A later session copies it by its name.
+        let text = ok(&tools, "create", json!({ "from": "node26-app" }));
+        assert!(
+            text.contains(&format!("a copy of the disk of {FIRST}")),
+            "{text}"
+        );
+        let reply = call(
+            &tools,
+            "read_file",
+            json!({ "sandbox": SECOND, "path": "/home/user/.nvm/ready" }),
+        );
+        assert_eq!(reply.blocks[1], "yes");
+        // And `sandbox` takes the name too.
+        ok(
+            &tools,
+            "run",
+            json!({ "sandbox": "node26-app", "command": "true" }),
+        );
+    }
+
+    #[test]
     fn bad_arguments_to_create_are_refused() {
         let tools = tools();
         for (arguments, why) in [
@@ -2604,7 +2727,15 @@ mod tests {
             ),
             (json!({ "from": "sb_zzzzzzzz" }), "does not exist"),
             (json!({ "from": 3 }), "`from` must be a string"),
-            (json!({ "name": "x" }), "no argument `name`"),
+            (json!({ "labels": "x" }), "no argument `labels`"),
+            (
+                json!({ "name": "Dev" }),
+                "`name` must be a lowercase letter",
+            ),
+            (
+                json!({ "name": "9lives" }),
+                "`name` must be a lowercase letter",
+            ),
         ] {
             let text = refused(&tools, "create", arguments.clone());
             assert!(text.contains(why), "{arguments}: {text}");
@@ -2629,7 +2760,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Created sandbox {FIRST} for this session.\n\
+                "Created sandbox {FIRST} for this session: {ARCH}, 2 vCPUs, 2048 MiB of memory.\n\
                  sandbox {FIRST}: wrote {} bytes to {path}",
                 content.len()
             )
@@ -3195,7 +3326,7 @@ mod tests {
         }
         let text = ok(&tools, "read_file", json!({ "path": "/root/from-base" }));
         assert!(
-            text.starts_with(&format!("Created sandbox {SECOND} for this session.")),
+            text.starts_with(&format!("Created sandbox {SECOND} for this session:")),
             "{text}"
         );
         let session = tools.backend.lock().sandboxes[1].clone();
@@ -3265,7 +3396,7 @@ mod tests {
 
         let text = ok(&tools, "run", json!({ "command": "true" }));
         assert!(
-            text.starts_with(&format!("Created sandbox {SECOND} for this session.")),
+            text.starts_with(&format!("Created sandbox {SECOND} for this session:")),
             "{text}"
         );
     }
