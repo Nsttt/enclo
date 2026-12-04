@@ -449,6 +449,7 @@ pub fn push(
         ignored: packed.ignored,
         skipped: told.skipped + packed.skipped.len() as u64,
         host_skipped: packed.skipped,
+        worktree: packed.worktree,
     })
 }
 

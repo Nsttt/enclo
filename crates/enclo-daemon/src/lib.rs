@@ -67,6 +67,7 @@ pub mod transfer;
 pub mod units;
 pub mod views;
 pub mod vm;
+pub mod worktree;
 
 pub use enclo_api::error;
 

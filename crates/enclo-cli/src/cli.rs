@@ -1337,9 +1337,15 @@ fn push_dir(
         print_doc(&json!({
             "sandbox": id.as_str(), "dest": done.dest, "files": done.files, "dirs": done.dirs,
             "links": done.links, "bytes": done.bytes, "ignored": done.ignored,
-            "skipped": done.skipped,
+            "skipped": done.skipped, "worktree": done.worktree,
         }));
         return Ok(0);
+    }
+    if done.worktree {
+        eprintln!(
+            "enclo: {} is a git worktree: its repository went to .git in its place",
+            dir.display()
+        );
     }
     println!(
         "pushed {} to {} in {id}{}{}",
