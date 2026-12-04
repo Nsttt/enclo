@@ -1,0 +1,9 @@
+# The install scripts are fetched by curl and by PowerShell's irm, which
+# returns text only for a text type. Cached briefly, so a fix reaches people
+# soon after a deploy.
+/install.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300
+/install.ps1
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300
