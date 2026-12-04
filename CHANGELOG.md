@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.6.0](https://github.com/Nsttt/enclo/compare/v0.5.1...v0.6.0) (2026-12-04)
+
+
+### Features
+
+* **guest:** ship nvm so agents can switch Node.js versions ([2938450](https://github.com/Nsttt/enclo/commit/2938450379e53a5733f31911c5e193c5e9dba02d))
+* **install:** install enclo with one command on macOS, Linux and Windows ([512bfcd](https://github.com/Nsttt/enclo/commit/512bfcda392839a8233da6c80737c7a25b3f61c9))
+* **mcp:** run with bash, state the CPU, and name sandboxes for reuse ([e0582f2](https://github.com/Nsttt/enclo/commit/e0582f20d86fa3094a8d0b786deea07fb99dd471))
+* **tar:** pack a tree under a prefix of the archive ([0176ac5](https://github.com/Nsttt/enclo/commit/0176ac51943a5a35ce0c33b1c6262548be3b6f36))
+* **website:** show the install command for the visitor's system ([a6a9c3e](https://github.com/Nsttt/enclo/commit/a6a9c3eb19957778b77b15d43e51ae53637c19f6))
+
+
+### Fixes
+
+* **push:** send a git worktree's repository in place of its gitfile ([7489c3f](https://github.com/Nsttt/enclo/commit/7489c3f3181815350c3038e45be9b3977f9d77cf))
+
+
+### Documentation
+
+* drop the third-party docs reference from PRODUCT.md ([#13](https://github.com/Nsttt/enclo/issues/13)) ([14e2a98](https://github.com/Nsttt/enclo/commit/14e2a98a3413340fb93f22133db94238dee387dd))
+* install with the one-line scripts ([faecfdd](https://github.com/Nsttt/enclo/commit/faecfdd73b1135c971ee95293a08c867711a1953))
+
 ## [0.5.1](https://github.com/Nsttt/enclo/compare/v0.5.0...v0.5.1) (2026-12-03)
 
 
