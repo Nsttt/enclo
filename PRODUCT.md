@@ -65,8 +65,7 @@ with no directory shared and no daemon, is the supporting fact.
 The docs site's visual system is recorded in DESIGN.md. The voice is
 plain, exact and first-hand: it says what was run and what was not, and
 avoids marketing claims. Docs lead with the harness path, not manual or
-from-source use; docs.boat.dev is the reference for good developer
-experience.
+from-source use.
 
 ## Evidence on Hand
 
