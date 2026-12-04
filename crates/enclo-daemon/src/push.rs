@@ -57,6 +57,9 @@ pub struct PushSummary {
     pub skipped: u64,
     /// The host's own skipped paths, for a message.
     pub host_skipped: Vec<(PathBuf, &'static str)>,
+    /// The tree was a git worktree, whose `.git` file was replaced with
+    /// its repository. See `worktree.rs`.
+    pub worktree: bool,
 }
 
 /// Where a push of `dir` lands when no destination is named:
@@ -135,13 +138,7 @@ pub fn push(
     // over, and its exit says why.
     let packed = {
         let mut writer = enclo_tar::Writer::new(Frames::new(&mut conn));
-        enclo_tar::pack(
-            &dir,
-            &mut |path, is_dir| !rules.is_ignored(path, is_dir),
-            false,
-            &mut writer,
-        )
-        .and_then(|summary| {
+        pack_tree(&dir, &mut rules, &mut writer).and_then(|summary| {
             // `finish` flushes the frames writer too.
             writer.finish()?;
             Ok(summary)
@@ -177,7 +174,55 @@ pub fn push(
         ignored: packed.ignored,
         skipped: told.skipped + packed.skipped.len() as u64,
         host_skipped: packed.skipped,
+        worktree: packed.worktree,
     })
+}
+
+/// What [`pack_tree`] put in the archive.
+pub(crate) struct Tree {
+    pub ignored: u64,
+    pub skipped: Vec<(PathBuf, &'static str)>,
+    pub worktree: bool,
+}
+
+/// Writes the tree under `dir` to `writer`, less what `rules` leave out.
+/// A git worktree's `.git` file goes as its repository instead.
+fn pack_tree<W: Write>(
+    dir: &Path,
+    rules: &mut Rules,
+    writer: &mut enclo_tar::Writer<W>,
+) -> Result<Tree, enclo_tar::Error> {
+    let git = Path::new(".git");
+    // An `--exclude` of `.git`, or of `.git/`, which the repository will be,
+    // leaves the repository out too.
+    let worktree = if rules.is_ignored(git, false) || rules.is_ignored(git, true) {
+        None
+    } else {
+        crate::worktree::of(dir)
+    };
+    let summary = enclo_tar::pack(
+        dir,
+        &mut |path, is_dir| !(worktree.is_some() && path == git) && !rules.is_ignored(path, is_dir),
+        false,
+        writer,
+    )?;
+    let mut tree = Tree {
+        ignored: summary.ignored,
+        skipped: summary.skipped,
+        worktree: false,
+    };
+    if let Some(worktree) = &worktree {
+        let repo = crate::worktree::pack(
+            worktree,
+            &mut |path, is_dir| !rules.is_ignored(path, is_dir),
+            writer,
+        )?;
+        tree.skipped.extend(repo.skipped);
+        // The `.git` file that was left out is not one the rules left out.
+        tree.ignored = tree.ignored.saturating_sub(1);
+        tree.worktree = true;
+    }
+    Ok(tree)
 }
 
 /// What packing a host directory left out, for a [`PushSummary`].
@@ -185,6 +230,8 @@ pub fn push(
 pub struct Packed {
     pub ignored: u64,
     pub skipped: Vec<(PathBuf, &'static str)>,
+    /// A git worktree's `.git` file went as its repository.
+    pub worktree: bool,
 }
 
 /// The host's half of a push: writes the host directory `dir` to `sink` as
@@ -201,21 +248,17 @@ pub fn pack(dir: &Path, options: &PushOptions, sink: &mut dyn Write) -> Result<P
     }
     let mut rules = Rules::new(&dir, &options.excludes, options.no_ignore);
     let mut writer = enclo_tar::Writer::new(sink);
-    let summary = enclo_tar::pack(
-        &dir,
-        &mut |path, is_dir| !rules.is_ignored(path, is_dir),
-        false,
-        &mut writer,
-    )
-    .and_then(|summary| {
-        writer.finish()?;
-        Ok(summary)
-    })
-    .map_err(anyhow::Error::new)
-    .with_context(|| format!("sending {}", dir.display()))?;
+    let summary = pack_tree(&dir, &mut rules, &mut writer)
+        .and_then(|summary| {
+            writer.finish()?;
+            Ok(summary)
+        })
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("sending {}", dir.display()))?;
     Ok(Packed {
         ignored: summary.ignored,
         skipped: summary.skipped,
+        worktree: summary.worktree,
     })
 }
 
@@ -537,6 +580,92 @@ mod tests {
         );
         assert_eq!(summary.ignored, 2);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_goes_with_its_repository_in_place_of_its_gitfile() {
+        let top = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("enclo-push-worktree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let common = top.join("repo/.git");
+        let own = common.join("worktrees/wt");
+        let wt = top.join("wt");
+        for (path, content) in [
+            (common.join("HEAD"), "ref: refs/heads/main\n".to_owned()),
+            (common.join("config"), "[core]\n\tbare = true\n".to_owned()),
+            (common.join("objects/ab/cd"), "object".to_owned()),
+            (common.join("info/exclude"), "secret\n".to_owned()),
+            (own.join("HEAD"), "ref: refs/heads/feature\n".to_owned()),
+            (own.join("commondir"), "../..\n".to_owned()),
+            (
+                own.join("gitdir"),
+                format!("{}\n", wt.join(".git").display()),
+            ),
+            (wt.join(".git"), format!("gitdir: {}\n", own.display())),
+            (wt.join("main.rs"), "fn main() {}".to_owned()),
+            (wt.join("secret"), "left out by info/exclude".to_owned()),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let entries = |excludes: &[&str]| {
+            let options = PushOptions {
+                excludes: excludes.iter().map(|e| e.to_string()).collect(),
+                no_ignore: false,
+            };
+            let mut bytes = Vec::new();
+            let packed = pack(&wt, &options, &mut bytes).unwrap();
+            let mut reader = enclo_tar::Reader::new(Cursor::new(bytes));
+            let mut files = std::collections::BTreeMap::new();
+            while let Some(entry) = reader.next().unwrap() {
+                let mut data = Vec::new();
+                reader.data().read_to_end(&mut data).unwrap();
+                let kind = if entry.kind == enclo_tar::Kind::Dir {
+                    "dir"
+                } else {
+                    ""
+                };
+                let text = if kind.is_empty() {
+                    String::from_utf8(data).unwrap()
+                } else {
+                    kind.to_owned()
+                };
+                files.insert(String::from_utf8(entry.path).unwrap(), text);
+            }
+            (packed, files)
+        };
+
+        let (packed, files) = entries(&[]);
+        assert!(packed.worktree);
+        assert_eq!(files[".git"], "dir");
+        assert_eq!(files[".git/HEAD"], "ref: refs/heads/feature\n");
+        assert_eq!(files[".git/objects/ab/cd"], "object");
+        assert_eq!(files[".git/config"], "[core]\n\tbare = false\n");
+        assert_eq!(files["main.rs"], "fn main() {}");
+        assert!(
+            !files.contains_key("secret"),
+            "the repository's info/exclude was not read"
+        );
+        assert_eq!(packed.ignored, 1);
+
+        // What is excluded of it stays out, credentials in its config say.
+        let (packed, files) = entries(&[".git/config"]);
+        assert!(packed.worktree);
+        assert!(!files.contains_key(".git/config"));
+        assert_eq!(files[".git/HEAD"], "ref: refs/heads/feature\n");
+
+        // Leaving .git out leaves the repository out. `.git/` matches only
+        // a directory, so the gitfile itself still goes, as it is.
+        for exclude in [".git", ".git/", "/.git/"] {
+            let (packed, files) = entries(&[exclude]);
+            assert!(!packed.worktree, "{exclude}");
+            assert!(
+                !files.keys().any(|path| path.starts_with(".git/")),
+                "{exclude}"
+            );
+        }
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! read the way git reads them, and the patterns of `--exclude`.
 //!
 //! Read: a `.gitignore` in every directory, for its subtree, and
-//! `.git/info/exclude` at the root. Not read: the global excludes file and
+//! `.git/info/exclude` at the root, or a worktree's repository's. Not read: the global excludes file and
 //! git's index, so a file that is ignored and also committed is left out.
 //!
 //! The syntax is git's: comments, blank lines, `!` to negate, a trailing `/`
@@ -13,7 +13,9 @@
 //! path under an ignored directory cannot be included again, since the walk
 //! never enters that directory.
 //!
-//! `.git` itself is not ignored: a pushed checkout is a checkout.
+//! `.git` itself is not ignored: a pushed checkout is a checkout. A
+//! worktree's `.git` file is replaced with its repository: see
+//! `worktree.rs`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -258,7 +260,7 @@ impl Rules {
         let excluded = if no_ignore {
             Vec::new()
         } else {
-            read_patterns(&root.join(".git/info/exclude"), base)
+            read_patterns(&crate::worktree::exclude_file(root), base)
         };
         Rules {
             root: root.to_owned(),
