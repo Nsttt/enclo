@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The tools of the root image that Wolfi does not package: coding agents
-# and Kotlin. Each is pinned in guest/extras.lock, by its URL and SHA-256.
+# The tools of the root image that Wolfi does not package: coding agents,
+# Kotlin and nvm. Each is pinned in guest/extras.lock, by its URL and SHA-256.
 #
 #   guest/extras.sh lock
 #   guest/extras.sh stage ARCH CACHE STAGING
@@ -92,6 +92,19 @@ lock_cursor() {
     rm -rf "$dir"
 }
 
+# nvm, from its release's source archive. GitHub publishes no checksum of
+# that, so its is the SHA-256 of what was downloaded here.
+lock_nvm() {
+    local tag url dir
+    tag=$(fetch https://api.github.com/repos/nvm-sh/nvm/releases/latest | jq -r .tag_name)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "nvm's latest release is '$tag'"
+    url=https://github.com/nvm-sh/nvm/archive/refs/tags/$tag.tar.gz
+    dir=$(mktemp -d)
+    fetch -o "$dir/nvm.tar.gz" "$url"
+    lock_line nvm "${tag#v}" any "$url" "$(sha256 "$dir/nvm.tar.gz")"
+    rm -rf "$dir"
+}
+
 lock() {
     command -v jq >/dev/null || die "jq not found"
     {
@@ -101,6 +114,7 @@ lock() {
         lock_github opencode sst/opencode 'opencode-linux-@ARCH@.tar.gz' "aarch64 x86_64"
         lock_cursor
         lock_github kotlin JetBrains/kotlin 'kotlin-compiler-@VERSION@.zip' any
+        lock_nvm
     } >"$LOCK.tmp"
     mv "$LOCK.tmp" "$LOCK"
     grep -v '^#' "$LOCK" | awk '{print "==> " $1 " " $2 " " $3}' | sort -u
@@ -135,6 +149,13 @@ install_tool() {
             for command in kotlin kotlinc; do
                 ln -sf "/opt/kotlinc/bin/$command" "$staging/usr/local/bin/$command"
             done
+            ;;
+        nvm)
+            # Its scripts only. The `nvm` command, which sources them, is
+            # in guest/rootfs/usr/local/bin.
+            rm -rf "$staging/opt/nvm"
+            mkdir -p "$staging/opt/nvm"
+            tar -xzf "$file" --strip-components=1 -C "$staging/opt/nvm"
             ;;
         *) die "extras.lock names $name, which this script does not know how to install" ;;
     esac
