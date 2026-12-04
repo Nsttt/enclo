@@ -24,7 +24,7 @@ use std::io::{self, Read, Write};
 mod pack;
 mod unpack;
 
-pub use pack::{PackSummary, pack};
+pub use pack::{PackSummary, pack, pack_under};
 pub use unpack::{Dir, MAX_LISTED, Outcome, Policy, Summary, Unpacker, open_dir};
 
 /// The unit of a tar archive.

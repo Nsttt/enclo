@@ -62,6 +62,30 @@ pub fn pack<W: Write>(
     one_filesystem: bool,
     out: &mut Writer<W>,
 ) -> Result<PackSummary, Error> {
+    walk(root, None, filter, one_filesystem, out)
+}
+
+/// As [`pack`], with every path in the archive under `prefix`, a relative
+/// path, and `root` itself stored as `prefix`. `filter` is still asked
+/// about paths relative to `root`, and `skipped` names them under
+/// `prefix`. For a second tree in the same archive as another's subtree.
+pub fn pack_under<W: Write>(
+    root: &Path,
+    prefix: &Path,
+    filter: &mut dyn FnMut(&Path, bool) -> bool,
+    one_filesystem: bool,
+    out: &mut Writer<W>,
+) -> Result<PackSummary, Error> {
+    walk(root, Some(prefix), filter, one_filesystem, out)
+}
+
+fn walk<W: Write>(
+    root: &Path,
+    prefix: Option<&Path>,
+    filter: &mut dyn FnMut(&Path, bool) -> bool,
+    one_filesystem: bool,
+    out: &mut Writer<W>,
+) -> Result<PackSummary, Error> {
     let top = fs::symlink_metadata(root)?;
     if !top.is_dir() {
         return Err(Error::Io(io::Error::new(
@@ -71,7 +95,18 @@ pub fn pack<W: Write>(
     }
     let device = device_of(&top);
     let mut summary = PackSummary::default();
-    out.dir(b".", mode_of(&top), mtime_of(&top))?;
+    match prefix {
+        None => out.dir(b".", mode_of(&top), mtime_of(&top))?,
+        Some(prefix) => {
+            let Some(name) = name_of(prefix) else {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not UTF-8", prefix.display()),
+                )));
+            };
+            out.dir(&name, mode_of(&top), mtime_of(&top))?;
+        }
+    }
     summary.dirs += 1;
 
     // Directories still to read, as paths relative to the root. A stack of
@@ -88,12 +123,17 @@ pub fn pack<W: Write>(
             continue;
         };
         let full = root.join(&relative);
+        // What the archive calls it, and what a skip is reported as.
+        let stored = match prefix {
+            None => relative.clone(),
+            Some(prefix) => prefix.join(&relative),
+        };
         let meta = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
             Err(_) => {
                 summary
                     .skipped
-                    .push((relative, "it vanished while it was read"));
+                    .push((stored, "it vanished while it was read"));
                 continue;
             }
         };
@@ -102,8 +142,8 @@ pub fn pack<W: Write>(
             summary.ignored += 1;
             continue;
         }
-        let Some(name) = name_of(&relative) else {
-            summary.skipped.push((relative, "its name is not UTF-8"));
+        let Some(name) = name_of(&stored) else {
+            summary.skipped.push((stored, "its name is not UTF-8"));
             continue;
         };
         let name = &name[..];
@@ -117,37 +157,35 @@ pub fn pack<W: Write>(
                 Ok(list) => stack.push(list.into_iter()),
                 Err(_) => summary
                     .skipped
-                    .push((relative, "its contents could not be read")),
+                    .push((stored, "its contents could not be read")),
             }
         } else if kind.is_symlink() {
             match fs::read_link(&full) {
                 Ok(target) => {
                     let Some(target) = name_of(&target) else {
-                        summary.skipped.push((relative, "its target is not UTF-8"));
+                        summary.skipped.push((stored, "its target is not UTF-8"));
                         continue;
                     };
                     out.symlink(name, &target, mtime_of(&meta))?;
                     summary.links += 1;
                 }
-                Err(_) => summary
-                    .skipped
-                    .push((relative, "the link could not be read")),
+                Err(_) => summary.skipped.push((stored, "the link could not be read")),
             }
         } else if kind.is_file() {
             let Ok(mut file) = open_no_follow(&full) else {
-                summary.skipped.push((relative, "it could not be opened"));
+                summary.skipped.push((stored, "it could not be opened"));
                 continue;
             };
             // The size as the open file has it, which is what the header
             // promises. A file that changes after this is cut or padded.
             let Ok(opened) = file.metadata() else {
-                summary.skipped.push((relative, "it could not be opened"));
+                summary.skipped.push((stored, "it could not be opened"));
                 continue;
             };
             if !opened.is_file() {
                 summary
                     .skipped
-                    .push((relative, "it changed while it was read"));
+                    .push((stored, "it changed while it was read"));
                 continue;
             }
             let size = opened.len();
@@ -157,7 +195,7 @@ pub fn pack<W: Write>(
         } else {
             summary
                 .skipped
-                .push((relative, "it is a device, a FIFO or a socket"));
+                .push((stored, "it is a device, a FIFO or a socket"));
         }
     }
     Ok(summary)
