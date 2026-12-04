@@ -15,42 +15,64 @@ and run code in it without access to your host files.
 ## 1. Install
 
 <Tabs>
-  <Tab label="macOS">
+  <Tab label="macOS and Linux">
 
-On an Apple silicon Mac with [Homebrew](https://brew.sh):
+```sh
+curl -fsSL https://enclo.nstlopez.com/install.sh | sh
+```
+
+For Apple silicon Macs, and Linux x86-64 with glibc 2.34 or newer (Debian
+12, Ubuntu 22.04, RHEL 9 and later). The script works out which release
+fits the machine, checks the download against the release's `SHA256SUMS`,
+and installs it under `~/.local`, or `/usr/local` when run as root, with no
+sudo. It prints the `PATH` line to add if `~/.local/bin` is not on your
+`PATH`. Options go after `sh -s --`: `--version 0.5.1` installs that
+release, and `--prefix DIR` installs under another directory.
+
+On Linux, your user has to be able to open `/dev/kvm`. If it cannot, the
+script says so: run `sudo usermod -aG kvm "$USER"` and log in again. Linux
+arm64 has no release yet: build from source by following [Building from
+source](./building).
+
+On a Mac, [Homebrew](https://brew.sh) installs the same release:
 
 ```sh
 brew install nsttt/enclo/enclo
 ```
 
-Installation requires internet access and does not need sudo. Homebrew
-installs the release, which carries the VMM. The first sandbox downloads
-the image sandboxes boot, 2.8 GB, once; `enclo image pull default` does it
-ahead of time.
-
   </Tab>
-  <Tab label="Linux">
+  <Tab label="Windows">
 
-For Linux x86-64 with glibc 2.34 or newer (Debian 12, Ubuntu 22.04, RHEL 9
-and later) and a `/dev/kvm` your user can open:
+In PowerShell:
 
-```sh
-curl -fLO https://github.com/Nsttt/homebrew-enclo/releases/download/v0.4.0/enclo-0.4.0-linux-x86_64.tar.gz
-tar -xzf enclo-0.4.0-linux-x86_64.tar.gz
-./enclo-0.4.0-linux-x86_64/install.sh
+```powershell
+irm https://enclo.nstlopez.com/install.ps1 | iex
 ```
 
-`install.sh` installs into `~/.local`, or `/usr/local` when run as root, and
-needs no sudo. It prints the `PATH` line to add if `~/.local/bin` is not on
-your `PATH`. The release carries the VMM and the guest kernel, like the Mac
-one, and the first sandbox downloads the image, 2.8 GB, once.
+For Windows x86-64. The script checks the download against the release's
+`SHA256SUMS`, installs it under `%LOCALAPPDATA%\Programs\enclo`, and adds
+it to your user `PATH`, with no administrator. `$env:ENCLO_VERSION = '0.5.1'`
+before it installs that release.
 
-If your user cannot open `/dev/kvm`, run `sudo usermod -aG kvm "$USER"` and
-log in again. Linux arm64 has no release yet: build from source by
-following [Building from source](./building).
+Sandboxes need the Windows Hypervisor Platform. If it is off, an
+administrator turns it on once, then restarts:
+
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+```
+
+enclo also needs the Microsoft Visual C++ Redistributable, which most
+Windows machines have. The script says when it is missing and how to install
+it.
 
   </Tab>
 </Tabs>
+
+Installation needs internet access. The release carries the VMM, and the
+first sandbox downloads the image sandboxes boot, about 3 GB, once; `enclo
+image pull default` does it ahead of time. Every release, with its
+`SHA256SUMS`, is also on the [releases
+page](https://github.com/Nsttt/homebrew-enclo/releases) to download by hand.
 
 ## 2. Connect your harness
 

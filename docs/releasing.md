@@ -128,9 +128,14 @@ from the Conventional Commits on `main`. Its workflow,
    Then, once step 4 is done, `enclo image pull default` with another
    empty `ENCLO_HOME` checks the download itself.
 4. Publish them: a release `v<version>` on `Nsttt/homebrew-enclo` with both
-   tarballs, the zip and every root image part attached, since `enclo
-   deploy` downloads the Linux tarball from there and every install
-   downloads its image from there, and the cask's `version` and `sha256`
+   tarballs, the zip, every root image part and their `SHA256SUMS`
+   attached, since `enclo deploy` downloads the Linux tarball from there,
+   every install downloads its image from there, and the install scripts
+   on the website (`website/docs/public/install.sh` and `install.ps1`)
+   take the newest release there and refuse a download its `SHA256SUMS`
+   does not match. Make it a draft (`gh release create --draft`), attach
+   everything, and only then publish it: the scripts install the newest
+   published release as soon as it exists. Then the cask's `version` and `sha256`
    changed to match the macOS one, which `scripts/release.sh` prints. The
    cask template is `packaging/homebrew/enclo.rb`. The same files, with a
    `SHA256SUMS`, go on the `v<version>` release of `Nsttt/enclo`, which

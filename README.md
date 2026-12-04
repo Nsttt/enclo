@@ -10,31 +10,34 @@ files.
 
 ### 1. Install
 
-On an Apple Silicon Mac with [Homebrew](https://brew.sh):
+On an Apple silicon Mac, or Linux x86-64 with glibc 2.34 or newer:
 
 ```
-brew install nsttt/enclo/enclo
+curl -fsSL https://enclo.nstlopez.com/install.sh | sh
 ```
 
-This needs internet access and no sudo. The release carries the VMM and
-pins the image sandboxes boot, which is about 4 GB: `enclo setup`, or else
-the first sandbox, downloads it, 2.8 GB compressed, and every later one
-starts from that copy. `enclo image pull default` downloads it ahead of
-time.
-
-On Linux x86-64 with glibc 2.34 or newer and a `/dev/kvm` your user can
-open, install the release tarball:
+On Windows x86-64, in PowerShell:
 
 ```
-curl -fLO https://github.com/Nsttt/homebrew-enclo/releases/download/v0.4.0/enclo-0.4.0-linux-x86_64.tar.gz
-tar -xzf enclo-0.4.0-linux-x86_64.tar.gz
-./enclo-0.4.0-linux-x86_64/install.sh
+irm https://enclo.nstlopez.com/install.ps1 | iex
 ```
 
-It installs into `~/.local`, needs no sudo, and prints the `PATH` line to
-add if `~/.local/bin` is not on your `PATH`. Linux arm64 has no release
-yet: build from a clone, following [Building from source](docs/building.md),
-and run `make install` in place of the `make m0` that ends its steps.
+The scripts pick the release for the machine, check it against the
+release's `SHA256SUMS`, and install it with no sudo and no administrator:
+under `~/.local` on macOS and Linux, which they say to add to `PATH` if it
+is missing, and under `%LOCALAPPDATA%\Programs\enclo` on Windows, which
+goes on the user `PATH`. On a Mac, `brew install nsttt/enclo/enclo`
+installs the same release. The [quickstart](https://enclo.nstlopez.com/guide/quickstart)
+has the options and what each system needs: a `/dev/kvm` your user can
+open on Linux, the Windows Hypervisor Platform on Windows.
+
+This needs internet access. The release carries the VMM and pins the
+image sandboxes boot, which is about 4 GB: `enclo setup`, or else the first
+sandbox, downloads it, about 3 GB compressed, and every later one starts
+from that copy. `enclo image pull default` downloads it ahead of time.
+Linux arm64 has no release yet: build from a clone, following [Building
+from source](docs/building.md), and run `make install` in place of the
+`make m0` that ends its steps.
 
 ### 2. Connect your harness
 
@@ -253,8 +256,10 @@ change what a new sandbox comes with.
 - Native Windows x86-64, with no WSL, on the Windows Hypervisor Platform,
   is built from source and ran on one Windows 11 machine: `enclo doctor`
   passed, sandboxes booted in under a second, and the CLI and the MCP
-  server worked. There is no Windows release yet. [Building
-  enclo](docs/building.md#on-windows) has the steps.
+  server worked. Release 0.5.1 is the first with a Windows zip, which
+  `install.ps1` installs. CI builds it and checks its files against the
+  signed manifest, but it has not been booted on Windows yet. [Building
+  enclo](docs/building.md#on-windows) has the steps to build it.
 - `enclo setup` was run against temporary Claude Code and Codex
   configuration directories, never a real one. A Claude Code session then
   used the server as setup registered it. For Codex, setup wrote the
