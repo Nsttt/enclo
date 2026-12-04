@@ -1,0 +1,24 @@
+#!/bin/bash
+# nvm as a command. nvm is a shell function that changes the PATH of the
+# shell it runs in, which ends with each command a sandbox runs. So this
+# runs it with NVM_SYMLINK_CURRENT, which points $NVM_DIR/current at the
+# version `nvm use` or `nvm install` chose, and $NVM_DIR/current/bin is
+# first on every command's PATH (/etc/enclo/env): the choice holds for
+# every later command. The scripts are pinned in guest/extras.lock.
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+export NVM_SYMLINK_CURRENT=true
+mkdir -p "$NVM_DIR"
+# shellcheck source=/dev/null
+. /opt/nvm/nvm.sh --no-use
+nvm "$@"
+status=$?
+# Back to the image's Node.js: the link goes, so its node is found again.
+case ${1-} in
+    deactivate) rm -f "$NVM_DIR/current" ;;
+    use)
+        if [ "$status" -eq 0 ] && [ "$(nvm current)" = system ]; then
+            rm -f "$NVM_DIR/current"
+        fi
+        ;;
+esac
+exit "$status"

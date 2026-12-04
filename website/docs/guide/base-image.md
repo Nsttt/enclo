@@ -47,6 +47,7 @@ your sandbox for the live value.
 | Tool | Version | Notes |
 | --- | --- | --- |
 | `node` / `npm` / `npx` | Node.js 24.22, npm 12.2 | `npm install -g` installs into `~/.local`, no `sudo` needed |
+| `nvm` | 0.41.0 | `nvm install 22`, or `nvm install` by an `.nvmrc`, makes that version the `node` of every later command. `nvm use system` returns to Node.js 24 |
 | `pnpm` | 11.8 | |
 | `bun` / `bunx` | 1.4.5 | |
 | `deno` | 2.8.2 | |
