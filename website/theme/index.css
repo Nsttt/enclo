@@ -812,8 +812,58 @@ html #nprogress .spinner-icon {
 }
 
 .bk-cmd code::before {
-  content: '$ ';
+  content: attr(data-prompt) ' ';
   color: var(--bk-muted);
+}
+
+/* Step 1. A grid item sizes to its content unless told otherwise: held to
+   the page, a long command scrolls in its box instead of widening it. */
+.bk-install {
+  min-width: 0;
+}
+
+/* Side by side, the left page is too narrow for the curl line at the size
+   of the other commands, so it scales with the page until it fits. */
+@media (width >= 1180px) {
+  .bk-step1 .bk-cmd {
+    font-size: clamp(0.75rem, 1.6vw - 0.55rem, 1.25rem);
+  }
+
+  .bk-step1 .bk-copy {
+    min-width: 5.25rem;
+  }
+}
+
+.bk-note + .bk-note {
+  margin-top: 0.35rem;
+}
+
+/* The link to the other system's command, a button set as a link */
+.bk-switch {
+  font: inherit;
+  color: var(--bk-ink);
+  font-weight: 700;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+}
+
+.bk-switch:hover {
+  text-decoration-thickness: 2px;
+}
+
+.bk-note code {
+  white-space: nowrap;
+  font-family: var(--rp-font-family-mono);
+  font-size: 0.85em;
+  font-weight: 500;
+  color: var(--bk-ink);
+  background: var(--bk-tint);
+  padding: 0.1em 0.35em;
 }
 
 .bk-copy {
@@ -1199,4 +1249,5 @@ html #nprogress .spinner-icon {
     min-width: 0;
     padding: 0 0.75rem;
   }
+
 }
