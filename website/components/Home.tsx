@@ -1,10 +1,44 @@
 import { Link } from '@rspress/core/theme';
 import { useEffect, useRef, useState } from 'react';
 
-const INSTALL = 'brew install nsttt/enclo/enclo';
+const SITE = 'https://enclo.nstlopez.com';
+const BREW = 'brew install nsttt/enclo/enclo';
 const SETUP = 'enclo setup';
 
-function CopyCommand({ command, label }: { command: string; label: string }) {
+/**
+ * The install command for each system. Windows gets PowerShell's: it is on
+ * every Windows, and the scripts work out the rest themselves.
+ */
+const INSTALLS = {
+  unix: {
+    system: 'macOS or Linux',
+    prompt: '$',
+    command: `curl -fsSL ${SITE}/install.sh | sh`,
+  },
+  windows: {
+    system: 'Windows',
+    prompt: 'PS>',
+    command: `irm ${SITE}/install.ps1 | iex`,
+  },
+} as const;
+
+type System = keyof typeof INSTALLS;
+
+function onWindows() {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = nav.userAgentData?.platform || nav.platform || '';
+  return /^win/i.test(platform) || /Windows NT/.test(nav.userAgent);
+}
+
+function CopyCommand({
+  command,
+  label,
+  prompt = '$',
+}: {
+  command: string;
+  label: string;
+  prompt?: string;
+}) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
@@ -27,7 +61,9 @@ function CopyCommand({ command, label }: { command: string; label: string }) {
 
   return (
     <div className="bk-cmd">
-      <code id={`cmd-${label}`}>{command}</code>
+      <code id={`cmd-${label}`} data-prompt={prompt}>
+        {command}
+      </code>
       <button
         type="button"
         className="bk-copy"
@@ -37,6 +73,43 @@ function CopyCommand({ command, label }: { command: string; label: string }) {
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
       </button>
     </div>
+  );
+}
+
+/**
+ * Step 1: the command for the reader's system. The page is rendered with the
+ * macOS and Linux one, and a Windows visitor gets PowerShell's once it loads.
+ * The link under it shows the other, for installing on another machine.
+ */
+function InstallCommand() {
+  const [system, setSystem] = useState<System>('unix');
+
+  useEffect(() => {
+    if (onWindows()) setSystem('windows');
+  }, []);
+
+  const other: System = system === 'unix' ? 'windows' : 'unix';
+  const { prompt, command } = INSTALLS[system];
+
+  return (
+    <>
+      <CopyCommand key={system} command={command} label="install" prompt={prompt} />
+      <p className="bk-note">
+        {system === 'unix' ? (
+          <>
+            For Apple silicon Macs and Linux x86-64, in a terminal. Or with Homebrew:{' '}
+            <code>{BREW}</code>
+          </>
+        ) : (
+          <>For Windows x86-64, in PowerShell, with the Windows Hypervisor Platform turned on.</>
+        )}
+      </p>
+      <p className="bk-note">
+        <button type="button" className="bk-switch" onClick={() => setSystem(other)}>
+          On {INSTALLS[other].system}?
+        </button>
+      </p>
+    </>
   );
 }
 
@@ -184,8 +257,17 @@ function HomeMarkdown() {
         repositories, install packages, and run code inside it without access to your host files.
       </p>
       <h2>1. Install</h2>
+      <p>On an Apple silicon Mac or Linux x86-64:</p>
       <pre>
-        <code>{INSTALL}</code>
+        <code>{INSTALLS.unix.command}</code>
+      </pre>
+      <p>On Windows x86-64, in PowerShell:</p>
+      <pre>
+        <code>{INSTALLS.windows.command}</code>
+      </pre>
+      <p>Or, on a Mac, with Homebrew:</p>
+      <pre>
+        <code>{BREW}</code>
       </pre>
       <h2>2. Connect your harness</h2>
       <pre>
@@ -225,11 +307,7 @@ export function Home() {
           </figure>
           <div className="bk-install">
             <h2 className="bk-visually-hidden">Step 1: install</h2>
-            <CopyCommand command={INSTALL} label="install" />
-            <p className="bk-note">
-              For Apple silicon Macs with Homebrew. On Linux x86-64,{' '}
-              <Link href="/guide/quickstart">install the release tarball</Link>.
-            </p>
+            <InstallCommand />
           </div>
         </div>
 
