@@ -1,0 +1,172 @@
+<!doctype html>
+<!--
+  The link preview card: docs/public/og.png, 1200 by 630, which the
+  og:image and twitter:image tags in rspress.config.ts name. It is the
+  home page's booklet in one ink, with its drawing of a project going from
+  a laptop into a sealed box.
+
+  To change the card, edit this file, then from website/ after pnpm install:
+
+    og/render.sh
+
+  and commit the new docs/public/og.png.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face {
+    font-family: 'Archivo Variable';
+    font-weight: 100 900;
+    src: url('../node_modules/@fontsource-variable/archivo/files/archivo-latin-wght-normal.woff2') format('woff2');
+  }
+  @font-face {
+    font-family: 'JetBrains Mono Variable';
+    font-weight: 100 800;
+    src: url('../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+  }
+
+  :root {
+    --ink: #161616;
+    --ink-2: #3a3a3a;
+    --muted: #626262;
+    --pencil: #8a8a8a;
+    --paper: #ffffff;
+    /* The site's 2px rule, doubled: a preview is shown at about half size. */
+    --rule: 4px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 1200px;
+    height: 630px;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: 'Archivo Variable', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .card {
+    position: absolute;
+    inset: 36px;
+    border: var(--rule) solid var(--ink);
+    display: grid;
+    grid-template-columns: 1fr 430px;
+    grid-template-rows: 1fr auto;
+  }
+
+  .copy {
+    padding: 40px 0 0 52px;
+  }
+
+  .label {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 22px;
+  }
+
+  h1 {
+    font-size: 72px;
+    font-weight: 900;
+    line-height: 0.98;
+    letter-spacing: -0.035em;
+    word-spacing: 0.1em;
+  }
+
+  .lede {
+    margin-top: 22px;
+    max-width: 620px;
+    font-size: 25px;
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+
+  .figure {
+    display: flex;
+    align-items: center;
+    padding: 40px 44px 0 8px;
+  }
+
+  .figure svg { width: 100%; height: auto; }
+
+  .draw {
+    fill: none;
+    stroke: var(--ink);
+    stroke-width: 3;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+  }
+  .draw--pencil { stroke: var(--pencil); stroke-width: 2; }
+  .transfer { stroke-dasharray: 9 9; }
+
+  .foot {
+    grid-column: 1 / -1;
+    display: flex;
+    border-top: var(--rule) solid var(--ink);
+    height: 92px;
+  }
+
+  .cmd {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding: 0 0 0 52px;
+    font-family: 'JetBrains Mono Variable', ui-monospace, monospace;
+    font-size: 23px;
+    font-weight: 500;
+    font-variant-ligatures: none;
+    white-space: nowrap;
+  }
+  .cmd::before { content: '$'; color: var(--muted); margin-right: 16px; }
+
+  .mark {
+    display: flex;
+    align-items: center;
+    flex: none;
+    padding: 0 40px;
+    background: var(--ink);
+    color: var(--paper);
+    font-size: 44px;
+    font-weight: 900;
+    letter-spacing: -0.03em;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="copy">
+      <p class="label">For Claude Code and Codex</p>
+      <h1>Sandboxes for your agent harness</h1>
+      <p class="lede">A microVM on your own machine for each sandbox. Your agent runs code in it with no access to your files.</p>
+    </div>
+    <div class="figure">
+      <svg viewBox="-8 50 504 170" aria-hidden="true">
+        <path class="draw draw--pencil" d="M-8 214H496" />
+        <rect class="draw" x="28" y="58" width="176" height="118" />
+        <rect class="draw draw--pencil" x="40" y="70" width="152" height="94" />
+        <path class="draw" d="M10 190H222L236 206H-4Z" />
+        <path class="draw" d="M4 176H228V190" />
+        <path class="draw" d="M86 104h22l7 8h31v34H86Z" />
+        <path class="draw draw--pencil" d="M96 126h40M96 135h28" />
+        <path class="draw transfer" d="M150 128C214 128 236 140 300 140" />
+        <path class="draw" d="M290 130l12 10-12 10" />
+        <path class="draw" d="M330 108H452V210H330Z" />
+        <path class="draw" d="M452 108 488 80V182L452 210" />
+        <path class="draw" d="M330 108 366 80H488L452 108Z" />
+        <path class="draw draw--pencil" d="M346 194h90" />
+        <text x="391" y="166" text-anchor="middle" font-family="'JetBrains Mono Variable', monospace" font-size="13" fill="#626262">sb_k3m9x2pq</text>
+        <path class="draw" d="M375 140h32" />
+      </svg>
+    </div>
+    <div class="foot">
+      <div class="cmd">curl -fsSL https://enclo.nstlopez.com/install.sh | sh</div>
+      <div class="mark">enclo</div>
+    </div>
+  </div>
+</body>
+</html>
