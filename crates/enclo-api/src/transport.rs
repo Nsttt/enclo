@@ -6,7 +6,8 @@
 //! socket there, so the bytes are the ones a local client sends. D25 has
 //! the reasons. Every request is a new `ssh` process, and they share one
 //! connection through OpenSSH's ControlMaster, kept for a minute after the
-//! last, so only the first request pays for the login.
+//! last, so only the first request pays for the login. Windows' OpenSSH
+//! has no ControlMaster, so there each request logs in on its own.
 //!
 //! What it leaves out: any transport but these two. A TCP listener with
 //! TLS arrives in milestone 3.
@@ -20,6 +21,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use enclo_sys::UnixStream;
+
+/// Whether this machine's `ssh` can share a connection. Windows' OpenSSH
+/// has no ControlMaster: asked for one, it fails to start.
+const MULTIPLEXES: bool = cfg!(unix);
 
 /// The command `ssh` runs on a deployed host. With a forced-command key
 /// sshd runs its own and ignores this one.
@@ -42,13 +47,21 @@ pub struct Ssh {
 impl Ssh {
     /// The `ssh` command for one request.
     pub fn command(&self) -> Command {
+        self.command_with(MULTIPLEXES)
+    }
+
+    /// The `ssh` command, sharing one connection between requests when
+    /// `multiplex` says this machine's `ssh` can.
+    fn command_with(&self, multiplex: bool) -> Command {
         let mut command =
             Command::new(std::env::var_os("ENCLO_SSH").unwrap_or_else(|| "ssh".into()));
-        command
-            .args(["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"])
-            .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
-            .arg("-o")
-            .arg(format!("ControlPath={}/ssh-%C", self.control_dir.display()));
+        command.args(["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15"]);
+        if multiplex {
+            command
+                .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
+                .arg("-o")
+                .arg(format!("ControlPath={}/ssh-%C", self.control_dir.display()));
+        }
         if let Some(port) = self.port {
             command.arg("-p").arg(port.to_string());
         }
@@ -113,7 +126,9 @@ impl Conn {
 
     /// Starts `ssh` for one request.
     pub fn ssh(target: &Ssh) -> Result<Conn> {
-        std::fs::create_dir_all(&target.control_dir).ok();
+        if MULTIPLEXES {
+            std::fs::create_dir_all(&target.control_dir).ok();
+        }
         let mut child = target
             .command()
             .stdin(Stdio::piped())
@@ -275,7 +290,7 @@ mod tests {
             control_dir: "/h/run/ssh".into(),
             remote_command: DIAL_COMMAND.into(),
         };
-        let command = ssh.command();
+        let command = ssh.command_with(true);
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -288,6 +303,29 @@ mod tests {
             joined.contains("-i /k/id -o IdentitiesOnly=yes"),
             "{joined}"
         );
+        assert!(
+            joined.ends_with("-- deploy@host enclo dial-stdio"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn without_controlmaster_each_request_logs_in_alone() {
+        let ssh = Ssh {
+            destination: "deploy@host".into(),
+            port: None,
+            key: None,
+            control_dir: "/h/run/ssh".into(),
+            remote_command: DIAL_COMMAND.into(),
+        };
+        let joined: Vec<String> = ssh
+            .command_with(false)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let joined = joined.join(" ");
+        assert!(!joined.contains("Control"), "{joined}");
+        assert!(joined.contains("BatchMode=yes"), "{joined}");
         assert!(
             joined.ends_with("-- deploy@host enclo dial-stdio"),
             "{joined}"
