@@ -252,6 +252,8 @@ dependencies = [
  "enclo-net",
  "enclo-release",
  "enclo-sys",
+ "enclo-tar",
+ "flate2",
  "libc",
  "serde",
  "serde_json",

@@ -27,6 +27,7 @@ pub mod doctor;
 pub mod guide;
 pub mod setup;
 pub mod uninstall;
+mod zip;
 
 pub use enclo_daemon::{
     base64, clock, config, ctl, error, exec, files, home, id, ignore, lock, output, pull, push,

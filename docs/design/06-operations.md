@@ -91,6 +91,35 @@ A host where you have no root is reached another way. Run the install script
 there, then `enclo context add <name> ssh://user@host` on your own machine.
 That host runs a per-user daemon, with the limits of one.
 
+A Mac or a Windows machine is a deploy target too, and is that second kind
+of host, set up by deploy:
+
+- An Apple silicon Mac with Hypervisor.framework, reached over Remote Login.
+- Windows x86-64 with the Windows Hypervisor Platform on, reached over its
+  OpenSSH Server. Deploy starts nothing but `tar` and `powershell` there,
+  which cmd and PowerShell run alike, whichever is sshd's DefaultShell. It
+  has run with cmd.
+
+Neither needs root, sudo or an administrator, except that Windows keeps the
+keys of a member of Administrators in `administrators_authorized_keys`, which
+only an elevated session writes. An administrator's SSH session is
+elevated, so this matters only for a session that is not, and `--no-key`
+avoids it. Deploy installs the release for the login user the way the
+platform's install script does: `~/.local/lib/enclo/<version>` linked from
+`~/.local/bin/enclo` on a Mac, `%LOCALAPPDATA%\Programs\enclo\<version>`
+behind the junction `current` and on the user PATH on Windows. The forced
+command of the key it authorizes starts that user's own daemon on demand, as
+any client does on a workstation, and a user who already runs enclo there
+shares it. There is no system service, no `enclo` user and no `--grant`.
+`--remove` takes off the versions deploy installed, points the link or
+junction back at the newest version left, and removes the key line.
+`--purge` takes the home only when deploy made it, and otherwise says that
+it left it.
+
+The client can be any of the three platforms. Windows' OpenSSH has no
+ControlMaster, so a client there logs in once per request instead of
+sharing one connection.
+
 Many rented servers have no `/dev/kvm`, and a deploy to one of them ends at
 the preflight with the reason. The table below was read in each provider's
 documentation. None of it was run.
@@ -170,7 +199,7 @@ One artifact per platform, reached three ways.
 | --- | --- | --- |
 | Homebrew | A Mac with Apple Silicon | Milestone 1 |
 | The install script | Linux local mode, or a Mac without Homebrew | Milestone 2 |
-| `enclo deploy <ssh-destination>` | A Linux host with KVM that you own, installed from your own machine over SSH | Milestone 2 |
+| `enclo deploy <ssh-destination>` | A Linux host with KVM, an Apple silicon Mac or a Windows x86-64 machine that you own, installed from your own machine, of any of the three, over SSH | Milestone 2 |
 
 A container image with a compose file is a fourth way. It is written down in
 [its own section](#a-container-image-later) and not built now. deb and rpm

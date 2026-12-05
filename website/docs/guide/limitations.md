@@ -26,8 +26,18 @@ description: Tested platforms, security boundaries, sandbox constraints, and hos
   passed and a sandbox booted in under a second. Release 0.4.0 for Linux
   x86-64 ran from its tarball under WSL2 on Windows 11 with nested KVM,
   where `enclo doctor` passed and commands and Docker ran. Bare metal and
-  other distributions have not run either yet, and neither has `enclo
-  deploy` to a fresh host.
+  other distributions have not run either yet.
+- `enclo deploy` ran between three machines, each one deploying to each,
+  itself included: an M4 Max Mac, a Debian 13 VM with nested KVM, and a
+  Windows 11 x86-64 machine with the Windows Hypervisor Platform. All nine
+  passed `enclo doctor` on the host and a sandbox through the new context,
+  and `--remove` and `--purge` undid them. The builds were 0.6.0 from
+  source, signed with a test key, not a published release. It has run on
+  no other host.
+- A Windows client runs `ssh.exe`, which hangs reading a pipe when it
+  runs inside another SSH session. From a desktop session, as a terminal
+  or a harness starts it, it works. Windows' OpenSSH also has no
+  connection sharing, so each request to a deployed host logs in again.
 
 ## Trust and security
 
