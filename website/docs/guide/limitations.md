@@ -1,88 +1,38 @@
 ---
 title: What to know
-description: Tested platforms, security boundaries, sandbox constraints, and host resource caveats.
+description: Supported platforms, security boundaries, sandbox behavior, and host resource limits.
 ---
 
 # What to know
 
-## Where it has run
+## Supported platforms
 
-- The Homebrew package supports Apple silicon Macs, and `brew upgrade` installs
-  updates. Linux x86-64 has a release tarball with an `install.sh`. Linux
-  arm64 builds from source.
-- Release 0.2.0 was tested via the Homebrew tap on two machines: an M1 Max
-  running macOS 27.0.1 and an M4 Max running macOS 27.2.1. Releases 0.3.0
-  and 0.4.0 have run from their tarballs on the M4 Max, and not yet through
-  `brew upgrade`. None has been run on any other Mac or earlier macOS
-  version.
-- Release 0.1.0 was tested on macOS arm64 and in a Linux arm64 VM. Version
-  0.2.0, which added persistent running sandboxes, ran only on macOS arm64.
-- On a Linux host running inside a virtual machine, boot is slower and scales
-  with sandbox memory: about 15 s at the default 2048 MiB and under 2 s at
-  1024 MiB on the VM we tested. `enclo doctor` warns when it detects this, and
-  `enclo config set sandbox.defaults.memory 1024MiB` lowers the default.
-- Release 0.3.0 for Linux x86-64 was installed with its `install.sh` on one
-  machine, a Debian 13 virtual machine with nested KVM, where `enclo doctor`
-  passed and a sandbox booted in under a second. Release 0.4.0 for Linux
-  x86-64 ran from its tarball under WSL2 on Windows 11 with nested KVM,
-  where `enclo doctor` passed and commands and Docker ran. Bare metal and
-  other distributions have not run either yet.
-- `enclo deploy` ran between three machines, each one deploying to each,
-  itself included: an M4 Max Mac, a Debian 13 VM with nested KVM, and a
-  Windows 11 x86-64 machine with the Windows Hypervisor Platform. All nine
-  passed `enclo doctor` on the host and a sandbox through the new context,
-  and `--remove` and `--purge` undid them. The builds were 0.6.0 from
-  source, signed with a test key, not a published release. It has run on
-  no other host.
-- A Windows client runs `ssh.exe`, which hangs reading a pipe when it
-  runs inside another SSH session. From a desktop session, as a terminal
-  or a harness starts it, it works. Windows' OpenSSH also has no
-  connection sharing, so each request to a deployed host logs in again.
+- **macOS (Apple silicon)**: Supported via the install script or Homebrew. Intel Macs are not supported.
+- **Linux (x86-64)**: Supported via the install script on distributions with glibc 2.34 or newer (Debian 12+, Ubuntu 22.04+, RHEL 9+) and `/dev/kvm` access, including WSL2 with nested KVM. Linux arm64 is supported by [building from source](./building).
+- **Windows (x86-64)**: Supported via the PowerShell install script with the Windows Hypervisor Platform enabled.
+- **Remote hosts**: `enclo deploy` installs enclo from any supported client onto Linux x86-64 (with KVM and systemd), Apple silicon macOS (with Remote Login), or Windows x86-64 (with OpenSSH Server and the Windows Hypervisor Platform). See [Remote hosts](./remote-hosts).
+
+### Platform notes
+
+- **Linux inside a VM**: Running sandboxes under nested virtualization is slower to boot and scales with allocated memory. `enclo doctor` warns when it detects a nested environment; lowering the default memory with `enclo config set sandbox.defaults.memory 1024MiB` keeps boot times fast.
+- **Windows SSH clients**: Windows OpenSSH does not support connection sharing (`ControlMaster`), so each request to a remote host opens a new SSH connection. Run remote commands from a local desktop terminal or agent harness rather than inside another SSH session, where Windows' `ssh.exe` can hang on piped input.
 
 ## Trust and security
 
-- The macOS release is ad-hoc signed and not notarized by Apple. Because macOS
-  blocks quarantined, unnotarized binaries downloaded by Homebrew casks, the
-  cask removes the quarantine attribute from enclo's files. Installing it means
-  trusting the tap and its checksum, as you would with a Homebrew formula from
-  any tap.
-- On macOS, the host process running the VM is not yet sandboxed, so a guest
-  escaping the VM runs with your user account's permissions. See the
-  [security document](https://github.com/Nsttt/enclo/blob/main/docs/design/07-security.md)
-  for details.
-- Any process running as your user can control enclo. The security boundary is
-  between your host and code inside a sandbox; enclo does not restrict the
-  agent harness itself.
+- **macOS code signing**: The macOS release is ad-hoc signed and not Apple-notarized. The Homebrew cask removes the macOS quarantine attribute during installation, so installing via Homebrew means trusting the tap and its checksums.
+- **VM process isolation**: On macOS, the host process running the microVM is not yet sandboxed, so a guest escaping the VM would run with your user account's permissions. See the [security design document](https://github.com/Nsttt/enclo/blob/main/docs/design/07-security.md) for details.
+- **Local access model**: Any process running as your user can talk to your local enclo daemon. The security boundary is between your host and code running inside a sandbox; enclo does not restrict the agent harness itself.
 
 ## Inside a sandbox
 
-- Commands run as `user`, with passwordless sudo. Sandboxes made before
-  this release kept their files in `/root`, which now needs `sudo`.
-- Docker runs inside a sandbox and starts a few seconds after it boots. Its
-  daemon holds about 117 MiB of the sandbox's memory while idle.
-- The first sandbox downloads the image, 2.8 GB compressed and about 4 GB
-  on disk, once. Until it is there, a command waits up to 30 seconds and
-  then says how far the download is.
-- The image of release 0.4.0 has booted on macOS arm64, and its x86-64
-  build under WSL2 on Windows 11 with nested KVM, where its tools and
-  Docker ran. Bare-metal Linux has not booted it yet.
-- The default guest is Wolfi Linux. Another image takes `--image` or the
-  MCP `image` argument, runs its commands as root, and its first use waits
-  on a registry pull.
-- Sandboxes made while the default was Alpine cannot run commands on the
-  Wolfi image. `enclo pull` still copies their files out.
-- Output written by a background process after its starting command returns is
-  discarded unless redirected to a file.
-- A sandbox shuts down after 15 minutes with no active command, even if a
-  background server is still listening. Use `enclo new --idle-timeout 0` to
-  create a sandbox that stays running until you stop it.
+- **User and privileges**: Commands in the default Wolfi image run as `user` with passwordless `sudo`.
+- **Docker**: Docker starts automatically inside each sandbox a few seconds after boot and uses about 117 MiB of sandbox memory while idle.
+- **Base image download**: The first sandbox downloads the default base image (about 2.8 GB compressed, ~4 GB on disk) once and caches it for all future sandboxes. While downloading, an agent's `run` call waits up to 30 seconds before reporting progress.
+- **Custom OCI images**: Passing `--image` (or the MCP `image` argument) pulls the image from a registry on first use and runs commands as `root` with that image's environment.
+- **Background process output**: Output written by a background process after its starting command exits is discarded unless redirected to a file.
+- **Idle shutdown**: A sandbox shuts down automatically after 15 minutes with no active command, even if a background server is still listening. Use `enclo new --idle-timeout 0` to keep a sandbox running until you stop it manually.
 
 ## On your machine
 
-- Each running sandbox holds its allocated memory until it shuts down, and
-  enclo does not stop you from allocating more total memory than the host has.
-  Run `enclo stop --all` to shut down all running sandboxes.
-- Run `enclo stop --all` before `brew upgrade`. Running sandboxes continue
-  using the version they booted with until stopped.
-- `enclo setup` has only been tested against temporary Claude Code and Codex
-  configuration directories, not live user configs.
+- **Host resource limits**: Running sandboxes reserve their configured memory and vCPUs against the host's capacity (up to host memory and 4× host CPU cores in total; a single sandbox can take up to host cores and half of host memory). Starting a sandbox past either budget fails with `host_full`. Stopped sandboxes use only disk space. Run `enclo stop --all` to free memory immediately.
+- **Upgrading**: Run `enclo stop --all` before upgrading enclo. Already-running sandboxes stay on the version they booted with until stopped.

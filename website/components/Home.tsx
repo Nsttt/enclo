@@ -101,7 +101,7 @@ function InstallCommand() {
             <code>{BREW}</code>
           </>
         ) : (
-          <>For Windows x86-64, in PowerShell, with the Windows Hypervisor Platform turned on.</>
+          <>For Windows x86-64 in PowerShell (requires the Windows Hypervisor Platform).</>
         )}
       </p>
       <p className="bk-note">
@@ -204,7 +204,7 @@ const PARTS = [
   {
     qty: '1×',
     name: 'microVM per sandbox',
-    what: 'Wolfi Linux with glibc, git and curl, root and internet access. Boots in about 0.2 s on Apple silicon.',
+    what: 'Wolfi Linux with major languages, Docker, git, and outbound internet. Boots in about 0.2 s on Apple silicon.',
     Icon: PartVm,
   },
   {
@@ -216,16 +216,13 @@ const PARTS = [
   {
     qty: '0×',
     name: 'shared host directories',
-    what: 'A project is added only when the agent pushes or clones it.',
+    what: 'Your files stay off the VM unless the agent copies a directory in.',
     Icon: PartNoShare,
   },
 ];
 
 const ASKS: { say: string; note?: string }[] = [
-  {
-    say: 'Clone https://github.com/pypa/sampleproject in a sandbox and run its tests.',
-    note: 'Tested with Claude Code 2.1.332 and Codex CLI 0.172.0.',
-  },
+  { say: 'Clone https://github.com/pypa/sampleproject in a sandbox and run its tests.' },
   { say: 'Run this script in a sandbox first and show me what it prints.' },
   { say: 'Download that installer in a sandbox, run it, and tell me what it changed.' },
 ];
@@ -242,7 +239,8 @@ const CONTENTS = [
   { title: 'Connect your harness', what: 'Claude Code, Codex, and other MCP clients', href: '/guide/harnesses' },
   { title: 'Sandboxes', what: 'Lifecycle, file transfer, servers, and base sandboxes', href: '/guide/sandboxes' },
   { title: 'From a terminal', what: 'Run the same operations from the CLI', href: '/guide/terminal' },
-  { title: 'What to know', what: 'Tested platforms, security boundaries, and limits', href: '/guide/limitations' },
+  { title: 'Remote hosts', what: 'Deploy enclo to Linux, macOS, and Windows over SSH', href: '/guide/remote-hosts' },
+  { title: 'What to know', what: 'Supported platforms, security boundaries, and limits', href: '/guide/limitations' },
   { title: 'MCP tools', what: 'All nine tools and their arguments', href: '/reference/mcp-tools' },
   { title: 'CLI', what: 'Commands, flags, exit statuses, and error codes', href: '/reference/cli' },
 ];

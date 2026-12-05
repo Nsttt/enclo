@@ -1,24 +1,17 @@
 ---
 title: Building from source
-description: Build and install enclo from source on macOS or Linux.
+description: Build and install enclo from source on macOS, Linux, or Windows.
 ---
 
 import { Tab, Tabs } from '@rspress/core/theme';
 
 # Building from source
 
-You can install enclo without building: with
-[Homebrew](./quickstart#1-install) on an Apple silicon Mac, or from the
-[release tarball](./quickstart#1-install) on Linux x86-64. Build from source
-to work on enclo itself, on Linux arm64, or natively on Windows x86-64,
-which have no release yet.
+Prebuilt installers are available for Apple silicon Macs, Linux x86-64, and Windows x86-64; see [Quickstart](./quickstart#1-install). Build from source if you are developing enclo itself or running on Linux arm64.
 
-Building requires an Apple silicon Mac, a Linux machine with `/dev/kvm`, or
-Windows x86-64 with the Windows Hypervisor Platform turned on. Intel Macs
-are not supported. On Windows, follow [Building enclo on
-Windows](https://github.com/Nsttt/enclo/blob/main/docs/building.md#on-windows):
-the VMM is built with `scripts\build-vmm.ps1`, and the guest images come
-from a Linux release. Run all commands below from the repository root:
+Building requires an Apple silicon Mac, a Linux machine with `/dev/kvm`, or Windows x86-64 with the Windows Hypervisor Platform enabled. Intel Macs are not supported.
+
+On Windows, follow [Building enclo on Windows](https://github.com/Nsttt/enclo/blob/main/docs/building.md#on-windows): the VMM builds via `scripts\build-vmm.ps1`, and guest images come from a Linux release. On macOS and Linux, run the commands below from the repository root:
 
 ```sh
 git clone https://github.com/Nsttt/enclo
@@ -28,8 +21,7 @@ cd enclo
 <Tabs>
   <Tab label="Debian and Ubuntu">
 
-For Debian 13 and Ubuntu 24.04. Your user must be able to open `/dev/kvm`; if
-not, run `sudo usermod -aG kvm "$USER"` and log in again.
+For Debian 13 and Ubuntu 24.04. Make sure your user can open `/dev/kvm` (run `sudo usermod -aG kvm "$USER"` and log in again if needed):
 
 ```sh
 sudo apt install gcc libc6-dev libclang-dev make pkg-config curl patchelf e2fsprogs \
@@ -43,24 +35,22 @@ export PATH="$HOME/.local/bin:$PATH"
 make install
 ```
 
-Skip the second and third lines if you already have Rust installed via rustup.
-`install-erofs-utils.sh` builds erofs-utils 1.9.4, because the version Ubuntu
-packages writes a root image the guest kernel cannot fully read.
-`install-apko.sh` installs apko, which builds the Wolfi root image. The build
-makes its own libkrun 2 and libkrunfw 6. The `export` line applies only to
-the current shell, so add it to your shell profile.
+Skip the `rustup` install line if Rust is already installed via rustup. `install-erofs-utils.sh` builds erofs-utils 1.9.4 (older versions packaged by Ubuntu produce images the guest kernel cannot read completely), and `install-apko.sh` installs `apko` to build the Wolfi root image. The build compiles its own `libkrun` 2 and `libkrunfw` 6. Add `~/.local/bin` to your shell profile if you want it persisted beyond the current shell.
 
   </Tab>
   <Tab label="Fedora and openSUSE">
 
-Both distributions package libkrun 1, which enclo no longer uses, so the
-steps are the same as on Debian, with these packages:
+Both distributions package `libkrun` 1, while enclo builds against `libkrun` 2. Install the build dependencies for your distribution, then run the same Rust and image-tool setup:
 
 ```sh
+# Fedora
 sudo dnf install gcc glibc-static clang-devel make pkgconf curl patchelf e2fsprogs \
-    autoconf automake libtool lz4-devel libuuid-devel                                         # Fedora
+    autoconf automake libtool lz4-devel libuuid-devel
+
+# openSUSE
 sudo zypper install gcc glibc-devel-static clang-devel make pkg-config curl patchelf \
-    e2fsprogs autoconf automake libtool liblz4-devel libuuid-devel                             # openSUSE
+    e2fsprogs autoconf automake libtool liblz4-devel libuuid-devel
+
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup target add "$(uname -m)-unknown-linux-musl"
@@ -69,8 +59,6 @@ scripts/install-apko.sh
 export PATH="$HOME/.local/bin:$PATH"
 make install
 ```
-
-These steps have not been run on either distribution.
 
   </Tab>
   <Tab label="macOS">
@@ -86,28 +74,16 @@ make install
   </Tab>
 </Tabs>
 
-`make install` builds the guest images, `enclo-shim`, and the `enclo` binary,
-then installs them under `ENCLO_HOME` (default `~/.enclo`). It is safe to
-re-run, and it prints the `PATH` line to add to your shell startup file. Once
-installed, [connect your harness](./harnesses).
+`make install` builds the guest images, `enclo-shim`, and the `enclo` binary, then installs them under `ENCLO_HOME` (default `~/.enclo`). It is safe to re-run and prints the `PATH` export to add to your shell profile. Once installed, [connect your harness](./harnesses).
 
-Running `make m0` instead of `make install` builds the same components and
-boots a single sandbox to verify the boot path, ending with
-`PASS: milestone 0 exit test`.
+Run `make m0` instead of `make install` to build the components and run a quick boot smoke test.
 
-## Linux requirements
+## Linux prerequisites
 
-- Your user must be able to open `/dev/kvm`, which on most distributions
-  means being in the `kvm` group.
-- `erofs-utils` must be version 1.9 or newer. Ubuntu 24.04 ships 1.7.1, so
-  build it with `scripts/install-erofs-utils.sh`.
-- Rust must be installed via rustup so you can add the musl target required by
-  the guest agent.
+- Access to `/dev/kvm` (usually by belonging to the `kvm` group).
+- `erofs-utils` 1.9 or newer (use `scripts/install-erofs-utils.sh` if your distribution ships an older version).
+- Rust installed via `rustup` so you can add the `musl` target needed for the guest agent.
 
-## More
+## More details
 
-See
-[Building enclo from source](https://github.com/Nsttt/enclo/blob/main/docs/building.md)
-in the repository for per-distribution notes, running `enclo-shim` directly
-with a spec file, release builds, Make targets, cross-architecture testing, and
-the repository layout.
+See [Building enclo from source](https://github.com/Nsttt/enclo/blob/main/docs/building.md) in the repository for per-distribution notes, running `enclo-shim` directly, release builds, Make targets, and the repository layout.

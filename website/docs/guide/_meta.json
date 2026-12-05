@@ -6,6 +6,7 @@
   "sandboxes",
   "base-image",
   "terminal",
+  "remote-hosts",
   { "type": "section-header", "label": "Background" },
   "limitations",
   "how-it-works",
