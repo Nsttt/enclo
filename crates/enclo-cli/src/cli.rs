@@ -211,7 +211,11 @@ pub enum Invocation {
     },
     /// Copies standard input and output to this machine's daemon, for a
     /// client on another machine that ran it over SSH. Not in the usage.
-    DialStdio,
+    /// `--user` names the only account it may run as, for a key that sshd
+    /// accepts for more than one.
+    DialStdio {
+        user: Option<String>,
+    },
     Deploy(crate::deploy::Options),
     Doctor,
     /// The daemon role. Clients start it; people do not.
@@ -683,8 +687,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             }))
         }
         "dial-stdio" => {
-            no_arguments("dial-stdio", &scan("dial-stdio", rest, &[], &[])?)?;
-            Ok(Invocation::DialStdio)
+            let scan = scan("dial-stdio", rest, &["user"], &[])?;
+            no_arguments("dial-stdio", &scan)?;
+            Ok(Invocation::DialStdio {
+                user: scan.value("user").map(str::to_owned),
+            })
         }
         "use" => {
             let scan = scan("use", rest, &[], &[])?;
@@ -864,7 +871,7 @@ pub fn main(args: &[String]) -> ExitCode {
             Ok(0)
         }
         Invocation::Setup(rest) => return setup::run(&rest),
-        Invocation::DialStdio => dial_stdio(),
+        Invocation::DialStdio { user } => dial_stdio(user.as_deref()),
         Invocation::Deploy(options) => crate::deploy::run(options),
         Invocation::Context { action } => context_command(action),
         Invocation::Mcp(rest) => return mcp::run(&rest),
@@ -1550,7 +1557,16 @@ fn context_command(action: ContextAction) -> Result<u8> {
 /// `enclo dial-stdio`: this machine's daemon, on standard input and
 /// output. A forced command in `authorized_keys` runs it for a client on
 /// another machine.
-fn dial_stdio() -> Result<u8> {
+fn dial_stdio(user: Option<&str>) -> Result<u8> {
+    if let Some(user) = user {
+        let me = login_name();
+        if !same_login(user, &me) {
+            return Err(crate::error::coded(
+                crate::error::Code::PolicyDenied,
+                format!("this key reaches the daemon of {user}, and this login is {me}"),
+            ));
+        }
+    }
     let home = Home::from_env()?;
     let program = std::env::current_exe().context("finding this program, to start the daemon")?;
     let client = enclo_api::connect::this_machine(home.root(), &program)?;
@@ -1558,6 +1574,30 @@ fn dial_stdio() -> Result<u8> {
         .with_context(|| format!("connecting to {}", client.socket().display()))?;
     enclo_api::transport::pump(stream)?;
     Ok(0)
+}
+
+/// Who this process logged in as, the way sshd set it: `DOMAIN\user` on
+/// Windows, the user's name elsewhere.
+fn login_name() -> String {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    if cfg!(windows) {
+        format!("{}\\{}", var("USERDOMAIN"), var("USERNAME"))
+    } else if !var("USER").is_empty() {
+        var("USER")
+    } else {
+        var("LOGNAME")
+    }
+}
+
+/// Whether two login names are one account: on Windows without regard to
+/// case, as Windows compares them.
+fn same_login(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
 }
 
 /// What `enclo image` was asked to do.
@@ -2617,6 +2657,25 @@ mod tests {
 
     fn refused(text: &[&str]) -> String {
         parse(&args(text)).unwrap_err()
+    }
+
+    #[test]
+    fn dial_stdio_can_be_held_to_one_login() {
+        assert_eq!(
+            parsed(&["dial-stdio"]),
+            Invocation::DialStdio { user: None }
+        );
+        assert_eq!(
+            parsed(&["dial-stdio", "--user", "HOST\\me"]),
+            Invocation::DialStdio {
+                user: Some("HOST\\me".to_owned())
+            }
+        );
+        assert!(refused(&["dial-stdio", "extra"]).contains("takes no argument"));
+        assert!(same_login("me", "me"));
+        assert!(!same_login("", ""));
+        assert!(!same_login("me", "you"));
+        assert_eq!(same_login("HOST\\Me", "host\\me"), cfg!(windows));
     }
 
     #[test]

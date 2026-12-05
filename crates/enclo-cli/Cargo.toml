@@ -24,6 +24,10 @@ enclo-mcp.workspace = true
 enclo-net.workspace = true
 enclo-release.workspace = true
 enclo-sys.workspace = true
+enclo-tar.workspace = true
+# Unpacks the Windows release, a zip, for deploy to check it. Already
+# in the tree through enclo-image.
+flate2 = "1.1.11"
 serde.workspace = true
 serde_json.workspace = true
 
