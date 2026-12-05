@@ -189,8 +189,11 @@ fn confinement_detail(record: Option<&[u8]>, dist: &Dist) -> Result<String> {
         })
         .and_then(|lib| lib.canonicalize().ok());
     let libkrun = record["libkrun"].as_str().map(Path::new);
-    if let (Some(lib), Some(libkrun)) = (&bundled, libkrun)
-        && !libkrun.starts_with(lib)
+    // Compared canonical on both sides: on Windows the bundled directory
+    // canonicalizes to a `\\?\C:\...` path, and the shim reports a plain one.
+    let libkrun_real = libkrun.map(|path| path.canonicalize().unwrap_or_else(|_| path.to_owned()));
+    if let (Some(lib), Some(libkrun), Some(real)) = (&bundled, libkrun, &libkrun_real)
+        && !real.starts_with(lib)
     {
         bail!(
             "the shim ran {} and not the libkrun bundled in {}. Install enclo again",
@@ -735,6 +738,16 @@ mod tests {
             lib.display()
         );
         let detail = confinement_detail(Some(ours.as_bytes()), &release).unwrap();
+        assert!(detail.ends_with("bundled with this release."), "{detail}");
+        // The shim may name it by a path that is not canonical, as a
+        // Windows shim does against a `\\?\` directory: still ours.
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&root, &linked).unwrap();
+        let roundabout = format!(
+            r#"{{"confinement":"seatbelt","libkrun":"{}/lib/libkrun.2.dylib"}}"#,
+            linked.display()
+        );
+        let detail = confinement_detail(Some(roundabout.as_bytes()), &release).unwrap();
         assert!(detail.ends_with("bundled with this release."), "{detail}");
     }
 
