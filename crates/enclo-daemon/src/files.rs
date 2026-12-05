@@ -21,6 +21,18 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// [`ensure_private_dir`] for `path` and each of its parents that is
+/// missing, each only its owner's.
+pub fn ensure_private_dirs(path: &Path) -> io::Result<()> {
+    let missing: Vec<&Path> = path.ancestors().take_while(|dir| !dir.is_dir()).collect();
+    for dir in missing.into_iter().rev() {
+        if !dir.as_os_str().is_empty() {
+            ensure_private_dir(dir)?;
+        }
+    }
+    Ok(())
+}
+
 /// Creates a new, empty file that only its owner can read, in place of
 /// whatever had the name before.
 ///
@@ -112,6 +124,23 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn missing_parents_are_made_private_too() {
+        let root = std::env::temp_dir().join(format!("enclo-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let deep = root.join("home").join("data").join("rootfs");
+        ensure_private_dirs(&deep).unwrap();
+        assert!(deep.is_dir());
+        ensure_private_dirs(&deep).unwrap();
+        #[cfg(unix)]
+        for dir in [root.join("home"), root.join("home/data"), deep.clone()] {
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
     use crate::testing::TempDir;
 
     #[cfg(unix)]

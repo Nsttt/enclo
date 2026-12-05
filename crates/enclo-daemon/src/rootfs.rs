@@ -161,8 +161,9 @@ fn start(pin_path: PathBuf, image: PathBuf) -> Result<()> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    crate::files::create_private_dir(&dir)
-        .or_else(|e| if dir.is_dir() { Ok(()) } else { Err(e) })
+    // `enclo doctor` on a machine that never ran a daemon comes here before
+    // anything made the home's data directory.
+    crate::files::ensure_private_dirs(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
     eprintln!(
         "enclod: downloading the sandbox image, {:.1} GB, to {}",
