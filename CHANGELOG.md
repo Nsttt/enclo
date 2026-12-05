@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 (2026-12-05)
+
+## What's Changed
+* feat(website): show a preview card when the site is linked by @Nsttt in https://github.com/Nsttt/enclo/pull/15
+* feat(deploy): deploy to Linux, macOS and Windows hosts from any of them by @Nsttt in https://github.com/Nsttt/enclo/pull/16
+* docs(website): rewrite docs to be customer-facing and current by @Nsttt in https://github.com/Nsttt/enclo/pull/17
+
+
+**Full Changelog**: https://github.com/Nsttt/enclo/compare/v0.6.0...v0.7.0
+
 ## [0.6.0](https://github.com/Nsttt/enclo/compare/v0.5.1...v0.6.0) (2026-12-04)
 
 
