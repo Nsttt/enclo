@@ -1,43 +1,35 @@
 ---
 title: Connect your harness
-description: Register enclo with Claude Code, Codex, or another MCP harness, and configure tool approval and agent instructions.
+description: Register enclo with Claude Code, Codex, or another MCP client, configure tool approval, and add agent instructions.
 ---
 
 import { Tab, Tabs } from '@rspress/core/theme';
 
 # Connect your harness
 
-Harnesses connect to enclo by running `enclo mcp` as an MCP server.
-`enclo setup` registers the server using each harness's own CLI rather than
-editing configuration files directly.
+Agent harnesses connect to enclo over stdio by running `enclo mcp`. `enclo setup` registers the server using each harness's own CLI rather than editing config files directly.
 
 ```sh
 enclo setup                # Claude Code and Codex, whichever are on PATH
 enclo setup claude-code    # only Claude Code
 enclo setup codex          # only Codex
-enclo setup --print        # prints the commands and registers nothing
-enclo setup --remove       # takes the registration out again
+enclo setup --print        # print the registration commands without running them
+enclo setup --remove       # remove the registration
 ```
 
-Before registering anything, `enclo setup` runs the `enclo doctor` checks and
-stops if any fail, so it will not register an installation that cannot boot a
-sandbox.
+Before registering anything, `enclo setup` runs `enclo doctor` and stops if any check fails, so it will not register a broken installation.
 
-Start a new harness session after registering enclo so the harness loads the
-new MCP tools.
+Start a new session in your harness afterward so it picks up the MCP tools.
 
-## What setup runs
+## Manual registration
 
-`enclo setup` runs the commands below using the full path to your `enclo`
-binary (`/opt/homebrew/bin/enclo` for Homebrew installs, or
-`~/.enclo/bin/enclo` when built from source). Run `enclo setup --print` to see
-the commands with your local path.
+`enclo setup` runs the commands below using the full path to your `enclo` binary (for example `~/.local/bin/enclo` from the install script, `/opt/homebrew/bin/enclo` from Homebrew, or `%LOCALAPPDATA%\Programs\enclo\current\enclo.exe` on Windows). Run `enclo setup --print` to see the exact commands for your machine.
 
 <Tabs>
   <Tab label="Claude Code">
 
 ```sh
-claude mcp add --scope user enclo -- /opt/homebrew/bin/enclo mcp
+claude mcp add --scope user enclo -- ~/.local/bin/enclo mcp
 ```
 
 Run `claude mcp list` to verify the entry.
@@ -46,7 +38,7 @@ Run `claude mcp list` to verify the entry.
   <Tab label="Codex">
 
 ```sh
-codex mcp add enclo -- /opt/homebrew/bin/enclo mcp
+codex mcp add enclo -- ~/.local/bin/enclo mcp
 ```
 
 Run `codex mcp list` to verify the entry.
@@ -54,39 +46,36 @@ Run `codex mcp list` to verify the entry.
   </Tab>
   <Tab label="Other harnesses">
 
-For any other harness that configures MCP servers in JSON, add this entry:
+For any MCP client configured in JSON, add an entry pointing to your `enclo` binary:
 
 ```json
-{"mcpServers":{"enclo":{"command":"/opt/homebrew/bin/enclo","args":["mcp"]}}}
+{
+  "mcpServers": {
+    "enclo": {
+      "command": "/path/to/enclo",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
   </Tab>
 </Tabs>
 
-## Run Codex unattended
+## Running Codex unattended
 
-In non-interactive mode, `codex exec` rejects enclo tool calls with
-`"MCP tool call requires approval, but approval policy is never"` unless the
-tools are pre-approved. Add the setting below to the `[mcp_servers.enclo]`
-table in `~/.codex/config.toml`:
+In non-interactive mode, `codex exec` rejects enclo tool calls with `"MCP tool call requires approval, but approval policy is never"` unless the tools are pre-approved. Add this setting to `[mcp_servers.enclo]` in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.enclo]
 default_tools_approval_mode = "approve"
 ```
 
-:::info What was tested
-Our test passed this setting on the command line with
-`-c 'mcp_servers.enclo.default_tools_approval_mode="approve"'`. The
-`config.toml` file form is untested, as is an interactive Codex session
-(which can prompt for approval).
-:::
+You can also pass it for a single run with `-c 'mcp_servers.enclo.default_tools_approval_mode="approve"'`.
 
-## Tell your agent when to use it
+## Optional agent instructions
 
-This snippet is optional because the MCP server already includes tool
-instructions. If you want extra guidance, add it to `AGENTS.md` for Codex or
-`CLAUDE.md` for Claude Code (`enclo setup --print` also outputs this block):
+The MCP server already advertises usage guidance to the model. If you want your agent to default to sandboxes more consistently, add the snippet below to `CLAUDE.md` or `AGENTS.md` (`enclo setup --print` prints the same block):
 
 ```markdown
 ## Sandboxes
@@ -94,16 +83,22 @@ instructions. If you want extra guidance, add it to `AGENTS.md` for Codex or
 Use the enclo tools to run code you have not read, to install packages,
 and for builds and tests that should not touch this computer.
 
-- A sandbox is a Wolfi Linux microVM. Commands run as `user` in /home/user,
-  with passwordless sudo. Node.js, Python, Go, Rust, Java, Ruby, PHP, .NET,
-  Docker, git and gh are installed, and `sudo apk add` installs more. It
-  uses glibc, so most prebuilt Linux binaries run as they are.
+- A sandbox is a Wolfi Linux microVM. Commands run with bash as `user` in
+  /home/user, with passwordless sudo. Node.js, Python, Go, Rust, Java, Ruby,
+  PHP, .NET, Docker, git and gh are installed, and `sudo apk add` installs
+  more. It uses glibc and this computer's CPU, arm64 on Apple silicon, so
+  most prebuilt Linux binaries for that CPU run as they are.
+- Node.js is 24. `nvm install 22`, or `nvm install` by an .nvmrc, switches
+  every later command to another version, and `nvm use` between them.
 - It has internet access and no access to this computer: no directory of it
   is shared. Copy a project in with `push`, which leaves out what .gitignore
   does, and read files back with `read_file`, with `encoding: "base64"` for
   binary ones.
 - The sandbox stays up between calls. The first `run` boots it and later
   ones start at once. Files and packages always persist.
+- For a big build, `create` one with more `cpus` and `memory_mib` before
+  the first `run`. `create` with a `name`, set it up and `shutdown` to keep
+  it: a later session starts from a copy with `create` and `from`.
 - Background processes persist while the sandbox is up, and it shuts down
   after 15 minutes with no command running, even if a server in it is still
   serving. Start a server with `nohup CMD > /tmp/server.log 2>&1 &` and use
@@ -118,11 +113,3 @@ and for builds and tests that should not touch this computer.
 - The first sandbox downloads enclo's image, which takes a few minutes once.
   A call that says so works when you try it again a little later.
 ```
-
-## What was tested
-
-`enclo setup` has only been tested against temporary Claude Code and Codex
-configuration directories, not live user configs. In those tests, a Claude Code
-session used the registered server directly. For Codex, `enclo setup` wrote the
-expected config entry, while the test session itself received the same settings
-via command-line flags.

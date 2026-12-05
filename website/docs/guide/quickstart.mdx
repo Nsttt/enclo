@@ -1,16 +1,13 @@
 ---
 title: Quickstart
-description: Install enclo, connect Claude Code or Codex, and ask your agent for a sandbox.
+description: Install enclo, connect Claude Code or Codex, and run code in a local microVM sandbox.
 ---
 
 import { Tab, Tabs } from '@rspress/core/theme';
 
 # Quickstart
 
-Enclo runs sandboxes for AI agent harnesses on your own machine. Each sandbox
-is a microVM running Wolfi Linux with the usual languages, Docker and coding
-agents installed. Claude Code or Codex can clone repositories, build them,
-and run code in it without access to your host files.
+Enclo runs local microVM sandboxes for AI coding agents. Each sandbox boots Wolfi Linux with common languages, Docker, and coding agents pre-installed, so Claude Code or Codex can clone repos, install packages, and run code without touching your host filesystem.
 
 ## 1. Install
 
@@ -21,20 +18,19 @@ and run code in it without access to your host files.
 curl -fsSL https://enclo.nstlopez.com/install.sh | sh
 ```
 
-For Apple silicon Macs, and Linux x86-64 with glibc 2.34 or newer (Debian
-12, Ubuntu 22.04, RHEL 9 and later). The script works out which release
-fits the machine, checks the download against the release's `SHA256SUMS`,
-and installs it under `~/.local`, or `/usr/local` when run as root, with no
-sudo. It prints the `PATH` line to add if `~/.local/bin` is not on your
-`PATH`. Options go after `sh -s --`: `--version 0.5.1` installs that
-release, and `--prefix DIR` installs under another directory.
+Supports Apple silicon Macs and Linux x86-64 with glibc 2.34 or newer (Debian 12+, Ubuntu 22.04+, RHEL 9+). The installer detects your platform, verifies the download against `SHA256SUMS`, and installs into `~/.local` without `sudo` (or `/usr/local` when run as root). If `~/.local/bin` is not on your `PATH`, it prints the line to add.
 
-On Linux, your user has to be able to open `/dev/kvm`. If it cannot, the
-script says so: run `sudo usermod -aG kvm "$USER"` and log in again. Linux
-arm64 has no release yet: build from source by following [Building from
-source](./building).
+Pass options after `sh -s --`, for example `--version 0.6.0` to pin a release or `--prefix DIR` to choose another install directory.
 
-On a Mac, [Homebrew](https://brew.sh) installs the same release:
+On Linux, your user needs access to `/dev/kvm`. If you are not in the `kvm` group, add yourself and log in again:
+
+```sh
+sudo usermod -aG kvm "$USER"
+```
+
+Linux arm64 does not have prebuilt binaries yet; see [Building from source](./building).
+
+On macOS, you can also install with [Homebrew](https://brew.sh):
 
 ```sh
 brew install nsttt/enclo/enclo
@@ -49,30 +45,20 @@ In PowerShell:
 irm https://enclo.nstlopez.com/install.ps1 | iex
 ```
 
-For Windows x86-64. The script checks the download against the release's
-`SHA256SUMS`, installs it under `%LOCALAPPDATA%\Programs\enclo`, and adds
-it to your user `PATH`, with no administrator. `$env:ENCLO_VERSION = '0.5.1'`
-before it installs that release.
+Supports Windows x86-64. The installer verifies the download against `SHA256SUMS`, installs into `%LOCALAPPDATA%\Programs\enclo`, and adds it to your user `PATH` without administrator privileges. To install a specific release, set `$env:ENCLO_VERSION = '0.6.0'` before running the command.
 
-Sandboxes need the Windows Hypervisor Platform. If it is off, an
-administrator turns it on once, then restarts:
+Sandboxes require the Windows Hypervisor Platform. If it is disabled, run the following once in an elevated PowerShell window and restart:
 
 ```powershell
 Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 ```
 
-enclo also needs the Microsoft Visual C++ Redistributable, which most
-Windows machines have. The script says when it is missing and how to install
-it.
+Enclo also requires the Microsoft Visual C++ Redistributable, which is already installed on most Windows machines. If it is missing, the installer tells you how to install it.
 
   </Tab>
 </Tabs>
 
-Installation needs internet access. The release carries the VMM, and the
-first sandbox downloads the image sandboxes boot, about 3 GB, once; `enclo
-image pull default` does it ahead of time. Every release, with its
-`SHA256SUMS`, is also on the [releases
-page](https://github.com/Nsttt/homebrew-enclo/releases) to download by hand.
+Installation requires internet access. The installer bundles the VMM, and the first sandbox downloads the default base image (about 2.8 GB compressed) once. To pull the image ahead of time, run `enclo image pull default`. Release archives and checksums are also published on the [releases page](https://github.com/Nsttt/homebrew-enclo/releases).
 
 ## 2. Connect your harness
 
@@ -80,20 +66,15 @@ page](https://github.com/Nsttt/homebrew-enclo/releases) to download by hand.
 enclo setup
 ```
 
-`enclo setup` boots a sandbox to verify the installation, then registers
-`enclo mcp` as an MCP server for Claude Code and Codex (whichever are on your
-`PATH`). The first time, that check waits for the sandbox image to
-download, 2.8 GB, and prints how far it is.
+`enclo setup` runs `enclo doctor` to verify that a sandbox boots cleanly, then registers `enclo mcp` with Claude Code and Codex (whichever are on your `PATH`). On the first run, it downloads the 2.8 GB base image and displays progress.
 
-Start a new harness session afterward. Harnesses load MCP tools at startup, so
-existing sessions will not pick them up.
+Start a new session in your harness afterward so it loads the new MCP tools.
 
-See [Connect your harness](./harnesses) for the exact commands setup runs, how
-to configure other harnesses, and how to pre-approve the tools in Codex.
+See [Connect your harness](./harnesses) for manual setup, other MCP clients, and pre-approving tools in Codex.
 
-## 3. Use it
+## 3. Ask your agent
 
-Ask your agent to use a sandbox in a regular prompt:
+Ask your agent to use a sandbox in a normal prompt:
 
 ```text
 Clone https://github.com/pypa/sampleproject in a sandbox and run its tests.
@@ -101,32 +82,23 @@ Run this script in a sandbox first and show me what it prints.
 Download that installer in a sandbox, run it, and tell me what it changed.
 ```
 
-We tested the first prompt with Claude Code 2.1.332 and Codex CLI 0.172.0. Both
-installed git and python3 in a sandbox, cloned the repository, and ran its unit
-tests through the enclo tools.
-
-## What a sandbox is
+## What a sandbox includes
 
 | Property | Value |
 | --- | --- |
-| Type | A microVM running Wolfi Linux with glibc, matching your host architecture, where commands run as `user` with passwordless sudo. [Base image](./base-image) has what is in it |
-| Size | Defaults to 2 vCPUs, 2048 MiB of memory, and a 64 GiB sparse disk (about 5.5 MB on disk when empty) |
-| Network | Outbound internet access. Connections to loopback, private IP ranges, and the cloud metadata address are blocked |
-| Lifetime | Boots on the first command (about 0.2 s on Apple silicon) and stays running. Shuts down after 15 minutes with no command running, and boots again on the next command |
-| Kept between commands | Files and installed packages persist across shutdowns; running processes persist while the sandbox is up |
-| Your files | No host directories are mounted. Use `push` to copy a directory in |
+| Guest OS | Wolfi Linux (glibc) matching your host architecture. Commands run as `user` with passwordless `sudo`. See [Base image](./base-image) for included tools |
+| Resources | Defaults to 2 vCPUs, 2048 MiB of memory, and a 64 GiB sparse disk (about 5.5 MB on disk when empty) |
+| Network | Outbound internet access enabled. Loopback, private IP ranges, and cloud metadata addresses are blocked |
+| Lifetime | Boots on the first command (about 0.2 s on Apple silicon) and stays running. Shuts down after 15 minutes with no active command and boots again on the next call |
+| Persistence | Files and installed packages persist across shutdowns; background processes stay alive while the sandbox is running |
+| Host files | No host directories are mounted. Use `push` to copy a directory into the sandbox |
 
-Each agent session gets one sandbox, created on the first tool call and kept
-after the session ends. See [Sandboxes](./sandboxes) for lifecycle and file
-transfer details, and [MCP tools](../reference/mcp-tools) for the nine
-available tools.
+Each agent session gets its own sandbox on the first tool call and keeps it after the session ends. See [Sandboxes](./sandboxes) for lifecycle and file transfer details, and [MCP tools](../reference/mcp-tools) for the full tool reference.
 
-## If something goes wrong
+## Troubleshooting
 
 ```sh
 enclo doctor
 ```
 
-`enclo doctor` checks the installation, boots a test sandbox, and reports any
-problems. See [From a terminal](./terminal) to run the same sandbox operations
-directly from the CLI.
+`enclo doctor` checks your installation, boots a test sandbox, and reports any missing prerequisites. See [From a terminal](./terminal) to run sandbox commands directly from your shell.
