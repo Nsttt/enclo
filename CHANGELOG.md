@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0 (2026-12-07)
+
+## What's Changed
+* feat(website): add an "Onboard your agent" button and agent setup guide by @Nsttt in https://github.com/Nsttt/enclo/pull/18
+
+
+**Full Changelog**: https://github.com/Nsttt/enclo/compare/v0.7.0...v0.8.0
+
 ## 0.7.0 (2026-12-05)
 
 ## What's Changed
