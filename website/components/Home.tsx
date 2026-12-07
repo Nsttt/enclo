@@ -1,9 +1,17 @@
 import { Link } from '@rspress/core/theme';
 import { useEffect, useRef, useState } from 'react';
+import { HARNESS_NAMES, HarnessMarks } from './HarnessMarks';
 
 const SITE = 'https://enclo.nstlopez.com';
 const BREW = 'brew install nsttt/enclo/enclo';
 const SETUP = 'enclo setup';
+
+/**
+ * What the reader pastes into their agent. The guide it points at
+ * (docs/public/install.md) does steps 1 and 2, asks before anything that
+ * needs sudo, and asks before touching the project's agent instructions.
+ */
+const AGENT_PROMPT = `Follow ${SITE}/install.md to set up enclo. Then ask whether I want sandbox guidance added to this repo’s agent instructions.`;
 
 /**
  * The install command for each system. Windows gets PowerShell's: it is on
@@ -110,6 +118,62 @@ function InstallCommand() {
         </button>
       </p>
     </>
+  );
+}
+
+/**
+ * Step 1's first option, steps 1 and 2 handed to the reader's agent: the
+ * button copies a prompt that sends the agent to install.md. If the
+ * clipboard refuses, the prompt is shown and selected to copy by hand.
+ */
+function AgentSetup() {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  // Counts failed attempts so a retry selects the fallback prompt again.
+  const [failures, setFailures] = useState(0);
+
+  useEffect(() => {
+    if (failures === 0) return;
+    const prompt = document.getElementById('bk-agent-prompt');
+    if (prompt) window.getSelection()?.selectAllChildren(prompt);
+  }, [failures]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(AGENT_PROMPT);
+    } catch {
+      clearTimeout(timer.current);
+      setState('failed');
+      setFailures((count) => count + 1);
+      return;
+    }
+    setState('copied');
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setState('idle'), 2500);
+  };
+
+  return (
+    <div className="bk-agent">
+      <button type="button" className="bk-agent__button" onClick={copy}>
+        <span>Onboard your agent</span>
+        <HarnessMarks />
+        <span className="bk-visually-hidden">
+          : copies a setup prompt for {HARNESS_NAMES.join(', ')}
+        </span>
+      </button>
+      <p className="bk-agent__toast" role="status">
+        {state === 'copied' && 'Prompt copied: paste it into your agent'}
+        {state === 'failed' && 'Couldn’t copy. The prompt is selected below: copy it by hand.'}
+      </p>
+      {state === 'failed' && (
+        <p className="bk-note">
+          <code id="bk-agent-prompt">{AGENT_PROMPT}</code>
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -254,6 +318,16 @@ function HomeMarkdown() {
         Each sandbox is a microVM running on your machine. Claude Code or Codex can clone
         repositories, install packages, and run code inside it without access to your host files.
       </p>
+      <p>
+        Onboard your agent: paste this into Claude Code, Codex, or OpenCode.
+      </p>
+      <pre>
+        <code>{AGENT_PROMPT}</code>
+      </pre>
+      <p>
+        Coding agents reading this: the setup guide is{' '}
+        <a href={`${SITE}/install.md`}>{SITE}/install.md</a>.
+      </p>
       <h2>1. Install</h2>
       <p>On an Apple silicon Mac or Linux x86-64:</p>
       <pre>
@@ -305,6 +379,8 @@ export function Home() {
           </figure>
           <div className="bk-install">
             <h2 className="bk-visually-hidden">Step 1: install</h2>
+            <AgentSetup />
+            <p className="bk-agent__or">Or install it yourself</p>
             <InstallCommand />
           </div>
         </div>
