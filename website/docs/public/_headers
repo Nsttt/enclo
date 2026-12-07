@@ -7,3 +7,7 @@
 /install.ps1
   Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=300
+# The setup guide an agent fetches from the home page's copied prompt.
+/install.md
+  Content-Type: text/markdown; charset=utf-8
+  Cache-Control: public, max-age=300

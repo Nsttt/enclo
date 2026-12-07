@@ -899,6 +899,69 @@ html #nprogress .spinner-icon {
   margin: 0.6rem 0 0;
 }
 
+/* Step 1's first option: steps 1 and 2 handed to an agent. An ink block,
+   the page's primary action, that copies a prompt for the reader's agent. */
+.bk-agent__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.95rem 1.25rem 0.95rem 1.4rem;
+  font: 800 1.0625rem/1 var(--rp-font-family-base);
+  word-spacing: 0.1em;
+  color: var(--bk-paper);
+  background: var(--bk-ink);
+  border: 0;
+  cursor: pointer;
+  transition: background-color 0.15s ease-out;
+}
+
+.bk-agent__button:hover {
+  background: var(--bk-ink-2);
+}
+
+.bk-agent__button:active {
+  transform: translateY(1px);
+}
+
+.bk-agent__button:focus-visible {
+  outline-offset: -5px;
+  outline-color: var(--bk-paper);
+}
+
+.bk-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.bk-marks svg {
+  display: block;
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+/* Holds its line while empty so the page does not move when it speaks. */
+.bk-agent__toast {
+  min-height: 1.5em;
+  margin: 0.5rem 0 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--bk-ink);
+}
+
+.bk-agent .bk-note code {
+  white-space: normal;
+}
+
+.bk-agent__or {
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--bk-muted);
+  margin: 1rem 0 0.5rem;
+}
+
 .bk-note a,
 .bk-link {
   color: var(--bk-ink);
@@ -1250,4 +1313,8 @@ html #nprogress .spinner-icon {
     padding: 0 0.75rem;
   }
 
+  .bk-agent__button {
+    width: 100%;
+    justify-content: space-between;
+  }
 }
